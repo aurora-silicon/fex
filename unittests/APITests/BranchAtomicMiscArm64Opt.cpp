@@ -113,6 +113,8 @@ struct TestEnvOptions {
   bool HotSMC {false};
   bool ReadOnlySwitch {false};
   bool ForExecution {false};
+  std::optional<bool> DisableVixlIndirectCalls {};
+  std::function<void()> ConfigureConfig {};
   std::function<void(FEXCore::HostFeatures&)> ConfigureFeatures {};
 };
 
@@ -194,11 +196,15 @@ struct TestEnv {
                            fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS)));
     }
 #ifdef VIXL_SIMULATOR
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, Opts.ForExecution ? "0" : "1");
+    const bool DisableIndirect = Opts.DisableVixlIndirectCalls.value_or(!Opts.ForExecution);
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, DisableIndirect ? "1" : "0");
 #else
     (void)Opts.ForExecution;
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, Opts.DisableVixlIndirectCalls.value_or(true) ? "1" : "0");
 #endif
+    if (Opts.ConfigureConfig) {
+      Opts.ConfigureConfig();
+    }
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
@@ -1154,13 +1160,18 @@ TEST_CASE("RepScanOps - Disassembly verifies CSSC umin/umax/ctz, uminv 32B scan,
         },
     });
 
-    // 1. strlen pattern: cld; mov rcx, -1; xor eax, eax; repnz scasb; ret
+    // 1. strlen pattern: cld; mov rcx, -1; xor eax, eax; repnz scasb; ret -> 64B unrolled ldp x2 + 3x umin + uminv (0 reloads)
     {
       fextl::vector<uint8_t> Code {0xFC, 0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, 0x31, 0xC0};
       AppendRepScas(Code, 1, /*REPE=*/false);
       Code.push_back(0xC3);
       const auto Lines = Env.CompileDisasm(Code);
-      CHECK(CountContaining(Lines, "uminv b0, v0.16b") == 1);
+      CHECK(CountContaining(Lines, "ldp q0, q1, [x") == 1);
+      CHECK(CountContaining(Lines, "ldp q2, q3, [x") >= 2); // VecLoop64 [Addr, #32] + Try32FromRem [Addr, #0]
+      CHECK(CountContaining(Lines, ", #32]") == 1);
+      CHECK(CountContaining(Lines, "uminv b4, v4.16b") == 2); // VecLoop64 + Try32FromRem
+      CHECK(CountContaining(Lines, "#0x40 (64)") == 1);
+      CHECK(CountContaining(Lines, "ldr q0, [x") == 0); // zero Found reloads!
       CHECK(CountContaining(Lines, "lsr x3, x0, #9") == 0);
       CHECK(CountContaining(Lines, "umin x2, x2, x0") == (SupportsCSSC ? 1U : 0U));
       CHECK(CountContaining(Lines, "ctz x0, x0") == (SupportsCSSC ? 1U : 0U));
@@ -1168,48 +1179,113 @@ TEST_CASE("RepScanOps - Disassembly verifies CSSC umin/umax/ctz, uminv 32B scan,
       CHECK(CountContaining(Lines, "ccmp ") >= 2); // inline scalar + PageBridgeScalar
     }
 
-    // 2. zero-skip: cld; mov rcx, -1; xor eax, eax; repz scasb; ret -> 32B unrolled ldp+orr+umaxp
+    // 2. zero-skip: cld; mov rcx, -1; xor eax, eax; repz scasb; ret -> 64B unrolled ldp x2 + 3x orr + umaxp (0 reloads)
     {
       fextl::vector<uint8_t> Code {0xFC, 0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, 0x31, 0xC0};
       AppendRepScas(Code, 1, /*REPE=*/true);
       Code.push_back(0xC3);
       const auto Lines = Env.CompileDisasm(Code);
       CHECK(CountContaining(Lines, "ldp q0, q1, [x") == 1);
-      CHECK(CountContaining(Lines, "orr v0.16b, v0.16b, v1.16b") == 1);
-      CHECK(CountContaining(Lines, "umaxp v0.4s, v0.4s, v0.4s") == 1);
-      CHECK(CountContaining(Lines, "ldrb w") >= 3); // inline + indexed Found + bridge
+      CHECK(CountContaining(Lines, "ldp q2, q3, [x") >= 2);
+      CHECK(CountContaining(Lines, ", #32]") == 1);
+      CHECK(CountContaining(Lines, "orr v4.16b, v0.16b, v1.16b") == 1);
+      CHECK(CountContaining(Lines, "orr v5.16b, v2.16b, v3.16b") == 1);
+      CHECK(CountContaining(Lines, "umaxp v4.4s, v4.4s, v4.4s") == 2); // VecLoop64 + Try32FromRem
+      CHECK(CountContaining(Lines, "#0x40 (64)") == 1);
+      CHECK(CountContaining(Lines, "ldr q0, [x") == 0); // zero Found reloads!
+      CHECK(CountContaining(Lines, "ldrb w") >= 3);     // inline + indexed Found + bridge
       CHECK(CountContaining(Lines, "umin x2, x2, x0") == (SupportsCSSC ? 1U : 0U));
       CHECK(CountContaining(Lines, "ctz x0, x0") == (SupportsCSSC ? 1U : 0U));
     }
 
-    // 3. non-zero REPE: cld; repz scasd; ret -> baseline cmeq+shrn+fmov+mvn (no reload Found detour) + scaled ldr [base, idx, lsl #2]
+    // 3. non-zero REPE: cld; repz scasd; ret -> 64B unrolled ldp x2 + 4x eor + 3x orr + umaxp + scaled ldr [base, idx, lsl #2]
     {
       fextl::vector<uint8_t> Code {0xFC};
       AppendRepScas(Code, 4, /*REPE=*/true);
       Code.push_back(0xC3);
       const auto Lines = Env.CompileDisasm(Code);
-      CHECK(CountContaining(Lines, "cmeq v1.4s, v1.4s, v0.4s") == 1);
-      CHECK(CountContaining(Lines, "shrn v1.8b, v1.8h, #4") == 1);
-      CHECK(CountContaining(Lines, "fmov x0, d1") == 1);
-      CHECK(CountContaining(Lines, "mvn x0, x0") == 1);
-      CHECK(CountContaining(Lines, "ldr q1, [x") == 1);
-      CHECK(CountContaining(Lines, "eor v1.16b, v1.16b, v0.16b") == 0);
-      CHECK(CountContaining(Lines, "umaxp ") == 0);
+      CHECK(CountContaining(Lines, "ldp q0, q1, [x") == 1);
+      CHECK(CountContaining(Lines, "ldp q2, q3, [x") >= 2);
+      CHECK(CountContaining(Lines, ", #32]") == 1);
+      CHECK(CountContaining(Lines, "eor v0.16b, v0.16b, v6.16b") == 1);
+      CHECK(CountContaining(Lines, "eor v1.16b, v1.16b, v6.16b") == 1);
+      CHECK(CountContaining(Lines, "umaxp v4.4s, v4.4s, v4.4s") == 2); // VecLoop64 + Try32FromRem
+      CHECK(CountContaining(Lines, "cmeq v1.4s, v1.4s, v6.4s") == 1);  // Try16
+      CHECK(CountContaining(Lines, "#0x40 (64)") == 1);
       CHECK(CountContaining(Lines, ", lsl #2]") >= 1);
       CHECK(CountContaining(Lines, "ctz x0, x0") == (SupportsCSSC ? 1U : 0U));
     }
 
-    // 4. repz cmpsq: CSSC umax+umin+ctz + dual scaled ldr [base, idx, lsl #3]
+    // 4. non-zero REPNZ: cld; repnz scasb; ret -> 64B unrolled ldp x2 + 4x cmeq + 3x orr + umaxp
+    {
+      fextl::vector<uint8_t> Code {0xFC};
+      AppendRepScas(Code, 1, /*REPE=*/false);
+      Code.push_back(0xC3);
+      const auto Lines = Env.CompileDisasm(Code);
+      CHECK(CountContaining(Lines, "ldp q0, q1, [x") == 1);
+      CHECK(CountContaining(Lines, ", #32]") == 1);
+      CHECK(CountContaining(Lines, "cmeq v0.16b, v0.16b, v6.16b") == 1);
+      CHECK(CountContaining(Lines, "cmeq v3.16b, v3.16b, v6.16b") >= 1);
+      CHECK(CountContaining(Lines, "umaxp v4.4s, v4.4s, v4.4s") == 2);
+      CHECK(CountContaining(Lines, "#0x40 (64)") == 1);
+    }
+
+    // 5. repz cmpsq & repnz cmpsb: 64B unrolled 4x ldp + 4x eor/cmeq + CSSC umax+umin+ctz + dual scaled ldr
     {
       fextl::vector<uint8_t> Code {0xFC};
       AppendRepCmps(Code, 8, /*REPE=*/true);
       Code.push_back(0xC3);
       const auto Lines = Env.CompileDisasm(Code);
+      CHECK(CountContaining(Lines, "ldp q0, q1, [x") == 1);
+      CHECK(CountContaining(Lines, "ldp q2, q3, [x") >= 2);
+      CHECK(CountContaining(Lines, ", #32]") == 2); // DstAddr #32 + SrcAddr #32
+      CHECK(CountContaining(Lines, "eor v0.16b, v0.16b, v4.16b") == 1);
+      CHECK(CountContaining(Lines, "umaxp v4.4s, v4.4s, v4.4s") == 2);
+      CHECK(CountContaining(Lines, "#0x40 (64)") == 2); // DstAddr + SrcAddr
       CHECK(CountContaining(Lines, "lsr x3, x0, #9") == 0);
       CHECK(CountContaining(Lines, "umax x1, x3, x1") == (SupportsCSSC ? 1U : 0U));
       CHECK(CountContaining(Lines, "umin x2, x2, x0") == (SupportsCSSC ? 1U : 0U));
       CHECK(CountContaining(Lines, "ctz x0, x0") == (SupportsCSSC ? 1U : 0U));
       CHECK(CountContaining(Lines, ", lsl #3]") >= 2);
+    }
+    {
+      fextl::vector<uint8_t> Code {0xFC};
+      AppendRepCmps(Code, 1, /*REPE=*/false);
+      Code.push_back(0xC3);
+      const auto Lines = Env.CompileDisasm(Code);
+      CHECK(CountContaining(Lines, ", #32]") == 2);
+      CHECK(CountContaining(Lines, "cmeq v0.16b, v0.16b, v4.16b") == 1);
+      CHECK(CountContaining(Lines, "umaxp v4.4s, v4.4s, v4.4s") == 2);
+      CHECK(CountContaining(Lines, "#0x40 (64)") == 2);
+    }
+
+    // 6. Negative test: when pinned FPRs consume dynamic FPR pool (< 4 free), cleanly fall back to 32B/16B.
+    {
+      using namespace FEXCore::IR;
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      Block.first->NumPinnedFPRs = 12; // Leaves only 2 of 14 dynamic FPRs unpinned (< 4 needed for 64B).
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      const PhysicalRegister RegRDI {RegClass::GPRFixed, FEXCore::X86State::REG_RDI};
+      const PhysicalRegister RegRCX {RegClass::GPRFixed, FEXCore::X86State::REG_RCX};
+      const PhysicalRegister RegLast {RegClass::GPR, 0};
+      auto Val = IREmit._InlineConstant(0);
+      auto Dir = IREmit._InlineConstant(1);
+      IREmit._RepScas(OpSize::i8Bit, /*REPE=*/false, IREmit.WrapNode(Val), OrderedNodeWrapper::FromImmediate(RegRDI.Raw),
+                      OrderedNodeWrapper::FromImmediate(RegRCX.Raw), IREmit.WrapNode(Dir), OrderedNodeWrapper::FromImmediate(RegLast.Raw));
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "uminv b0, v0.16b") == 1); // 32B fallback
+      CHECK(CountContaining(Lines, ", #32]") == 0);
+      CHECK(CountContaining(Lines, "#0x40 (64)") == 0);
     }
   }
 }
@@ -1250,15 +1326,19 @@ TEST_CASE("RepScanOps - Differential execution across CSSC/non-CSSC, 32B zero-sc
           const uint64_t Fill = REPE ? Needle : Other;
           const uint64_t Stop = REPE ? Other : Needle;
 
-          // Sweep offsets near the 4 KiB guest page boundary (exercising PageBridgeScalar, odd 16B tail, and 32B pairs)
-          // and stop positions across half-0, half-1, odd chunk, and cross-page runs.
-          const std::array<size_t, 5> StartOffsets {0, TestEnv::GuestPageSize - 33, TestEnv::GuestPageSize - 17,
-                                                    TestEnv::GuestPageSize - 15, TestEnv::GuestPageSize - 7};
-          const std::array<size_t, 8> StopIdxList {0, 1, 15, 16, 17, 31, 32, 67};
+          // Sweep offsets near the 4 KiB guest page boundary (exercising PageBridgeScalar, Try16, Try32FromRem, and VecLoop64)
+          // and stop positions hitting chunks 0..3, remainder chunks, and multi-64B cross-page runs.
+          const std::array<size_t, 6> StartOffsets {0,
+                                                    TestEnv::GuestPageSize - 80,
+                                                    TestEnv::GuestPageSize - 48,
+                                                    TestEnv::GuestPageSize - 33,
+                                                    TestEnv::GuestPageSize - 17,
+                                                    TestEnv::GuestPageSize - 7};
+          const std::array<size_t, 12> StopIdxList {0, 1, 15, 16, 31, 32, 47, 48, 63, 64, 95, 193};
 
           for (const size_t StartOff : StartOffsets) {
             const size_t MaxElems = (Env.BufSize() - StartOff) / ElemBytes;
-            const size_t Count = std::min<size_t>(MaxElems, 96);
+            const size_t Count = std::min<size_t>(MaxElems, 224);
             if (Count == 0) {
               continue;
             }
@@ -1288,25 +1368,26 @@ TEST_CASE("RepScanOps - Differential execution across CSSC/non-CSSC, 32B zero-sc
             }
           }
 
-          // Guard-page safety: buffer ends flush with GuardAfterA (PROT_NONE); stop at final element with RCX=UINT64_MAX.
-          const size_t TailBytes = 96;
-          uint8_t* FlushBase = Env.GuardAfterA() - TailBytes;
-          const size_t TailElems = TailBytes / ElemBytes;
-          for (size_t i = 0; i < TailElems; ++i) {
-            StoreElem(FlushBase + i * ElemBytes, ElemBytes, Fill);
-          }
-          StoreElem(FlushBase + (TailElems - 1) * ElemBytes, ElemBytes, Stop);
+          // Guard-page safety across 64B + 16B/32B/48B tails flush with GuardAfterA (PROT_NONE).
+          for (const size_t TailBytes : {size_t {96}, size_t {144}, size_t {160}, size_t {176}}) {
+            uint8_t* FlushBase = Env.GuardAfterA() - TailBytes;
+            const size_t TailElems = TailBytes / ElemBytes;
+            for (size_t i = 0; i < TailElems; ++i) {
+              StoreElem(FlushBase + i * ElemBytes, ElemBytes, Fill);
+            }
+            StoreElem(FlushBase + (TailElems - 1) * ElemBytes, ElemBytes, Stop);
 
-          const auto Ref = RefRepScasFwd(ElemBytes, REPE, Needle, reinterpret_cast<uint64_t>(FlushBase), ~0ULL, 0);
-          auto* Frame = Env.Thread->CurrentFrame;
-          Frame->State.gregs[FEXCore::X86State::REG_RAX] = Needle;
-          Frame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(FlushBase);
-          Frame->State.gregs[FEXCore::X86State::REG_RCX] = ~0ULL;
-          Frame->State.gregs[FEXCore::X86State::REG_R10] = 0;
-          Env.RunGuest();
-          CHECK(Frame->State.gregs[FEXCore::X86State::REG_RDI] == Ref.RDI);
-          CHECK(Frame->State.gregs[FEXCore::X86State::REG_RCX] == Ref.RCX);
-          CHECK((Frame->State.gregs[FEXCore::X86State::REG_R11] & RFLAGS_ARITH_MASK) == Ref.Flags);
+            const auto Ref = RefRepScasFwd(ElemBytes, REPE, Needle, reinterpret_cast<uint64_t>(FlushBase), ~0ULL, 0);
+            auto* Frame = Env.Thread->CurrentFrame;
+            Frame->State.gregs[FEXCore::X86State::REG_RAX] = Needle;
+            Frame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(FlushBase);
+            Frame->State.gregs[FEXCore::X86State::REG_RCX] = ~0ULL;
+            Frame->State.gregs[FEXCore::X86State::REG_R10] = 0;
+            Env.RunGuest();
+            CHECK(Frame->State.gregs[FEXCore::X86State::REG_RDI] == Ref.RDI);
+            CHECK(Frame->State.gregs[FEXCore::X86State::REG_RCX] == Ref.RCX);
+            CHECK((Frame->State.gregs[FEXCore::X86State::REG_R11] & RFLAGS_ARITH_MASK) == Ref.Flags);
+          }
         }
       }
     }
@@ -1322,17 +1403,19 @@ TEST_CASE("RepScanOps - Differential execution across CSSC/non-CSSC, 32B zero-sc
         Code.push_back(0xC3);
         Env.LoadCode(Code);
 
-        const std::array<std::pair<size_t, size_t>, 4> OffPairs {{
+        const std::array<std::pair<size_t, size_t>, 5> OffPairs {{
           {0, 0},
+          {TestEnv::GuestPageSize - 80, TestEnv::GuestPageSize - 112},
           {TestEnv::GuestPageSize - 15, TestEnv::GuestPageSize - 33},
           {TestEnv::GuestPageSize - 32, TestEnv::GuestPageSize - 7},
           {TestEnv::GuestPageSize - 16, TestEnv::GuestPageSize - 16},
         }};
         for (const auto [DstOff, SrcOff] : OffPairs) {
-          const size_t Count = 64 / ElemBytes + 5;
+          const size_t Count = 192 / ElemBytes + 5;
           uint8_t* DstBase = Env.BufA() + DstOff;
           uint8_t* SrcBase = Env.BufB() + SrcOff;
-          for (const size_t StopIdx : {size_t {0}, size_t {1}, size_t {15 / ElemBytes}, Count / 2, Count - 1, Count}) {
+          for (const size_t StopIdx : {size_t {0}, size_t {1}, size_t {15 / ElemBytes}, size_t {16 / ElemBytes}, size_t {32 / ElemBytes},
+                                       size_t {48 / ElemBytes}, size_t {63 / ElemBytes}, size_t {64 / ElemBytes}, Count / 2, Count - 1, Count}) {
             for (size_t i = 0; i < Count; ++i) {
               const uint64_t ValA = 0x1010'1010'1010'1010ULL + i;
               const uint64_t ValB = REPE ? ValA : (ValA ^ 0x55ULL);
@@ -1413,7 +1496,871 @@ TEST_CASE("RepScanOps - Differential execution across CSSC/non-CSSC, 32B zero-sc
       CHECK(static_cast<uint64_t>(Sim.ReadXRegister(RcxReg)) == InitRCX);
       CHECK(Sim.ReadNzcv().GetFlags() == 0b1010U);
     }
+
+    // 4. Fault-atomicity on 64B RepCmps chunk 0: SrcAddr unmapped while DstAddr mapped leaves RDI/RSI/RCX/NZCV untouched.
+    {
+      fextl::vector<uint8_t> Code {0xFC}; // cld
+      AppendRepCmps(Code, 1, /*REPE=*/true);
+      Code.push_back(0xC3);
+      Env.LoadCode(Code);
+
+      Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Env.CodeRIP(), 64, false, false);
+      auto Compiled = Env.Impl()->CompileCode(Env.Thread, Env.CodeRIP(), 64);
+      REQUIRE(Compiled.CompiledCode.BlockBegin != nullptr);
+      const uint8_t* EntryPtr = Compiled.CompiledCode.EntryPoints.at(Env.CodeRIP());
+
+      vixl::aarch64::Decoder Decoder;
+      vixl::aarch64::Simulator Sim(&Decoder, stdout, vixl::aarch64::SimStack(256 * 1024).Allocate());
+      Sim.DisableGCSCheck();
+
+      const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
+      const uint32_t RdiReg = SigCfg.SRAGPRMapping[FEXCore::X86State::REG_RDI];
+      const uint32_t RsiReg = SigCfg.SRAGPRMapping[FEXCore::X86State::REG_RSI];
+      const uint32_t RcxReg = SigCfg.SRAGPRMapping[FEXCore::X86State::REG_RCX];
+      const uint64_t ValidDst = reinterpret_cast<uint64_t>(Env.BufA());
+      const uint64_t FaultSrc = reinterpret_cast<uint64_t>(Env.GuardAfterB());
+      const uint64_t InitRCX = 256;
+
+      Sim.WriteXRegister(28, reinterpret_cast<int64_t>(Env.Thread->CurrentFrame));
+      Sim.WriteXRegister(RdiReg, static_cast<int64_t>(ValidDst));
+      Sim.WriteXRegister(RsiReg, static_cast<int64_t>(FaultSrc));
+      Sim.WriteXRegister(RcxReg, static_cast<int64_t>(InitRCX));
+      Sim.ReadNzcv().SetFlags(0b0101);
+
+      struct sigaction NewAct {}, OldAct {};
+      NewAct.sa_handler = FaultSignalHandler;
+      sigemptyset(&NewAct.sa_mask);
+      REQUIRE(sigaction(SIGSEGV, &NewAct, &OldAct) == 0);
+
+      bool Faulted = false;
+      if (sigsetjmp(g_FaultJmpBuf, 1) == 0) {
+        g_FaultJmpArmed = 1;
+        Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPtr));
+        g_FaultJmpArmed = 0;
+      } else {
+        Faulted = true;
+      }
+      REQUIRE(sigaction(SIGSEGV, &OldAct, nullptr) == 0);
+
+      CHECK(Faulted);
+      CHECK(static_cast<uint64_t>(Sim.ReadXRegister(RdiReg)) == ValidDst);
+      CHECK(static_cast<uint64_t>(Sim.ReadXRegister(RsiReg)) == FaultSrc);
+      CHECK(static_cast<uint64_t>(Sim.ReadXRegister(RcxReg)) == InitRCX);
+      CHECK(Sim.ReadNzcv().GetFlags() == 0b0101U);
+    }
 #endif
   }
 }
+
+// ============================================================================
+// 5. Round-2 MiscOps (WFET, Rounding Chain Fusion + LazyAFP, RDRAND)
+// ============================================================================
+
+TEST_CASE("MiscOps R2 - WFET bitfield scale/imm12, rounding chain fusion, LazyAFP elision, and RDRAND spill pruning", "[BranchAtomicMiscArm"
+                                                                                                                      "64Opt][MiscOps]") {
+  RequireDisassembly();
+
+  SECTION("WFET fuses TSCScale shift into ubfx+bfi / ubfx and uses imm12 cmp/add for Apple Silicon TSCScale=6 and 32") {
+    for (const uint64_t Scale : {0ULL, 6ULL, 32ULL}) {
+      CAPTURE(Scale);
+      TestEnv Env({
+        .CaptureDisasm = true,
+        .ConfigureFeatures =
+          [](FEXCore::HostFeatures& HF) {
+            HF.SupportsWFXT = true;
+            HF.SupportsECV = true;
+          },
+      });
+      Env.Impl()->Config.TSCScale = Scale;
+
+      // tpause rcx; ret (66 0F AE F1 C3)
+      const auto Lines = Env.CompileDisasm({0x66, 0x0F, 0xAE, 0xF1, 0xC3});
+      REQUIRE(CountContaining(Lines, "wfet ") >= 1);
+      if (Scale == 6ULL) {
+        CHECK(CountContaining(Lines, "ubfx x0, x4, #6, #26") == 1);
+        CHECK(CountContaining(Lines, "bfi x0, x5, #26, #32") == 1);
+        CHECK(CountContaining(Lines, "lsr x0, x0, #6") == 0);
+        CHECK(CountContaining(Lines, "cmp x2, #0x61a (1562)") == 1);
+        CHECK(CountContaining(Lines, "add x0, x1, #0x61a (1562)") == 1);
+        CHECK(CountContaining(Lines, "mov x3, #0x61a") == 0);
+      } else if (Scale == 32ULL) {
+        CHECK(CountContaining(Lines, "ubfx x0, x5, #0, #32") == 1);
+        CHECK(CountContaining(Lines, "bfi ") == 0);
+        CHECK(CountContaining(Lines, "lsr x0, x0, #32") == 0);
+        CHECK(CountContaining(Lines, "cmp x2, #0x1 (1)") == 1);
+        CHECK(CountContaining(Lines, "add x0, x1, #0x1 (1)") == 1);
+      } else {
+        CHECK(CountContaining(Lines, "bfi x0, x5, #32, #32") == 1);
+        CHECK(CountContaining(Lines, "cmp x2, x3") == 1);
+      }
+    }
+  }
+
+  SECTION("Chained vcvtps2ph (modes 0..3, 128-bit and 256-bit AVX128) fuses PopRoundingMode+PushRoundingMode to 1 pair of msr fpcr") {
+    TestEnv Env({
+      .CaptureDisasm = true,
+      .ConfigureFeatures =
+        [](FEXCore::HostFeatures& HF) {
+          HF.ProcessFeatures.SupportsAVX = true;
+          HF.ProcessFeatures.SupportsSVE256 = false;
+          HF.ProcessFeatures.SupportsSVE128 = false;
+        },
+    });
+
+    for (const uint8_t Imm : {0U, 1U, 2U, 3U}) {
+      CAPTURE(Imm);
+      // 4x vcvtps2ph xmm{0,2,4,6}, xmm{1,3,5,7}, Imm; ret
+      const fextl::vector<uint8_t> Chain128 {
+        0xC4, 0xE3, 0x79, 0x1D, 0xC8, Imm, // vcvtps2ph xmm0, xmm1, Imm
+        0xC4, 0xE3, 0x79, 0x1D, 0xDA, Imm, // vcvtps2ph xmm2, xmm3, Imm
+        0xC4, 0xE3, 0x79, 0x1D, 0xEC, Imm, // vcvtps2ph xmm4, xmm5, Imm
+        0xC4, 0xE3, 0x79, 0x1D, 0xFE, Imm, // vcvtps2ph xmm6, xmm7, Imm
+        0xC3,
+      };
+      const auto Lines = Env.CompileDisasm(Chain128);
+      CHECK(CountContaining(Lines, "fcvtn ") == 4);
+      CHECK(CountContaining(Lines, "mrs ") == 1);
+      CHECK(CountContaining(Lines, "msr fpcr,") == 2);
+    }
+
+    // 4x 256-bit AVX128 vcvtps2ph xmm{0,2,4,6}, ymm{1,3,5,7}, 3; ret
+    {
+      const fextl::vector<uint8_t> Chain256 {
+        0xC4, 0xE3, 0x7D, 0x1D, 0xC8, 0x03, // vcvtps2ph xmm0, ymm1, 3
+        0xC4, 0xE3, 0x7D, 0x1D, 0xDA, 0x03, // vcvtps2ph xmm2, ymm3, 3
+        0xC4, 0xE3, 0x7D, 0x1D, 0xEC, 0x03, // vcvtps2ph xmm4, ymm5, 3
+        0xC4, 0xE3, 0x7D, 0x1D, 0xFE, 0x03, // vcvtps2ph xmm6, ymm7, 3
+        0xC3,
+      };
+      const auto Lines = Env.CompileDisasm(Chain256);
+      CHECK(CountContaining(Lines, "fcvtn ") == 4);
+      CHECK(CountContaining(Lines, "fcvtn2 ") == 4);
+      CHECK(CountContaining(Lines, "mrs ") == 1);
+      CHECK(CountContaining(Lines, "msr fpcr,") == 2);
+    }
+
+    // Negative cases: MUST NOT fuse across faulting memory load, FP op, or mismatched rounding mode.
+    {
+      // vcvtps2ph xmm0, xmm1, 3; mov eax, [rdi]; vcvtps2ph xmm2, xmm3, 3; ret
+      const auto FaultSep = Env.CompileDisasm({0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x03, 0x8B, 0x07, 0xC4, 0xE3, 0x79, 0x1D, 0xDA, 0x03, 0xC3});
+      CHECK(CountContaining(FaultSep, "msr fpcr,") == 4);
+
+      // vcvtps2ph xmm0, xmm1, 3; addss xmm4, xmm5; vcvtps2ph xmm2, xmm3, 3; ret
+      const auto FpSep =
+        Env.CompileDisasm({0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x03, 0xF3, 0x0F, 0x58, 0xE5, 0xC4, 0xE3, 0x79, 0x1D, 0xDA, 0x03, 0xC3});
+      CHECK(CountContaining(FpSep, "msr fpcr,") == 4);
+
+      // vcvtps2ph xmm0, xmm1, 3; vcvtps2ph xmm2, xmm3, 0; ret (different rounding modes)
+      const auto DiffMode = Env.CompileDisasm({0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x03, 0xC4, 0xE3, 0x79, 0x1D, 0xDA, 0x00, 0xC3});
+      CHECK(CountContaining(DiffMode, "msr fpcr,") == 4);
+    }
+
+    // Direct-IR negative cases for FindPairedPushBefore(): OP_MEMCPY (OutDstAddress / OutSrcAddress)
+    // and OP_PUSHTWO (in-place Addr) writing SavedReg between PushRoundingMode and PopRoundingMode
+    // MUST block pairing and chaining fusion.
+    {
+      using namespace FEXCore::IR;
+      const PhysicalRegister DynX20 {RegClass::GPR, 0};
+      const PhysicalRegister DynX21 {RegClass::GPR, 1};
+      const PhysicalRegister FixRDI {RegClass::GPRFixed, FEXCore::X86State::REG_RDI};
+      const PhysicalRegister FixRSI {RegClass::GPRFixed, FEXCore::X86State::REG_RSI};
+      const PhysicalRegister FixRCX {RegClass::GPRFixed, FEXCore::X86State::REG_RCX};
+      const PhysicalRegister FixRAX {RegClass::GPRFixed, FEXCore::X86State::REG_RAX};
+
+      auto RunClobberCase = [&](int Kind) {
+        FEXCore::Utils::PooledAllocatorMalloc Allocator;
+        IREmitter IREmit(Allocator, false);
+        IREmit.ReownOrClaimBuffer();
+        auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+        auto Block = IREmit.CreateCodeNode();
+        IREmit.SetCurrentCodeBlock(Block);
+        Header.first->Blocks = IREmit.WrapNode(Block);
+
+        auto Push1 = IREmit._PushRoundingMode(3);
+        Push1.Node->Reg = DynX20.Raw;
+        if (Kind == 0) {
+          // OP_MEMCPY writes SavedReg via OutDstAddress.
+          auto Dir = IREmit._InlineConstant(1);
+          auto Len = IREmit._InlineConstant(8);
+          IREmit._MemCpy(false, OpSize::i8Bit, OrderedNodeWrapper::FromImmediate(FixRDI.Raw), OrderedNodeWrapper::FromImmediate(FixRSI.Raw),
+                         IREmit.WrapNode(Len), IREmit.WrapNode(Dir), OrderedNodeWrapper::FromImmediate(DynX20.Raw),
+                         OrderedNodeWrapper::FromImmediate(DynX21.Raw));
+        } else if (Kind == 1) {
+          // OP_MEMCPY writes SavedReg via OutSrcAddress.
+          auto Dir = IREmit._InlineConstant(1);
+          auto Len = IREmit._InlineConstant(8);
+          IREmit._MemCpy(false, OpSize::i8Bit, OrderedNodeWrapper::FromImmediate(FixRDI.Raw), OrderedNodeWrapper::FromImmediate(FixRSI.Raw),
+                         IREmit.WrapNode(Len), IREmit.WrapNode(Dir), OrderedNodeWrapper::FromImmediate(DynX21.Raw),
+                         OrderedNodeWrapper::FromImmediate(DynX20.Raw));
+        } else {
+          // OP_PUSHTWO mutates SavedReg in-place via pre-indexed stp on Addr.
+          IREmit._PushTwo(OpSize::i64Bit, OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(FixRAX.Raw),
+                          OrderedNodeWrapper::FromImmediate(FixRCX.Raw), OrderedNodeWrapper::FromImmediate(DynX20.Raw));
+        }
+        IREmit._PopRoundingMode(OrderedNodeWrapper::FromImmediate(DynX20.Raw));
+        auto Push2 = IREmit._PushRoundingMode(3);
+        Push2.Node->Reg = DynX21.Raw;
+        IREmit._PopRoundingMode(OrderedNodeWrapper::FromImmediate(DynX21.Raw));
+        IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                             IREmit.Invalid());
+        Header.first->PostRA = true;
+        return Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      };
+
+      for (int Kind : {0, 1, 2}) {
+        CAPTURE(Kind);
+        const auto Lines = RunClobberCase(Kind);
+        CHECK(CountContaining(Lines, "msr fpcr,") == 4);
+      }
+    }
+  }
+
+  SECTION("LazyAFP inline PopRoundingMode elides redundant AFPActive double-store when paired with PushRoundingMode") {
+    TestEnv Env({
+      .CaptureDisasm = true,
+      .ConfigureFeatures =
+        [](FEXCore::HostFeatures& HF) {
+          HF.SupportsAFP = true;
+          HF.ProcessFeatures.LazyAFP = true;
+        },
+    });
+    const auto StoreTok = fextl::fmt::format("strb w0, [x28, #{}]", offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+    // 2x vcvtps2ph xmm{0,2}, xmm{1,3}, 3; ret
+    const auto Lines = Env.CompileDisasm({0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x03, 0xC4, 0xE3, 0x79, 0x1D, 0xDA, 0x03, 0xC3});
+    CHECK(CountContaining(Lines, "msr fpcr,") == 3); // 1 cold LazyAFP enable + 1 push + 1 pop
+    // Only the single cold LazyAFP enable stub writes AFPActive (zero inline PopRoundingMode strb).
+    CHECK(CountContaining(Lines, StoreTok) == 1);
+  }
+
+  SECTION("RDRAND software fallback prunes PushDynamicRegs/PopDynamicRegs, NZCV, FPCR, and callee-saved static GPRs") {
+    TestEnv Env({
+      .CaptureDisasm = true,
+      .ConfigureConfig = []() { FEXCore::Config::Set(FEXCore::Config::CONFIG_SOFTWARERNG, "1"); },
+      .ConfigureFeatures =
+        [](FEXCore::HostFeatures& HF) {
+          HF.SupportsRAND = false;
+          HF.SupportsAFP = true;
+        },
+    });
+    Env.Impl()->HostRNGAvailable = true;
+
+    // rdrand rax; ret (48 0F C7 F0 C3)
+    const auto Lines = Env.CompileDisasm({0x48, 0x0F, 0xC7, 0xF0, 0xC3});
+    CHECK(CountContaining(Lines, "blr x1") == 1);
+    CHECK(CountContaining(Lines, "mrs x") == 0);         // zero mrs nzcv, zero mrs fpcr
+    CHECK(CountContaining(Lines, "msr fpcr,") == 0);     // zero FPCR write
+    CHECK(CountContaining(Lines, "msr nzcv,") == 0);     // zero NZCV restore
+    CHECK(CountContaining(Lines, "stp x18, x30,") == 0); // PushDynamicRegs skipped
+    CHECK(CountContaining(Lines, "ldp x18, x30,") == 0); // PopDynamicRegs skipped
+    CHECK(CountContaining(Lines, "str x19,") == 0);      // callee-saved static GPR x19 not spilled
+    CHECK(CountContaining(Lines, "stp x19, x29,") == 0); // only x29 spilled (not x19)
+
+    // Negative test: live caller-saved dynamic GPR (r30) across OP_RDRAND MUST emit PushDynamicRegs/PopDynamicRegs.
+    {
+      using namespace FEXCore::IR;
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      // On Linux x64, GeneralRegisters[5] == r30 (caller-saved dynamic GPR).
+      const PhysicalRegister DynCallerSaved {RegClass::GPR, 5};
+      const PhysicalRegister DynDest {RegClass::GPR, 0};
+      const PhysicalRegister FixedRAX {RegClass::GPRFixed, FEXCore::X86State::REG_RAX};
+      auto ConstNode = IREmit._Constant(0x1234);
+      ConstNode.Node->Reg = DynCallerSaved.Raw;
+      auto Rdr = IREmit._RDRAND(false);
+      Rdr.Node->Reg = DynDest.Raw;
+      auto Sum =
+        IREmit._Add(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynDest.Raw), OrderedNodeWrapper::FromImmediate(DynCallerSaved.Raw));
+      Sum.Node->Reg = FixedRAX.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto LiveLines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(LiveLines, "stp x18, x30,") == 1);
+      CHECK(CountContaining(LiveLines, "ldp x18, x30,") == 1);
+    }
+  }
+}
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("MiscOps R2 - VIXL simulated chained vcvtps2ph (modes 0..3) and RDRAND software fallback", "[BranchAtomicMiscArm64Opt]["
+                                                                                                     "MiscOps]") {
+  // 1. Simulated 4x chained vcvtps2ph: verify FPCR write count, observed RMode at every fcvtn, and restored FPCR/NZCV.
+  {
+    class RoundingChainSim final : public vixl::aarch64::Simulator {
+    public:
+      explicit RoundingChainSim(vixl::aarch64::Decoder* Decoder)
+        : vixl::aarch64::Simulator(Decoder, stdout, vixl::aarch64::SimStack(256 * 1024).Allocate()) {
+        DisableGCSCheck();
+      }
+
+      uint64_t SimFPCR {};
+      uint32_t FpcrWrites {};
+      bool ExitedViaIndirectBranch {};
+      std::vector<uint64_t> ObservedAtFcvtn;
+
+      void Visit(vixl::aarch64::Metadata* metadata, const vixl::aarch64::Instruction* instr) override {
+        const uint32_t Bits = instr->GetInstructionBits();
+        if ((Bits & 0xFFFF'FFE0U) == 0xD53B'4400U) { // mrs xRt, fpcr
+          WriteXRegister(Bits & 0x1FU, static_cast<int64_t>(SimFPCR));
+          return;
+        }
+        if ((Bits & 0xFFFF'FFE0U) == 0xD51B'4400U) { // msr fpcr, xRt
+          SimFPCR = static_cast<uint64_t>(ReadXRegister(Bits & 0x1FU));
+          ++FpcrWrites;
+          return;
+        }
+        if ((Bits & 0xBFFF'FC00U) == 0x0E21'6800U) { // fcvtn / fcvtn2
+          ObservedAtFcvtn.push_back(SimFPCR);
+        }
+        if ((Bits & 0xFFFF'FC1FU) == 0xD61F'0000U) { // br xRn (block exit)
+          ExitedViaIndirectBranch = true;
+          WritePc(vixl::aarch64::Simulator::kEndOfSimAddress);
+          return;
+        }
+        vixl::aarch64::Simulator::Visit(metadata, instr);
+      }
+    };
+
+    TestEnv Env({
+      .CaptureDisasm = false,
+      .ForExecution = true,
+      .DisableVixlIndirectCalls = true,
+      .ConfigureFeatures =
+        [](FEXCore::HostFeatures& HF) {
+          HF.SupportsAFP = true;
+          HF.ProcessFeatures.LazyAFP = true;
+          HF.ProcessFeatures.SupportsAVX = true;
+          HF.ProcessFeatures.SupportsSVE256 = false;
+          HF.ProcessFeatures.SupportsSVE128 = false;
+        },
+    });
+
+    constexpr std::array<uint32_t, 4> X86ToArmRMode {0U, 2U, 1U, 3U};
+    vixl::aarch64::Decoder Decoder;
+    RoundingChainSim Sim(&Decoder);
+
+    auto RunChainCase = [&](const fextl::vector<uint8_t>& Bytes, uint8_t Imm, size_t ExpectedFcvtns) {
+      Env.LoadCode(Bytes);
+      Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Env.CodeRIP(), 64, false, false);
+      auto Compiled = Env.Impl()->CompileCode(Env.Thread, Env.CodeRIP(), 64);
+      REQUIRE(Compiled.CompiledCode.BlockBegin != nullptr);
+      const uint8_t* EntryPtr = Compiled.CompiledCode.EntryPoints.at(Env.CodeRIP());
+
+      for (uint32_t StartArmMode = 0; StartArmMode < 4; ++StartArmMode) {
+        CAPTURE(Imm, StartArmMode, ExpectedFcvtns);
+        const uint64_t StartFPCR = 0x0200'0006ULL | (static_cast<uint64_t>(StartArmMode) << 22);
+        const uint64_t ExpectedFcvtnFPCR = 0x0200'0006ULL | (static_cast<uint64_t>(X86ToArmRMode[Imm]) << 22);
+
+        auto* Frame = Env.Thread->CurrentFrame;
+        Frame->AFPActive = 1;
+        auto* StackPtr = reinterpret_cast<uint64_t*>(Env.StackTop() - 16);
+        *StackPtr = Env.StopRIP;
+        const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
+
+        Sim.SimFPCR = StartFPCR;
+        Sim.FpcrWrites = 0;
+        Sim.ExitedViaIndirectBranch = false;
+        Sim.ObservedAtFcvtn.clear();
+        Sim.WriteXRegister(28, reinterpret_cast<int64_t>(Frame));
+        Sim.WriteXRegister(29, static_cast<int64_t>(Frame->State.callret_sp));
+        Sim.WriteXRegister(SigCfg.SRAGPRMapping[FEXCore::X86State::REG_RSP], reinterpret_cast<int64_t>(StackPtr));
+        Sim.ReadNzcv().SetN(1);
+        Sim.ReadNzcv().SetZ(0);
+        Sim.ReadNzcv().SetC(0);
+        Sim.ReadNzcv().SetV(1);
+
+        Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPtr));
+        REQUIRE(Sim.ExitedViaIndirectBranch);
+
+        REQUIRE(Sim.ObservedAtFcvtn.size() == ExpectedFcvtns);
+        for (const uint64_t Obs : Sim.ObservedAtFcvtn) {
+          CHECK(Obs == ExpectedFcvtnFPCR);
+        }
+        CHECK(Sim.SimFPCR == StartFPCR);
+        CHECK(Frame->AFPActive != 0);
+        CHECK(Sim.ReadNzcv().GetN() == 1U);
+        CHECK(Sim.ReadNzcv().GetZ() == 0U);
+        CHECK(Sim.ReadNzcv().GetC() == 0U);
+        CHECK(Sim.ReadNzcv().GetV() == 1U);
+        const bool Match = (StartArmMode == X86ToArmRMode[Imm]);
+        const uint32_t ExpectedWrites = (Imm == 3U) ? 2U : (Match ? 0U : 2U);
+        CHECK(Sim.FpcrWrites == ExpectedWrites);
+      }
+    };
+
+    for (const uint8_t Imm : {0U, 1U, 2U, 3U}) {
+      const fextl::vector<uint8_t> Chain128 {
+        0xC4, 0xE3, 0x79, 0x1D, 0xC8, Imm,  0xC4, 0xE3, 0x79, 0x1D, 0xDA, Imm,  0xC4,
+        0xE3, 0x79, 0x1D, 0xEC, Imm,  0xC4, 0xE3, 0x79, 0x1D, 0xFE, Imm,  0x0F, 0x0B, // ud2
+      };
+      RunChainCase(Chain128, Imm, 4);
+
+      const fextl::vector<uint8_t> Chain256 {
+        0xC4, 0xE3, 0x7D, 0x1D, 0xC8, Imm,  0xC4, 0xE3, 0x7D, 0x1D, 0xDA, Imm,  0xC4,
+        0xE3, 0x7D, 0x1D, 0xEC, Imm,  0xC4, 0xE3, 0x7D, 0x1D, 0xFE, Imm,  0x0F, 0x0B, // ud2
+      };
+      RunChainCase(Chain256, Imm, 8);
+    }
+  }
+
+  // 2. Execution verification for RDRAND software fallback (preserves callee-saved GPRs & XMM, sets CF=1, clears OF/SF/ZF/AF/PF).
+  {
+    TestEnv Env({
+      .CaptureDisasm = false,
+      .ForExecution = true,
+      .ConfigureConfig = []() { FEXCore::Config::Set(FEXCore::Config::CONFIG_SOFTWARERNG, "1"); },
+      .ConfigureFeatures =
+        [](FEXCore::HostFeatures& HF) {
+          HF.SupportsRAND = false;
+          HF.SupportsFlagM = true;
+        },
+    });
+    Env.Impl()->HostRNGAvailable = true;
+
+    // rdrand rax; pushfq; pop r11; ret
+    Env.LoadCode({0x48, 0x0F, 0xC7, 0xF0, 0x9C, 0x41, 0x5B, 0xC3});
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_RBX] = 0xCAFE'BABE'DEAD'BEEFULL;
+    Frame->State.gregs[FEXCore::X86State::REG_R14] = 0x1122'3344'5566'7788ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_R15] = 0x99AA'BBCC'DDEE'FF00ULL;
+    Frame->State.xmm.sse.data[0][0] = 0x1234'5678'9ABC'DEF0ULL;
+    Frame->State.xmm.sse.data[0][1] = 0x0FED'CBA9'8765'4321ULL;
+    Env.RunGuest();
+
+    CHECK((Frame->State.gregs[FEXCore::X86State::REG_R11] & RFLAGS_ARITH_MASK) == RFLAGS_CF);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RBX] == 0xCAFE'BABE'DEAD'BEEFULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R14] == 0x1122'3344'5566'7788ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R15] == 0x99AA'BBCC'DDEE'FF00ULL);
+    CHECK(Frame->State.xmm.sse.data[0][0] == 0x1234'5678'9ABC'DEF0ULL);
+    CHECK(Frame->State.xmm.sse.data[0][1] == 0x0FED'CBA9'8765'4321ULL);
+  }
+}
+#endif
+
+// ============================================================================
+// 6. Round-2 AtomicOps (CAS/CASPair dead-Expected & aliasing, FetchSub/And const)
+// ============================================================================
+
+TEST_CASE("AtomicOps R2 - LSE CAS/CASPair dead-Expected/aliasing, AtomicFetchSub/And const folding, and AtomicFetchNeg dead-Dst", "[BranchA"
+                                                                                                                                  "tomicMis"
+                                                                                                                                  "cArm64Op"
+                                                                                                                                  "t]["
+                                                                                                                                  "AtomicOp"
+                                                                                                                                  "s]") {
+  RequireDisassembly();
+
+  TestEnv Env({
+    .CaptureDisasm = true,
+    .ConfigureFeatures =
+      [](FEXCore::HostFeatures& HF) {
+        HF.SupportsAtomics = true;
+        HF.SupportsFlagM = true;
+      },
+  });
+
+  using namespace FEXCore::IR;
+  const PhysicalRegister DynX20 {RegClass::GPR, 0};                               // x20
+  const PhysicalRegister DynX21 {RegClass::GPR, 1};                               // x21
+  const PhysicalRegister DynX22 {RegClass::GPR, 2};                               // x22
+  const PhysicalRegister DynX23 {RegClass::GPR, 3};                               // x23
+  const PhysicalRegister FixRAX {RegClass::GPRFixed, FEXCore::X86State::REG_RAX}; // x4
+  const PhysicalRegister FixRDX {RegClass::GPRFixed, FEXCore::X86State::REG_RDX}; // x5
+  const PhysicalRegister FixRBX {RegClass::GPRFixed, FEXCore::X86State::REG_RBX}; // x6
+  const PhysicalRegister FixRCX {RegClass::GPRFixed, FEXCore::X86State::REG_RCX}; // x7
+  const PhysicalRegister FixRDI {RegClass::GPRFixed, FEXCore::X86State::REG_RDI}; // x11
+
+  SECTION("LSE CAS executes in place in dead Expected when Dst aliases Addr or is dead, and preserves live Expected") {
+    // 1. Dst == Addr (x11), Expected dead dynamic GPR (x20) -> casal x20, x7, [x11]; mov x11, x20 (2 insns, 0 TMP2 moves!)
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      auto Cas = IREmit._CAS(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(FixRCX.Raw),
+                             OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+      Cas.Node->Reg = FixRDI.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "casal x20, x7, [x11]") == 1);
+      CHECK(CountContaining(Lines, "mov x11, x20") == 1);
+      CHECK(CountContaining(Lines, "mov x1,") == 0);
+    }
+
+    // 2. Both Expected (x20) and Dst (x21) dead dynamic GPRs -> single casal x20, x7, [x11] (1 insn!)
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      auto Cas = IREmit._CAS(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(FixRCX.Raw),
+                             OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+      Cas.Node->Reg = DynX21.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "casal x20, x7, [x11]") == 1);
+      CHECK(CountContaining(Lines, "mov x21,") == 0);
+      CHECK(CountContaining(Lines, "mov x1,") == 0);
+    }
+
+    // 3. Negative: Expected (x20) LIVE after CAS and Dst == Addr (x11) -> MUST bounce through TMP2 (x1) without clobbering x20!
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      auto Cas = IREmit._CAS(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(FixRCX.Raw),
+                             OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+      Cas.Node->Reg = FixRDI.Raw;
+      auto Use = IREmit._Add(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+      Use.Node->Reg = FixRAX.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "mov x1, x20") == 1);
+      CHECK(CountContaining(Lines, "casal x1, x7, [x11]") == 1);
+      CHECK(CountContaining(Lines, "mov x11, x1") == 1);
+    }
+  }
+
+  SECTION("LSE CASPair avoids clobbering aliased Addr/Desired and runs in place in dead Expected pair when Dst is non-pair") {
+    // 1. Aliasing safety: Dst=x20:x21 (even-odd pair), MemSrc=x20 (aliases Dst0!), Expected=x4:x5 -> MUST NOT clobber x20 before caspal!
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      IREmit._CASPair(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(FixRAX.Raw), OrderedNodeWrapper::FromImmediate(FixRDX.Raw),
+                      OrderedNodeWrapper::FromImmediate(FixRBX.Raw), OrderedNodeWrapper::FromImmediate(FixRCX.Raw),
+                      OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(DynX20.Raw),
+                      OrderedNodeWrapper::FromImmediate(DynX21.Raw));
+      auto Use = IREmit._Add(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(DynX21.Raw));
+      Use.Node->Reg = FixRAX.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      const auto CaspalIdx = FindFirstContaining(Lines, "caspal x2, x3, x6, x7, [x20]");
+      REQUIRE(CaspalIdx.has_value());
+      for (size_t i = 0; i < *CaspalIdx; ++i) {
+        CHECK(Lines[i].find("mov x20,") == std::string::npos);
+      }
+      CHECK(CountContaining(Lines, "mov x20, x2") == 1);
+      CHECK(CountContaining(Lines, "mov x21, x3") == 1);
+    }
+
+    // 2. Non-pair Dst (x4:x6), dead even-odd Expected (x20:x21), pair Desired (x22:x23) -> 0 pre-moves!
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      IREmit._CASPair(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(DynX21.Raw),
+                      OrderedNodeWrapper::FromImmediate(DynX22.Raw), OrderedNodeWrapper::FromImmediate(DynX23.Raw),
+                      OrderedNodeWrapper::FromImmediate(FixRDI.Raw), OrderedNodeWrapper::FromImmediate(FixRAX.Raw),
+                      OrderedNodeWrapper::FromImmediate(FixRBX.Raw));
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      const auto CaspalIdx = FindFirstContaining(Lines, "caspal x20, x21, x22, x23, [x11]");
+      REQUIRE(CaspalIdx.has_value());
+      CHECK(*CaspalIdx == 0); // zero pre-moves!
+      CHECK(CountContaining(Lines, "mov x4, x20") == 1);
+      CHECK(CountContaining(Lines, "mov x6, x21") == 1);
+    }
+  }
+
+  SECTION("LSE AtomicFetchSub(0), AtomicFetchAnd(~0) drop neg/mvn while preserving Acquire-Release non-XZR Dst, and AtomicFetchNeg skips "
+          "dead mov") {
+    // 1. AtomicFetchSub(0) -> single ldaddal wzr, w21, [x11] (no neg)
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      auto C0 = IREmit._Constant(0);
+      C0.Node->Reg = DynX20.Raw;
+      auto Sub =
+        IREmit._AtomicFetchSub(OpSize::i32Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+      Sub.Node->Reg = DynX21.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "neg ") == 0);
+      CHECK(CountContaining(Lines, "ldaddal wzr, w21, [x11]") == 1);
+    }
+
+    // 2. AtomicFetchAnd(0) keeps ldclral (no swpal) to preserve main's zero-and LSE lowering invariant
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      auto C0 = IREmit._Constant(0);
+      C0.Node->Reg = DynX20.Raw;
+      auto And =
+        IREmit._AtomicFetchAnd(OpSize::i32Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+      And.Node->Reg = DynX21.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "swpal") == 0);
+      CHECK(CountContaining(Lines, "ldclral w1, w21, [x11]") == 1);
+    }
+
+    // 3. AtomicFetchAnd(0xFFFF for i16) -> single ldclralh wzr, w21, [x11] (no mvn)
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      auto CAll = IREmit._Constant(0xFFFFULL);
+      CAll.Node->Reg = DynX20.Raw;
+      auto And =
+        IREmit._AtomicFetchAnd(OpSize::i16Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw), OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+      And.Node->Reg = DynX21.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "mvn ") == 0);
+      CHECK(CountContaining(Lines, "ldclralh wzr, w21, [x11]") == 1);
+    }
+
+    // 4. AtomicFetchNeg with Dst == Addr (dead dynamic GPR x20) drops trailing mov x20, x1
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      auto Neg = IREmit._AtomicFetchNeg(OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw));
+      Neg.Node->Reg = DynX20.Raw;
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      Header.first->PostRA = true;
+
+      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      CHECK(CountContaining(Lines, "casal x1, x2, [x20]") == 1);
+      CHECK(CountContaining(Lines, "mov x20, x1") == 0);
+    }
+
+    // 5. Negative cases for FindPrecedingConstValue(): intervening OP_MEMCPY (OutDstAddress /
+    // OutSrcAddress) or OP_PUSHTWO (in-place Addr) clobbering the constant dynamic GPR MUST
+    // prevent AtomicFetchAnd/AtomicFetchSub from folding to swpal/ldclral/ldaddal wzr.
+    {
+      const PhysicalRegister FixRSI {RegClass::GPRFixed, FEXCore::X86State::REG_RSI};
+      const PhysicalRegister FixRCX {RegClass::GPRFixed, FEXCore::X86State::REG_RCX};
+      const PhysicalRegister FixRAX {RegClass::GPRFixed, FEXCore::X86State::REG_RAX};
+
+      auto EmitClobberedAtomic = [&](int ClobberKind, bool IsSub, uint64_t ConstVal) {
+        FEXCore::Utils::PooledAllocatorMalloc Allocator;
+        IREmitter IREmit(Allocator, false);
+        IREmit.ReownOrClaimBuffer();
+        auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+        auto Block = IREmit.CreateCodeNode();
+        IREmit.SetCurrentCodeBlock(Block);
+        Header.first->Blocks = IREmit.WrapNode(Block);
+
+        auto C = IREmit._Constant(static_cast<int64_t>(ConstVal));
+        C.Node->Reg = DynX20.Raw;
+        if (ClobberKind == 0) {
+          // OP_MEMCPY writes DynX20 via OutDstAddress.
+          auto Dir = IREmit._InlineConstant(1);
+          auto Len = IREmit._InlineConstant(8);
+          IREmit._MemCpy(false, OpSize::i8Bit, OrderedNodeWrapper::FromImmediate(FixRDI.Raw), OrderedNodeWrapper::FromImmediate(FixRSI.Raw),
+                         IREmit.WrapNode(Len), IREmit.WrapNode(Dir), OrderedNodeWrapper::FromImmediate(DynX20.Raw),
+                         OrderedNodeWrapper::FromImmediate(DynX22.Raw));
+        } else if (ClobberKind == 1) {
+          // OP_MEMCPY writes DynX20 via OutSrcAddress.
+          auto Dir = IREmit._InlineConstant(1);
+          auto Len = IREmit._InlineConstant(8);
+          IREmit._MemCpy(false, OpSize::i8Bit, OrderedNodeWrapper::FromImmediate(FixRDI.Raw), OrderedNodeWrapper::FromImmediate(FixRSI.Raw),
+                         IREmit.WrapNode(Len), IREmit.WrapNode(Dir), OrderedNodeWrapper::FromImmediate(DynX22.Raw),
+                         OrderedNodeWrapper::FromImmediate(DynX20.Raw));
+        } else {
+          // OP_PUSHTWO mutates DynX20 in-place via pre-indexed stp on Addr.
+          IREmit._PushTwo(OpSize::i64Bit, OpSize::i64Bit, OrderedNodeWrapper::FromImmediate(FixRAX.Raw),
+                          OrderedNodeWrapper::FromImmediate(FixRCX.Raw), OrderedNodeWrapper::FromImmediate(DynX20.Raw));
+        }
+        if (IsSub) {
+          auto Sub = IREmit._AtomicFetchSub(OpSize::i32Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw),
+                                            OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+          Sub.Node->Reg = DynX21.Raw;
+        } else {
+          auto And = IREmit._AtomicFetchAnd(OpSize::i32Bit, OrderedNodeWrapper::FromImmediate(DynX20.Raw),
+                                            OrderedNodeWrapper::FromImmediate(FixRDI.Raw));
+          And.Node->Reg = DynX21.Raw;
+        }
+        IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                             IREmit.Invalid());
+        Header.first->PostRA = true;
+        return Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP());
+      };
+
+      for (int ClobberKind : {0, 1, 2}) {
+        CAPTURE(ClobberKind);
+        // OP_CONSTANT(0) -> clobber -> AtomicFetchSub MUST keep neg + ldaddal (no ldaddal wzr).
+        const auto SubLines = EmitClobberedAtomic(ClobberKind, /*IsSub=*/true, 0ULL);
+        CHECK(CountContaining(SubLines, "neg w1, w20") == 1);
+        CHECK(CountContaining(SubLines, "ldaddal wzr,") == 0);
+
+        // OP_CONSTANT(0) -> clobber -> AtomicFetchAnd MUST keep mvn + ldclral (no swpal wzr).
+        const auto And0Lines = EmitClobberedAtomic(ClobberKind, /*IsSub=*/false, 0ULL);
+        CHECK(CountContaining(And0Lines, "mvn w1, w20") == 1);
+        CHECK(CountContaining(And0Lines, "swpal wzr,") == 0);
+
+        // OP_CONSTANT(~0) -> clobber -> AtomicFetchAnd MUST keep mvn + ldclral (no ldclral wzr).
+        const auto AndAllLines = EmitClobberedAtomic(ClobberKind, /*IsSub=*/false, ~0ULL);
+        CHECK(CountContaining(AndAllLines, "mvn w1, w20") == 1);
+        CHECK(CountContaining(AndAllLines, "ldclral wzr,") == 0);
+      }
+    }
+  }
+}
+
+#if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
+TEST_CASE("AtomicOps R2 - Simulated execution of LSE CAS/CASPair and constant AtomicFetchSub/And/Neg", "[BranchAtomicMiscArm64Opt]["
+                                                                                                       "AtomicOps]") {
+  if (!HostCanExecuteAtomics()) {
+    SKIP("Host lacks LSE atomics");
+  }
+
+  TestEnv Env({
+    .CaptureDisasm = false,
+    .ForExecution = true,
+    .ConfigureFeatures = [](FEXCore::HostFeatures& HF) { HF.SupportsAtomics = true; },
+  });
+
+  // 1. lock cmpxchg16b [rdi] (hit and miss)
+  {
+    // F0 48 0F C7 0F = lock cmpxchg16b [rdi]; 0F 94 C1 = sete cl; C3 = ret
+    const fextl::vector<uint8_t> Code {0xF0, 0x48, 0x0F, 0xC7, 0x0F, 0x0F, 0x94, 0xC1, 0xC3};
+    auto* Slot = reinterpret_cast<uint64_t*>(Env.BufA());
+    Slot[0] = 0x1111'2222'3333'4444ULL;
+    Slot[1] = 0x5555'6666'7777'8888ULL;
+
+    Env.LoadCode(Code);
+    // Hit case: RDX:RAX matches Slot[1]:Slot[0], replaced by RCX:RBX.
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Slot);
+    State.gregs[FEXCore::X86State::REG_RAX] = Slot[0];
+    State.gregs[FEXCore::X86State::REG_RDX] = Slot[1];
+    State.gregs[FEXCore::X86State::REG_RBX] = 0xAAAA'BBBB'CCCC'DDDDULL;
+    State.gregs[FEXCore::X86State::REG_RCX] = 0x9999'8888'7777'6666ULL;
+    Env.RunGuest();
+    CHECK(Slot[0] == 0xAAAA'BBBB'CCCC'DDDDULL);
+    CHECK(Slot[1] == 0x9999'8888'7777'6666ULL);
+    CHECK((State.gregs[FEXCore::X86State::REG_RCX] & 0xFFU) == 1U);
+
+    // Miss case: RDX:RAX differs, returns current Slot[1]:Slot[0] and clears ZF.
+    State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Slot);
+    State.gregs[FEXCore::X86State::REG_RAX] = 0x1234ULL;
+    State.gregs[FEXCore::X86State::REG_RDX] = 0x5678ULL;
+    State.gregs[FEXCore::X86State::REG_RBX] = 0xDEAD'BEEFULL;
+    State.gregs[FEXCore::X86State::REG_RCX] = 0xCAFE'BABEULL;
+    Env.RunGuest();
+    CHECK(Slot[0] == 0xAAAA'BBBB'CCCC'DDDDULL);
+    CHECK(Slot[1] == 0x9999'8888'7777'6666ULL);
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == 0xAAAA'BBBB'CCCC'DDDDULL);
+    CHECK(State.gregs[FEXCore::X86State::REG_RDX] == 0x9999'8888'7777'6666ULL);
+    CHECK((State.gregs[FEXCore::X86State::REG_RCX] & 0xFFU) == 0U);
+  }
+
+  // 2. lock sub [rdi], rcx(0); lock and [rsi], rcx(0); lock and [rdx], rcx(-1); lock neg [r8]
+  {
+    const fextl::vector<uint8_t> Code {
+      0x31, 0xC9,                               // xor ecx, ecx
+      0xF0, 0x48, 0x29, 0x0F,                   // lock sub [rdi], rcx
+      0x0F, 0x94, 0xC0,                         // sete al  (ZF from sub 0)
+      0xF0, 0x48, 0x21, 0x0E,                   // lock and [rsi], rcx (clears [rsi] to 0)
+      0x0F, 0x94, 0xC3,                         // sete bl  (ZF=1)
+      0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, // mov rcx, -1
+      0xF0, 0x48, 0x21, 0x0A,                   // lock and [rdx], rcx (preserves [rdx])
+      0x0F, 0x94, 0xC1,                         // sete cl  (ZF=0 for nonzero [rdx])
+      0xF0, 0x49, 0xF7, 0x18,                   // lock neg qword ptr [r8]
+      0x31, 0xD2,                               // xor edx, edx (kills flags from lock neg)
+      0xC3,                                     // ret
+    };
+    auto* Slots = reinterpret_cast<uint64_t*>(Env.BufA());
+    Slots[0] = 0x1234'5678'9ABC'DEF0ULL;
+    Slots[1] = 0xDEAD'BEEF'CAFE'BABEULL;
+    Slots[2] = 0x0102'0304'0506'0708ULL;
+    Slots[3] = 42ULL;
+
+    Env.LoadCode(Code);
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(&Slots[0]);
+    State.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uint64_t>(&Slots[1]);
+    State.gregs[FEXCore::X86State::REG_RDX] = reinterpret_cast<uint64_t>(&Slots[2]);
+    State.gregs[FEXCore::X86State::REG_R8] = reinterpret_cast<uint64_t>(&Slots[3]);
+    Env.RunGuest();
+
+    CHECK(Slots[0] == 0x1234'5678'9ABC'DEF0ULL);
+    CHECK((State.gregs[FEXCore::X86State::REG_RAX] & 0xFFU) == 0U);
+    CHECK(Slots[1] == 0ULL);
+    CHECK((State.gregs[FEXCore::X86State::REG_RBX] & 0xFFU) == 1U);
+    CHECK(Slots[2] == 0x0102'0304'0506'0708ULL);
+    CHECK((State.gregs[FEXCore::X86State::REG_RCX] & 0xFFU) == 0U);
+    CHECK(Slots[3] == static_cast<uint64_t>(-42LL));
+  }
+}
+#endif
 #endif
