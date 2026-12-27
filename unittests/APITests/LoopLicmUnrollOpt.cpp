@@ -1534,8 +1534,10 @@ TEST_CASE("LoopLicmUnrollOpt - B4 guarded diamond shared-preheader and multi-blo
       // Indexed named vector constant load (`ldr q..., [x..., #...]`) appears ONCE before Guard!
       CHECK(CountInRange(Lines, 0, *GuardBranch - 1, "ldr q") == 1);
       CHECK(CountInRange(Lines, *GuardBranch, Lines.size() - 1, "ldr q15") == 0);
-      // Unrolled-only Limit (`#0x40 (64)`) stays strictly AFTER Guard's branch (not paid on short trips).
-      CHECK(CountInRange(Lines, 0, *GuardBranch, "#0x40 (64)") == 0);
+      // The guard folds the stride into SUBS. The loop-invariant SUB is
+      // still hoisted only onto the long-trip path.
+      CHECK(CountInRange(Lines, 0, *GuardBranch, "subs ") == 1);
+      CHECK(CountInRange(Lines, 0, *GuardBranch, "sub ") == 0);
       CHECK(CountInRange(Lines, *GuardBranch + 1, Loops[0].StartIdx - 1, "#0x40 (64)") == 1);
       CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "ccmp") == 0);
     }

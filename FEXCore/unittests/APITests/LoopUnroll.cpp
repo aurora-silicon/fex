@@ -227,7 +227,7 @@ LoopTestResult RunOnLoop(BuildBodyFn&& BuildLoopBody, LoopRunOptions Opts = {}) 
           }
         }
       }
-      if (IsGuard && (IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV)) {
+      if (IsGuard && (IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV || IROp->Op == OP_SUBWITHFLAGS || IROp->Op == OP_ADDWITHFLAGS)) {
         const auto* Src2Hdr = IR.GetOp<IROp_Header>(IROp->Args[1]);
         if (Src2Hdr->Op == OP_INLINECONSTANT) {
           Res.GuardSubOrAddConst = Src2Hdr->C<IROp_InlineConstant>()->Constant;
@@ -386,7 +386,7 @@ TEST_CASE("LoopUnroll IR - 4x ccmp immediate limits, negative const bounds, and 
     CHECK_FALSE(Res.CondSubHasMaterializedConst);
   }
 
-  SECTION("Step=8 -> 4*Step=32 > 31 materializes OP_CONSTANT for ccmp") {
+  SECTION("Step=8 -> 4*Step=32 uses subs immediate and register ccmp") {
     const auto Res = RunOnLoop(
       [](IREmitter& IREmit, Ref Loop, Ref Exit) {
         Ref IV = LoadGPR(IREmit, 1);
@@ -400,7 +400,9 @@ TEST_CASE("LoopUnroll IR - 4x ccmp immediate limits, negative const bounds, and 
       {.APFLG = true});
     REQUIRE(Res.UnrollFactor() == 4);
     CHECK_FALSE(Res.CondSubHasInlineConst);
-    CHECK(Res.CondSubHasMaterializedConst);
+    CHECK_FALSE(Res.CondSubHasMaterializedConst);
+    CHECK(Res.GuardSubOrAddConst == 32);
+    CHECK(Res.Count(Res.GuardOps, OP_CONDSUBNZCV) == 1);
   }
 
   SECTION("Negative signed constant bound uses AddNZCV with -(Bound - 4*Step)") {
@@ -639,6 +641,22 @@ TEST_CASE("LoopUnroll IR - expanded idioms (sub+ja/jae/jg/jge/jns, lea32, step>1
     });
     REQUIRE(Res.UnrollFactor() == 4);
     CHECK(Res.GuardSubOrAddConst == 64);
+  }
+
+  SECTION("A direct SSA user keeps the intermediate register store in a split IV") {
+    const auto Res = RunOnLoop([](IREmitter& E, Ref Loop, Ref Exit) {
+      Ref IV = LoadGPR(E, 1);
+      Ref Mid = E._Add(OpSize::i64Bit, IV, E._InlineConstant(3));
+      Ref Write = E._StoreRegister(Mid, OpSize::i64Bit);
+      Write->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+      StoreGPR(E, 3, Write);
+      Ref Next = E._Add(OpSize::i64Bit, LoadGPR(E, 1), E._InlineConstant(5));
+      StoreGPR(E, 1, Next);
+      E._SubWithFlags(OpSize::i64Bit, Next, LoadGPR(E, 2));
+      E._CondJump(E.Invalid(), E.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(Res.WasUnrolled());
+    CHECK(Res.Count(Res.UnrolledOps, OP_STOREREGISTER) == 12);
   }
 
   SECTION("256-bit AVX pair ops (AllocateFPR, LoadMemPair, StoreContextPair to avx_high) unroll 4x") {
