@@ -289,6 +289,17 @@ fextl::vector<FeatureConfig> GetExecutableConfigs() {
 TEST_CASE("ScalarOpcodeDispatcherOpt - Disassembly invariants across FlagM, non-FlagM, APFLG, and CSSC") {
   RequireDisassembly();
 
+  SECTION("Constant results retain potentially faulting memory inputs") {
+    JITEnv Env(/*SupportsFlagM=*/false, /*SupportsAPFLG=*/false, /*CaptureDisasm=*/true);
+    // imul rax, [rbx], 0
+    const auto Multiply = BodyBeforeRet(Env.CompileBytes({0x48, 0x6B, 0x03, 0x00, 0xC3}));
+    CHECK(CountContaining(Multiply, "[x6]") == 1);
+
+    // mov ecx, 0; pext rdx, rcx, [rdi]
+    const auto Extract = BodyBeforeRet(Env.CompileBytes({0xB9, 0, 0, 0, 0, 0xC4, 0xE2, 0xF2, 0xF5, 0x17, 0xC3}));
+    CHECK(CountContaining(Extract, "[x11]") == 1);
+  }
+
   SECTION("Dynamic BZHI and BEXTR eliminate constant -1 via csetm") {
     for (const bool FlagM : {true, false}) {
       for (const bool CSSC : {false, true}) {
@@ -1269,6 +1280,123 @@ TEST_CASE("ScalarOpcodeDispatcherOpt - ALU self-operand, constant 0/-1, CMP/TEST
                                 ((V == 0x7FFF'FFFFU && CF) ? FLAG_OF : 0ULL);
           REQUIRE(State.gregs[FEXCore::X86State::REG_RAX] == Exp);
           REQUIRE((State.gregs[FEXCore::X86State::REG_R11] & FLAG_ALL6) == ExpF);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("ScalarOpcodeDispatcherOpt - immediate IMUL overflow and truncation") {
+  for (const auto Cfg : GetExecutableConfigs()) {
+    JITEnv Env(Cfg.SupportsFlagM, Cfg.SupportsAPFLG, /*CaptureDisasm=*/false);
+    auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+    for (const bool Wide : {false, true}) {
+      const uint64_t Sign = 1ULL << (Wide ? 63 : 31);
+      const uint64_t Mask = Sign | (Sign - 1);
+      for (const int8_t Factor : {0, 1, -1, 2, 8, 64, -8, 3}) {
+        // imul rax, rax, imm8 / imul eax, eax, imm8
+        const auto Imm = static_cast<uint8_t>(Factor);
+        Env.LoadCode(Wide ? WrapWithFlags({0x48, 0x6B, 0xC0, Imm}) : WrapWithFlags({0x6B, 0xC0, Imm}));
+        const uint64_t Limit = Sign / (Factor > 0 ? Factor : 1);
+        for (const uint64_t Input : std::array<uint64_t, 10> {0, 1, ~0ULL, Sign - 1, Sign, Sign + 1, Limit - 1, Limit, -Limit, -Limit - 1}) {
+          CAPTURE(Wide, Factor, Input);
+          Regs[FEXCore::X86State::REG_RAX] = Input | ~Mask;
+          Regs[FEXCore::X86State::REG_R10] = FLAG_ALL6;
+          Env.RunLoadedGuest();
+          const __int128 Value = Wide ? static_cast<int64_t>(Input) : static_cast<int32_t>(Input);
+          const __int128 Product = Value * Factor;
+          const bool Overflow = Product < -static_cast<__int128>(Sign) || Product >= Sign;
+          REQUIRE(Regs[FEXCore::X86State::REG_RAX] == (static_cast<uint64_t>(Product) & Mask));
+          REQUIRE((Regs[FEXCore::X86State::REG_R11] & (FLAG_CF | FLAG_OF)) == (Overflow ? FLAG_CF | FLAG_OF : 0));
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("ScalarOpcodeDispatcherOpt - constant DIV and IDIV quotient and remainder") {
+  for (const auto Cfg : GetExecutableConfigs()) {
+    JITEnv Env(Cfg.SupportsFlagM, Cfg.SupportsAPFLG, /*CaptureDisasm=*/false);
+    auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+    for (const bool Wide : {false, true}) {
+      const uint64_t Sign = 1ULL << (Wide ? 63 : 31);
+      const uint64_t Mask = Sign | (Sign - 1);
+      const auto SignedValue = [Wide](uint64_t V) -> int64_t {
+        return Wide ? static_cast<int64_t>(V) : static_cast<int32_t>(V);
+      };
+      for (const bool Signed : {false, true}) {
+        for (const uint64_t Divisor : std::array<uint64_t, 8> {1, 2, 8, -8ULL, Sign / 2, Sign, 7, ~0ULL}) {
+          // mov rcx, imm64 (poison the high half for ecx); cdq/cqo or xor edx, edx; [i]div ecx/rcx
+          fextl::vector<uint8_t> Code {0x48, 0xB9};
+          for (unsigned Shift = 0; Shift < 64; Shift += 8) {
+            Code.push_back(static_cast<uint8_t>((Divisor | ~Mask) >> Shift));
+          }
+          if (Signed) {
+            if (Wide) {
+              Code.push_back(0x48);
+            }
+            Code.push_back(0x99);
+          } else {
+            Code.insert(Code.end(), {0x31, 0xD2});
+          }
+          if (Wide) {
+            Code.push_back(0x48);
+          }
+          Code.insert(Code.end(), {0xF7, static_cast<uint8_t>(Signed ? 0xF9 : 0xF1), 0xC3});
+          Env.LoadCode(Code);
+          for (const uint64_t Input : std::array<uint64_t, 11> {0, 1, 7, 8, 9, -7ULL, -9ULL, Sign, Sign - 1, Sign + 1, ~0ULL}) {
+            if (Signed && Input == Sign && SignedValue(Divisor) == -1) {
+              continue; // #DE
+            }
+            CAPTURE(Wide, Signed, Input, Divisor);
+            Regs[FEXCore::X86State::REG_RAX] = Input | ~Mask;
+            Regs[FEXCore::X86State::REG_RDX] = ~0ULL;
+            Env.RunLoadedGuest();
+            const uint64_t Q = Signed ? static_cast<uint64_t>(SignedValue(Input) / SignedValue(Divisor)) : (Input & Mask) / (Divisor & Mask);
+            const uint64_t R = Signed ? static_cast<uint64_t>(SignedValue(Input) % SignedValue(Divisor)) : (Input & Mask) % (Divisor & Mask);
+            REQUIRE(Regs[FEXCore::X86State::REG_RAX] == (Q & Mask));
+            REQUIRE(Regs[FEXCore::X86State::REG_RDX] == (R & Mask));
+          }
+        }
+      }
+    }
+
+    // The same divisor with a nonzero high half must use the full dividend.
+    Env.LoadCode({0xB9, 8, 0, 0, 0, 0x48, 0xF7, 0xF1, 0xC3});
+    Regs[FEXCore::X86State::REG_RDX] = 1;
+    Regs[FEXCore::X86State::REG_RAX] = 11;
+    Env.RunLoadedGuest();
+    REQUIRE(Regs[FEXCore::X86State::REG_RAX] == (1ULL << 61) + 1);
+    REQUIRE(Regs[FEXCore::X86State::REG_RDX] == 3);
+  }
+}
+
+TEST_CASE("ScalarOpcodeDispatcherOpt - constant BMI2 inputs with dynamic masks preserve flags") {
+  for (const auto Cfg : GetExecutableConfigs()) {
+    JITEnv Env(Cfg.SupportsFlagM, Cfg.SupportsAPFLG, /*CaptureDisasm=*/false);
+    auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+    for (const bool Wide : {false, true}) {
+      const uint64_t WidthMask = Wide ? ~0ULL : ~0U;
+      for (const bool Deposit : {false, true}) {
+        for (const uint8_t Input : {0, 1, 0xFF}) {
+          if (!Deposit && Input == 0xFF) {
+            continue;
+          }
+          // mov rcx, 0/1/-1; pdep/pext rdx, rcx, rdx (destination aliases mask)
+          const uint8_t Vex = (Wide ? 0xF0 : 0x70) | (Deposit ? 3 : 2);
+          const uint8_t High = Input == 0xFF ? 0xFF : 0;
+          Env.LoadCode(WrapWithFlags({0x48, 0xC7, 0xC1, Input, High, High, High, 0xC4, 0xE2, Vex, 0xF5, 0xD2}));
+          for (const uint64_t Bits : {0ULL, 1ULL, ~0ULL, 0x8000'0000'0000'0000ULL, 0xFFFF'FFFF'8000'0000ULL, 0xAAAA'5555'AAAA'5554ULL}) {
+            CAPTURE(Wide, Deposit, Input, Bits);
+            Regs[FEXCore::X86State::REG_RDX] = Bits;
+            const uint64_t Flags = (Bits & 1) ? FLAG_ALL6 : 0;
+            Regs[FEXCore::X86State::REG_R10] = Flags;
+            Env.RunLoadedGuest();
+            const uint64_t Mask = Bits & WidthMask;
+            const uint64_t Expected = Input == 0 ? 0 : Input == 0xFF ? Mask : Deposit ? Mask & -Mask : Mask & 1;
+            REQUIRE(Regs[FEXCore::X86State::REG_RDX] == Expected);
+            REQUIRE((Regs[FEXCore::X86State::REG_R11] & FLAG_ALL6) == Flags);
+          }
         }
       }
     }

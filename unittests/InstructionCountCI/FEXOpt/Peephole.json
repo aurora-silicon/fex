@@ -173,9 +173,9 @@
     },
     "mov rcx, 0x0924924924924924 + pdep rax, rbx, rcx": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 34,
+      "ExpectedInstructionCount": 25,
       "Comment": [
-        "64-bit Morton 3D constant-mask PDEP lowered to branchless compile-time parallel-prefix butterfly."
+        "Spread 20 coordinate bits into every third bit using shifted ORs and shared masks."
       ],
       "x86Insts": [
         "mov rcx, 0x0924924924924924",
@@ -186,36 +186,27 @@
         "movk x7, #0x2492, lsl #16",
         "movk x7, #0x9249, lsl #32",
         "movk x7, #0x924, lsl #48",
-        "eor x0, x6, x6, lsl #32",
-        "and x0, x0, #0xf800000000000",
-        "eor x4, x6, x0",
-        "eor x0, x4, x4, lsl #16",
-        "and x0, x0, #0x7f800000",
-        "eor x4, x4, x0",
-        "eor x0, x4, x4, lsl #8",
-        "mov x1, #0x7800",
-        "movk x1, #0x78, lsl #32",
-        "movk x1, #0x800, lsl #48",
-        "and x0, x0, x1",
-        "eor x4, x4, x0",
-        "eor x0, x4, x4, lsl #4",
-        "mov x1, #0x60006000600060",
-        "movk x1, #0x6006, lsl #16",
-        "movk x1, #0x600, lsl #32",
-        "and x0, x0, x1",
-        "eor x4, x4, x0",
-        "eor x0, x4, x4, lsl #2",
-        "mov x1, #0x4104",
-        "movk x1, #0x410, lsl #16",
-        "movk x1, #0x1041, lsl #32",
-        "movk x1, #0x104, lsl #48",
-        "and x0, x0, x1",
-        "eor x4, x4, x0",
-        "mov x0, #0x4924",
-        "movk x0, #0x2492, lsl #16",
-        "movk x0, #0x9249, lsl #32",
-        "movk x0, #0x924, lsl #48",
-        "and x4, x4, x0"
+        "and x20, x6, #0xfffff",
+        "orr x20, x20, x20, lsl #32",
+        "and x20, x20, #0xffff00000000ffff",
+        "orr x20, x20, x20, lsl #16",
+        "mov x21, #0xff",
+        "movk x21, #0xff00, lsl #16",
+        "movk x21, #0xff, lsl #48",
+        "and x20, x20, x21",
+        "orr x20, x20, x20, lsl #8",
+        "mov x21, #0xf00ff00ff00ff00f",
+        "movk x21, #0xf00, lsl #16",
+        "movk x21, #0xf0, lsl #32",
+        "and x20, x20, x21",
+        "orr x20, x20, x20, lsl #4",
+        "mov x21, #0x30c3",
+        "movk x21, #0xc30c, lsl #16",
+        "movk x21, #0xc30, lsl #32",
+        "movk x21, #0x30c3, lsl #48",
+        "and x20, x20, x21",
+        "orr x20, x20, x20, lsl #2",
+        "and x4, x7, x20, lsl #2"
       ]
     },
     "mov ecx, 0x00ff0000 + pext eax, ebx, ecx": {
@@ -280,6 +271,211 @@
         "ubfx w0, w6, #8, #8",
         "uxtb w4, w6",
         "bfi w4, w0, #24, #8"
+      ]
+    },
+    "mov rcx, 0x1249249249249249 + pext rax, rbx, rcx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 25,
+      "x86Insts": [
+        "mov rcx, 0x1249249249249249",
+        "pext rax, rbx, rcx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, #0x9249",
+        "movk x7, #0x4924, lsl #16",
+        "movk x7, #0x2492, lsl #32",
+        "movk x7, #0x1249, lsl #48",
+        "and x20, x6, x7",
+        "orr x20, x20, x20, lsr #2",
+        "mov x21, #0x30c3",
+        "movk x21, #0xc30c, lsl #16",
+        "movk x21, #0xc30, lsl #32",
+        "movk x21, #0x30c3, lsl #48",
+        "and x20, x20, x21",
+        "orr x20, x20, x20, lsr #4",
+        "mov x21, #0xf00ff00ff00ff00f",
+        "movk x21, #0xf00, lsl #16",
+        "movk x21, #0xf0, lsl #32",
+        "and x20, x20, x21",
+        "orr x20, x20, x20, lsr #8",
+        "mov x21, #0xff",
+        "movk x21, #0xff00, lsl #16",
+        "movk x21, #0xff, lsl #48",
+        "and x20, x20, x21",
+        "orr x20, x20, x20, lsr #16",
+        "and x20, x20, #0xffff00000000ffff",
+        "orr x20, x20, x20, lsr #32",
+        "and x4, x20, #0x1fffff"
+      ]
+    },
+    "mov ecx, 1 + pdep rax, rcx, rdx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov ecx, 1",
+        "pdep rax, rcx, rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x1",
+        "neg x20, x5",
+        "and x4, x5, x20"
+      ]
+    },
+    "mov ecx, 1 + pext eax, ecx, edx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov ecx, 1",
+        "pext eax, ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x1",
+        "and w4, w5, #0x1"
+      ]
+    },
+    "mov ecx, -1 + pdep eax, ecx, edx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov ecx, -1",
+        "pdep eax, ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0xffffffff",
+        "mov w4, w5"
+      ]
+    },
+    "mov ecx, 0 + pext eax, ecx, edx": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov ecx, 0",
+        "pext eax, ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x0",
+        "mov x4, x7"
+      ]
+    },
+    "imul rax, rax, 2": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "imul rax, rax, 2"
+      ],
+      "ExpectedArm64ASM": [
+        "adds x4, x4, x4",
+        "ccmp xzr, #0, #nzcV, vc"
+      ]
+    },
+    "imul eax, eax, -1": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "imul eax, eax, -1"
+      ],
+      "ExpectedArm64ASM": [
+        "negs w4, w4",
+        "ccmp wzr, #0, #nzcV, vc"
+      ]
+    },
+    "imul rax, rbx, 8": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul rax, rbx, 8"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl x4, x6, #3",
+        "cmp x6, x4, asr #3",
+        "ccmp xzr, #0, #nzcV, eq"
+      ]
+    },
+    "imul eax, eax, 1": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "imul eax, eax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp wzr, wzr",
+        "mov w4, w4"
+      ]
+    },
+    "imul rax, rbx, 0": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "imul rax, rbx, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "cmp wzr, wzr"
+      ]
+    },
+    "mov ecx, 8 + xor edx, edx + div ecx": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov ecx, 8",
+        "xor edx, edx",
+        "div ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x8",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "and w5, w4, #0x7",
+        "lsr w4, w4, #3"
+      ]
+    },
+    "mov ecx, 8 + cqo + idiv rcx": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov ecx, 8",
+        "cqo",
+        "idiv rcx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x8",
+        "asr x5, x4, #63",
+        "add x20, x4, x5, lsr #61",
+        "asr x20, x20, #3",
+        "sub x5, x4, x20, lsl #3",
+        "mov x4, x20"
+      ]
+    },
+    "mov rcx, -8 + cqo + idiv rcx": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov rcx, -8",
+        "cqo",
+        "idiv rcx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, #0xfffffffffffffff8",
+        "asr x5, x4, #63",
+        "add x20, x4, x5, lsr #61",
+        "asr x20, x20, #3",
+        "sub x5, x4, x20, lsl #3",
+        "neg x4, x20"
+      ]
+    },
+    "mov ecx, 1 + cdq + idiv ecx": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov ecx, 1",
+        "cdq",
+        "idiv ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x1",
+        "asr w5, w4, #31",
+        "mov w5, #0x0",
+        "mov w4, w4"
       ]
     }
   }

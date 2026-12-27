@@ -27,6 +27,7 @@ $end_info$
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 
 namespace FEXCore::IR {
@@ -2681,41 +2682,106 @@ void OpDispatchBuilder::MULX(OpcodeArgs) {
   }
 }
 
-void OpDispatchBuilder::PDEP(OpcodeArgs) {
-  LOGMAN_THROW_A_FMT(Op->InstSize >= 4, "No masking needed");
-  auto Input = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
-  Ref Mask = nullptr;
-  // FlushRegisterCache(SRAOnly=true) clears RegCache.Cached between guest instructions,
-  // while RegCache.LastDef remains valid for the current basic block until overwritten.
-  // Forward intra-block constant masks so non-SVEBitPerm JIT lowers PDEP branchlessly.
-  if (!CTX->HostFeatures.SupportsSVEBitPerm && Op->Src[1].IsGPR() && !Op->Src[1].Data.GPR.HighBits && Op->Src[1].Data.GPR.GPR < 16) {
-    if (const Ref LastDef = RegCache.LastDef[GPR0Index + Op->Src[1].Data.GPR.GPR]; LastDef && IsValueConstant(WrapNode(LastDef))) {
-      Mask = LastDef;
-    }
+// LastDef survives SRA cache flushes, but is invalidated on a new block or a register write.
+Ref OpDispatchBuilder::GetConstantGPR(const X86Tables::DecodedOperand& Operand, uint64_t& Value) {
+  if (!Operand.IsGPR() || Operand.Data.GPR.HighBits || Operand.Data.GPR.GPR >= 16) {
+    return nullptr;
   }
+  const Ref Def = RegCache.LastDef[GPR0Index + Operand.Data.GPR.GPR];
+  if (!Def || !IsValueConstant(WrapNode(Def))) {
+    return nullptr;
+  }
+  const auto* Const = GetOpHeader(WrapNode(Def))->C<IR::IROp_Constant>();
+  if (Const->Pad != ConstPad::NoPad) {
+    return nullptr;
+  }
+  Value = Const->Constant;
+  return Def;
+}
+
+void OpDispatchBuilder::PDepExt(OpcodeArgs, bool Deposit) {
+  LOGMAN_THROW_A_FMT(Op->InstSize >= 4, "No masking needed");
+  const auto Size = OpSizeFromSrc(Op);
+  const uint64_t AllOnes = Size == OpSize::i64Bit ? ~0ULL : ~0U;
+
+  // Forward constant masks to the non-SVEBitPerm lowering.
+  uint64_t MaskValue {};
+  Ref Mask = CTX->HostFeatures.SupportsSVEBitPerm ? nullptr : GetConstantGPR(Op->Src[1], MaskValue);
   if (!Mask) {
     Mask = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
   }
-  auto Result = _PDep(OpSizeFromSrc(Op), Input, Mask);
 
-  StoreResultGPR(Op, Op->Dest, Result);
+  uint64_t Bits {};
+  if (GetConstantGPR(Op->Src[0], Bits)) {
+    Bits &= AllOnes;
+    if (Bits == 0 && Op->Src[1].IsGPR()) {
+      // Never drop a potentially faulting memory mask.
+      StoreResultGPR(Op, Constant(0));
+      return;
+    }
+    if (Bits == 1) {
+      // Deposit bit zero at the first set mask bit. Extract it only if selected.
+      StoreResultGPR(Op, Deposit ? _And(Size, Mask, _Neg(Size, Mask)) : _And(Size, Mask, _InlineConstant(1)));
+      return;
+    }
+    if (Deposit && Bits == AllOnes) {
+      StoreResultGPR(Op, Mask);
+      return;
+    }
+  }
+
+  auto Input = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
+  // A 64-bit 3D Morton code interleaves three 20-22 bit coordinates.
+  // Split or join groups of 16, 8, 4, 2 and 1 bits in parallel. Each group
+  // occupies the low third of its slot. The initial mask clears unused bits
+  // in the last slot, so the same intermediate masks work for all lanes.
+  if (Size == OpSize::i64Bit && MaskValue != 0) {
+    constexpr uint64_t EveryThird = 0x9249'2492'4924'9249ULL;
+    const auto Offset = std::countr_zero(MaskValue);
+    const uint64_t Lane = MaskValue >> Offset;
+    if (Lane == EveryThird || Lane == (EveryThird >> 3) || Lane == (EveryThird >> 6)) {
+      Ref Packed = _InlineConstant((1ULL << std::popcount(Lane)) - 1);
+      constexpr std::array<uint64_t, 4> Groups {
+        0x30C3'0C30'C30C'30C3ULL,
+        0xF00F'00F0'0F00'F00FULL,
+        0x00FF'0000'FF00'00FFULL,
+        0xFFFF'0000'0000'FFFFULL,
+      };
+      Ref Value;
+      if (Deposit) {
+        Value = _And(Size, Input, Packed);
+        for (int i = 3; i >= 0; --i) {
+          Value = _And(Size, _Orlshl(Size, Value, Value, 4 << i), Constant(Groups[i]));
+        }
+        Value = _Orlshl(Size, Value, Value, 2);
+        if (Offset) {
+          Value = _Lshl(Size, Value, _InlineConstant(Offset));
+        }
+        Value = _And(Size, Value, Mask);
+      } else {
+        Value = _And(Size, Input, Mask);
+        if (Offset) {
+          Value = _Lshr(Size, Value, _InlineConstant(Offset));
+        }
+        for (size_t i = 0; i < Groups.size(); ++i) {
+          Value = _And(Size, _Orlshr(Size, Value, Value, 2 << i), Constant(Groups[i]));
+        }
+        Value = _And(Size, _Orlshr(Size, Value, Value, 32), Packed);
+      }
+      StoreResultGPR(Op, Value);
+      return;
+    }
+  }
+
+  StoreResultGPR(Op, Deposit ? Ref(_PDep(Size, Input, Mask)) : _PExt(Size, Input, Mask));
+}
+
+void OpDispatchBuilder::PDEP(OpcodeArgs) {
+  PDepExt(Op, true);
 }
 
 void OpDispatchBuilder::PEXT(OpcodeArgs) {
-  LOGMAN_THROW_A_FMT(Op->InstSize >= 4, "No masking needed");
-  auto Input = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
-  Ref Mask = nullptr;
-  if (!CTX->HostFeatures.SupportsSVEBitPerm && Op->Src[1].IsGPR() && !Op->Src[1].Data.GPR.HighBits && Op->Src[1].Data.GPR.GPR < 16) {
-    if (const Ref LastDef = RegCache.LastDef[GPR0Index + Op->Src[1].Data.GPR.GPR]; LastDef && IsValueConstant(WrapNode(LastDef))) {
-      Mask = LastDef;
-    }
-  }
-  if (!Mask) {
-    Mask = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
-  }
-  auto Result = _PExt(OpSizeFromSrc(Op), Input, Mask);
-
-  StoreResultGPR(Op, Op->Dest, Result);
+  PDepExt(Op, false);
 }
 
 void OpDispatchBuilder::ADXOp(OpcodeArgs) {
@@ -3658,6 +3724,37 @@ void OpDispatchBuilder::IMUL2SrcOp(OpcodeArgs) {
 
   const auto Size = OpSizeFromSrc(Op);
   const auto SizeBits = IR::OpSizeAsBits(Size);
+
+  uint64_t Multiplier {};
+  if (Size >= OpSize::i32Bit && Op->Src[1].IsLiteral() && IsValueConstant(WrapNode(Src2), &Multiplier)) {
+    const uint64_t AllOnes = Size == OpSize::i64Bit ? ~0ULL : ~0U;
+    Multiplier &= AllOnes;
+    // Only fold zero for register sources. A memory source must still be accessed.
+    if ((Multiplier == 0 && Op->Src[0].IsGPR()) || Multiplier == AllOnes || (std::has_single_bit(Multiplier) && Multiplier <= (AllOnes >> 1))) {
+      HandleNZCVWrite();
+      InvalidatePF_AF();
+      auto Zero = _InlineConstant(0);
+      Ref Product;
+      if (Multiplier <= 1) {
+        Product = Multiplier == 0 ? Constant(0) : Src1;
+        _SubNZCV(OpSize::i32Bit, Zero, Zero);
+      } else if (Multiplier == AllOnes || Multiplier == 2) {
+        // Negation and doubling already compute signed overflow in V.
+        Product = Multiplier == AllOnes ? Ref(_SubWithFlags(Size, Zero, Src1)) : _AddWithFlags(Size, Src1, Src1);
+        _CondSubNZCV(Size, Zero, Zero, CondClass::VC, 0x1);
+      } else {
+        // The product fits iff shifting it back arithmetically recovers the input.
+        const auto Shift = std::countr_zero(Multiplier);
+        Product = _Lshl(Size, Src1, _InlineConstant(Shift));
+        _SubShiftNZCV(Size, Src1, Product, ShiftType::ASR, Shift);
+        _CondSubNZCV(Size, Zero, Zero, CondClass::EQ, 0x1);
+      }
+      CFInverted = true;
+      StoreResultGPR(Op, Product);
+      AcidTestFlags(X86State::RFLAG_SF_RAW_LOC, X86State::RFLAG_ZF_RAW_LOC, X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
+      return;
+    }
+  }
 
   Ref Dest {};
   Ref FlagRes {};
@@ -5066,6 +5163,60 @@ void OpDispatchBuilder::NEGOp(OpcodeArgs) {
   }
 }
 
+void OpDispatchBuilder::Divide(OpcodeArgs, Ref Dividend, Ref Divisor, bool NarrowUpper, bool Signed) {
+  const auto Size = OpSizeFromSrc(Op);
+  uint64_t Value {};
+  // Only a proven zero/sign extension makes this a single-width division.
+  // Keep the checked divide for zero and for INT_MIN / -1, which can raise #DE.
+  if (NarrowUpper && GetConstantGPR(Op->Dest, Value)) {
+    const auto Bits = IR::OpSizeAsBits(Size);
+    const uint64_t Mask = Size == OpSize::i64Bit ? ~0ULL : ~0U;
+    Value &= Mask;
+    const bool Negative = Signed && (Value >> (Bits - 1));
+    const uint64_t Magnitude = Negative ? (-Value & Mask) : Value;
+    if (std::has_single_bit(Magnitude) && !(Negative && Magnitude == 1)) {
+      const auto Shift = std::countr_zero(Magnitude);
+      Ref Quotient;
+      Ref Remainder;
+      if (Shift == 0) {
+        Quotient = Dividend;
+        Remainder = Constant(0);
+      } else if (Signed) {
+        // Bias negative dividends by |divisor|-1 for truncation toward zero.
+        // RDX already contains the sign mask. Compute the remainder before
+        // negating the quotient so its sign always follows the dividend.
+        auto Sign = LoadGPRRegister(X86State::REG_RDX);
+        auto Biased = _AddShift(Size, Dividend, Sign, ShiftType::LSR, Bits - Shift);
+        Quotient = _Ashr(Size, Biased, _InlineConstant(Shift));
+        Remainder = _SubShift(Size, Dividend, Quotient, ShiftType::LSL, Shift);
+        if (Negative) {
+          Quotient = _Neg(Size, Quotient);
+        }
+      } else {
+        Remainder = _And(Size, Dividend, _InlineConstant(Magnitude - 1));
+        Quotient = _Lshr(Size, Dividend, _InlineConstant(Shift));
+      }
+      StoreGPRResultWithZExtSemantics(X86State::REG_RAX, Quotient, Size);
+      StoreGPRResultWithZExtSemantics(X86State::REG_RDX, Remainder, Size);
+      return;
+    }
+  }
+
+  Ref Quotient = _AllocateGPR(true);
+  Ref Remainder = _AllocateGPR(true);
+  Ref Upper = NarrowUpper ? Invalid() : LoadGPRRegister(X86State::REG_RDX);
+  if (Signed) {
+    _Div(Size, Dividend, Upper, Divisor, Quotient, Remainder);
+  } else {
+    _UDiv(Size, Dividend, Upper, Divisor, Quotient, Remainder);
+  }
+
+  // The JIT zero-extends 32-bit results.
+  const auto StoreSize = Size == OpSize::i32Bit ? OpSize::iInvalid : Size;
+  StoreGPRRegister(X86State::REG_RAX, Quotient, StoreSize);
+  StoreGPRRegister(X86State::REG_RDX, Remainder, StoreSize);
+}
+
 void OpDispatchBuilder::DIVOp(OpcodeArgs) {
   StoreStateForDivideError();
 
@@ -5081,12 +5232,11 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
     return;
   }
 
-  Ref Quotient = _AllocateGPR(true);
-  Ref Remainder = _AllocateGPR(true);
-
   Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
 
   if (Size == OpSize::i8Bit) {
+    Ref Quotient = _AllocateGPR(true);
+    Ref Remainder = _AllocateGPR(true);
     _UDiv(OpSize::i8Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
 
     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
@@ -5124,16 +5274,7 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
       }
     }
 
-    Ref Upper = NarrowUpper ? Invalid() : LoadGPRRegister(X86State::REG_RDX);
-    _UDiv(Size, Src1, Upper, Divisor, Quotient, Remainder);
-
-    if (Size == OpSize::i32Bit) {
-      // The results are zero-extended.
-      Size = OpSize::iInvalid;
-    }
-
-    StoreGPRRegister(X86State::REG_RAX, Quotient, Size);
-    StoreGPRRegister(X86State::REG_RDX, Remainder, Size);
+    Divide(Op, Src1, Divisor, NarrowUpper, false);
   }
 
   // All flags are undefined.
@@ -5156,12 +5297,11 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
     return;
   }
 
-  Ref Quotient = _AllocateGPR(true);
-  Ref Remainder = _AllocateGPR(true);
-
   Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
 
   if (Size == OpSize::i8Bit) {
+    Ref Quotient = _AllocateGPR(true);
+    Ref Remainder = _AllocateGPR(true);
     _Div(OpSize::i8Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
 
     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
@@ -5270,16 +5410,7 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
       }
     }
 
-    Ref Upper = NarrowUpper ? Invalid() : LoadGPRRegister(X86State::REG_RDX);
-    _Div(Size, Src1, Upper, Divisor, Quotient, Remainder);
-
-    if (Size == OpSize::i32Bit) {
-      // The results are zero-extended.
-      Size = OpSize::iInvalid;
-    }
-
-    StoreGPRRegister(X86State::REG_RAX, Quotient, Size);
-    StoreGPRRegister(X86State::REG_RDX, Remainder, Size);
+    Divide(Op, Src1, Divisor, NarrowUpper, true);
   }
 
   // All flags are undefined.

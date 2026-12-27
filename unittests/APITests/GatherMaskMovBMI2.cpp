@@ -1010,8 +1010,8 @@ TEST_CASE("BMI2 PDEP/PEXT - constant-mask codegen is branchless and compact acro
     CheckBMI2Codegen(IsPDep, true, 0xFF00'0000'0000'00FFULL, 3);
     // 64-bit Morton 2D: 11 branchless instructions (no helper call, no branches).
     CheckBMI2Codegen(IsPDep, true, 0x5555'5555'5555'5555ULL, 11);
-    // 64-bit Morton 3D: branchless compile-time butterfly (period-3 masks materialize via mov/movk).
-    CheckBMI2Codegen(IsPDep, true, 0x0924'9249'2492'4924ULL, 38);
+    // 64-bit Morton 3D uses shifted ORs and reuses the guest's lane mask.
+    CheckBMI2Codegen(IsPDep, true, 0x0924'9249'2492'4924ULL, 22);
   }
 }
 
@@ -1032,6 +1032,10 @@ TEST_CASE("BMI2 PDEP/PEXT - constant-mask lowering (32/64-bit, all tiers, aliasi
     0x0924'9249'2492'4924ULL, // Morton 3D lane 2
     0x1249'2492'4924'9249ULL, // Morton 3D lane 0
     0x2492'4924'9249'2492ULL, // Morton 3D lane 1
+    0x9249'2492'4924'9249ULL, // 22 interleaved bits including bit 63
+    0x4924'9249'2492'4924ULL, // 21 interleaved bits starting at bit 2
+    0x9249'2492'4924'9240ULL, // 21 interleaved bits ending at bit 63
+    0x9249'2492'4924'9200ULL, // 20 interleaved bits ending at bit 63
     0x0F0F'0F0F'0F0F'0F0FULL, // alternating nibbles
     0xF0F0'F0F0'F0F0'F0F0ULL,
     0x00FF'00FF'00FF'00FFULL, // alternating bytes
