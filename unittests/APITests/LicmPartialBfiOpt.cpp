@@ -1587,7 +1587,10 @@ TEST_CASE("End-to-end LICM - disjoint byte insert in a branchy loop", "[partial-
           CAPTURE(L.BranchIdx + 1 - L.StartIdx);
           CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "mul") == unsigned(Overlap));
           if (Kind == Read::SignedAH) {
-            CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "sxtb") == unsigned(Overlap));
+            // The signed AH read is a shift plus sxtb, or one sbfx when the emitter folds the two.
+            const auto SignedReads = CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "sxtb") +
+                                     CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "sbfx");
+            CHECK(SignedReads == unsigned(Overlap));
           }
           CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "ldrb") == 1);
         }
