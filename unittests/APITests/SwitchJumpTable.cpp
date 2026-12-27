@@ -803,6 +803,67 @@ TEST_CASE("SwitchJumpTable - Idiom 3 (GCC/Clang PIC signed 32-bit), hoisted base
 #endif
 }
 
+TEST_CASE("SwitchJumpTable - select two targets by a single index bit without clobbering flags") {
+  for (bool Is64Bit : {false, true}) {
+    for (unsigned Bit : {0U, 1U, 2U}) {
+      for (bool Mismatch : {false, true}) {
+        CAPTURE(Is64Bit, Bit, Mismatch);
+        SwitchTestEnv Env(Is64Bit);
+        constexpr size_t NumCases = 8;
+        constexpr size_t Default = 0x180;
+        const auto Select = [&](size_t i) {
+          return ((i >> Bit) & 1) ^ (Mismatch && i == NumCases - 1);
+        };
+        for (size_t i = 0; i < NumCases; ++i) {
+          const uint64_t Target = Env.CodeAddr(0x100 + Select(i) * 0x20);
+          const size_t Stride = Is64Bit ? 8 : 4;
+          std::memcpy(Env.TableBuf + i * Stride, &Target, Stride);
+        }
+        // MOV preserves the carry from CMP, so the return value checks both the target and CF.
+        Env.WriteCode(0x100, {0xB8, 10, 0, 0, 0, 0x83, 0xD0, 0, 0xC3}); // mov eax, 10; adc eax, 0; ret
+        Env.WriteCode(0x120, {0xB8, 20, 0, 0, 0, 0x83, 0xD0, 0, 0xC3});
+        Env.WriteCode(Default, {0xB8, 30, 0, 0, 0, 0xC3});
+
+        std::vector<uint8_t> Code {0x83, 0xF8, NumCases - 1, 0x0F, 0x87}; // cmp eax, 7; ja default
+        EmitI32(Code, 0);
+        if (Is64Bit) {
+          Code.insert(Code.end(), {0x48, 0x8D, 0x15}); // lea rdx, [rip + table]
+          EmitI32(Code, static_cast<int32_t>(Env.TableAddr(0) - Env.CodeAddr(Code.size() + 4)));
+        }
+        const size_t Jump = Code.size();
+        if (Is64Bit) {
+          Code.insert(Code.end(), {0xFF, 0x24, 0xC2}); // jmp [rdx + rax*8]
+        } else {
+          Code.insert(Code.end(), {0xFF, 0x24, 0x85}); // jmp [table + eax*4]
+          EmitU32(Code, static_cast<uint32_t>(Env.TableAddr(0)));
+        }
+        Env.WriteCodeVec(0, Code);
+        EmitRel32At(Env.CodeBuf, 5, 9, Default);
+        REQUIRE(Env.CompileAt(0) != 0);
+        REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->SwitchTables.contains(Env.CodeAddr(Jump)));
+#ifdef VIXL_DISASSEMBLER
+        if (!Mismatch) {
+          const auto& Lines = Env.Capture.Lines;
+          const auto SelectBit = FindFirstContaining(Lines, fextl::fmt::format("tbz w4, #{},", Bit));
+          REQUIRE(SelectBit.has_value());
+          REQUIRE(*SelectBit >= 2);
+          CHECK(Lines[*SelectBit - 2].starts_with(Is64Bit ? "lsr x0, x4, #3" : "lsr w0, w4, #3"));
+          CHECK(Lines[*SelectBit - 1].starts_with(Is64Bit ? "cbnz x0," : "cbnz w0,"));
+        }
+#endif
+#ifdef VIXL_SIMULATOR
+        for (size_t i = 0; i < NumCases; ++i) {
+          CAPTURE(i);
+          CHECK(Env.RunGuest(0, i).RAX == 10 + 10 * Select(i) + (i < NumCases - 1));
+        }
+        CHECK(Env.RunGuest(0, NumCases).RAX == 30);
+        CHECK(Env.RunGuest(0, UINT32_MAX).RAX == 30);
+#endif
+      }
+    }
+  }
+}
+
 TEST_CASE("SwitchJumpTable - preserves guest EFLAGS across SwitchJump") {
   SwitchTestEnv Env(/*Is64Bit=*/true);
 
@@ -1093,7 +1154,6 @@ TEST_CASE("SwitchJumpTable - GCC -O2 hoisted-base movzbl+and+movslq loop and bac
 
     constexpr size_t NumCases = 8;
     constexpr size_t TableOff = 0x100;
-    constexpr size_t InputOff = 0x400;
     constexpr size_t CaseBaseOff = 0x200;
     constexpr size_t CaseStride = 0x20;
     constexpr size_t DoneOff = 0x1C0;
@@ -1179,6 +1239,7 @@ TEST_CASE("SwitchJumpTable - GCC -O2 hoisted-base movzbl+and+movslq loop and bac
     CHECK(!Table.BaseOverwrittenBeforeJmp);
 
 #ifdef VIXL_SIMULATOR
+    constexpr size_t InputOff = 0x400;
     constexpr size_t InputLen = 32;
     uint32_t ExpectedSum = 0;
     for (size_t i = 0; i < InputLen; ++i) {
@@ -1202,7 +1263,6 @@ TEST_CASE("SwitchJumpTable - GCC -O2 hoisted-base movzbl+and+movslq loop and bac
     constexpr size_t NumCases = 8;
     constexpr size_t TableOff = 0x100;
     constexpr size_t AltTableOff = 0x200;
-    constexpr size_t InputOff = 0x400;
     constexpr size_t CaseBaseOff = 0x200;
     constexpr size_t CaseStride = 0x30;
     constexpr size_t AltCaseOff = 0x400;
@@ -1294,6 +1354,7 @@ TEST_CASE("SwitchJumpTable - GCC -O2 hoisted-base movzbl+and+movslq loop and bac
     CHECK(Table.BaseIsRIPRelative);
 
 #ifdef VIXL_SIMULATOR
+    constexpr size_t InputOff = 0x400;
     const std::array<uint8_t, 4> Inputs {0, 1, 3, 2};
     std::memcpy(Env.TableBuf + InputOff, Inputs.data(), Inputs.size());
     // Iter 0 (case 0): +1; Iter 1 (case 1): +2; Iter 2 (case 3): +100 & R8=AltTable; Iter 3 (AltCase): +1000 -> 1103.
