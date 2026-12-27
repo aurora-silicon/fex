@@ -74,6 +74,7 @@ struct JITEnv {
   void* OwnedCallRetStack {};
   uint64_t StopRIP {};
   bool UsesSVE256 {};
+  bool CanExecute {true};
   DisasmCapture Capture;
 
   static constexpr size_t CodeBufSize = 4096 * 2;
@@ -102,6 +103,13 @@ struct JITEnv {
 #endif
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
+#ifndef VIXL_SIMULATOR
+    // Check the real host before overriding its features for code generation.
+    CanExecute = (!Mode.EnableSVE256 || HostFeatures.SupportsSVE256()) &&
+                 (!Mode.EnableFlagM || (HostFeatures.SupportsFlagM && HostFeatures.SupportsFlagM2)) &&
+                 (!Mode.EnableDotProd || HostFeatures.SupportsDotProd) && (!Mode.EnableI8MM || HostFeatures.SupportsI8MM) &&
+                 (!Mode.EnableAFP || HostFeatures.SupportsAFP);
+#endif
     HostFeatures.ProcessFeatures.SupportsAVX = true;
     if (Mode.EnableSVE256) {
       HostFeatures.ProcessFeatures.SupportsSVE128 = true;
@@ -589,18 +597,20 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
           CHECK(CountContaining(Env.Capture.Lines, "uzp2") == 0);
         }
 #endif
-        for (uint32_t Mask = 0; Mask < 16; ++Mask) {
-          std::array<uint32_t, 8> Lanes {};
-          for (uint32_t i = 0; i < 4; ++i) {
-            Lanes[i] = ((Mask >> i) & 1U) ? (0x8000'0000U | (i * 0x12345U)) : (0x0000'0000U | (i * 0x12345U));
+        if (Env.CanExecute) {
+          for (uint32_t Mask = 0; Mask < 16; ++Mask) {
+            std::array<uint32_t, 8> Lanes {};
+            for (uint32_t i = 0; i < 4; ++i) {
+              Lanes[i] = ((Mask >> i) & 1U) ? (0x8000'0000U | (i * 0x12345U)) : (0x0000'0000U | (i * 0x12345U));
+            }
+            // Poison upper half to confirm 128-bit ignores it.
+            Lanes[4] = 0xFFFF'FFFFU;
+            Lanes[7] = 0x8000'0000U;
+            Env.ResetRunState();
+            Env.SetYmm(1, MakeDwords(Lanes));
+            Env.Execute();
+            CHECK(Env.GetRAX() == Mask);
           }
-          // Poison upper half to confirm 128-bit ignores it.
-          Lanes[4] = 0xFFFF'FFFFU;
-          Lanes[7] = 0x8000'0000U;
-          Env.ResetRunState();
-          Env.SetYmm(1, MakeDwords(Lanes));
-          Env.Execute();
-          CHECK(Env.GetRAX() == Mask);
         }
       }
 
@@ -617,18 +627,20 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
           CHECK(CountContaining(Env.Capture.Lines, "shrn") == 1);
         }
 #endif
-        for (uint32_t Mask = 0; Mask < 16; ++Mask) {
-          std::array<uint32_t, 8> A {};
-          std::array<uint32_t, 8> B {};
-          for (uint32_t i = 0; i < 4; ++i) {
-            A[i] = std::bit_cast<uint32_t>(1.0f + static_cast<float>(i));
-            B[i] = std::bit_cast<uint32_t>(((Mask >> i) & 1U) ? (10.0f + static_cast<float>(i)) : (-1.0f));
+        if (Env.CanExecute) {
+          for (uint32_t Mask = 0; Mask < 16; ++Mask) {
+            std::array<uint32_t, 8> A {};
+            std::array<uint32_t, 8> B {};
+            for (uint32_t i = 0; i < 4; ++i) {
+              A[i] = std::bit_cast<uint32_t>(1.0f + static_cast<float>(i));
+              B[i] = std::bit_cast<uint32_t>(((Mask >> i) & 1U) ? (10.0f + static_cast<float>(i)) : (-1.0f));
+            }
+            Env.ResetRunState();
+            Env.SetYmm(2, MakeDwords(A));
+            Env.SetYmm(3, MakeDwords(B));
+            Env.Execute();
+            CHECK(Env.GetRAX() == Mask);
           }
-          Env.ResetRunState();
-          Env.SetYmm(2, MakeDwords(A));
-          Env.SetYmm(3, MakeDwords(B));
-          Env.Execute();
-          CHECK(Env.GetRAX() == Mask);
         }
       }
 
@@ -645,19 +657,21 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
           CHECK(CountContaining(Env.Capture.Lines, "ubfx") == 1);
         }
 #endif
-        for (uint32_t Mask = 0; Mask < 4; ++Mask) {
-          YmmVal A {std::bit_cast<uint64_t>(1.0), std::bit_cast<uint64_t>(2.0), 0, 0};
-          YmmVal B {
-            std::bit_cast<uint64_t>((Mask & 1U) ? 10.0 : -1.0),
-            std::bit_cast<uint64_t>((Mask & 2U) ? 10.0 : -1.0),
-            0,
-            0,
-          };
-          Env.ResetRunState();
-          Env.SetYmm(2, A);
-          Env.SetYmm(3, B);
-          Env.Execute();
-          CHECK(Env.GetRAX() == Mask);
+        if (Env.CanExecute) {
+          for (uint32_t Mask = 0; Mask < 4; ++Mask) {
+            YmmVal A {std::bit_cast<uint64_t>(1.0), std::bit_cast<uint64_t>(2.0), 0, 0};
+            YmmVal B {
+              std::bit_cast<uint64_t>((Mask & 1U) ? 10.0 : -1.0),
+              std::bit_cast<uint64_t>((Mask & 2U) ? 10.0 : -1.0),
+              0,
+              0,
+            };
+            Env.ResetRunState();
+            Env.SetYmm(2, A);
+            Env.SetYmm(3, B);
+            Env.Execute();
+            CHECK(Env.GetRAX() == Mask);
+          }
         }
       }
 
@@ -674,15 +688,17 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
           CHECK(CountContaining(Env.Capture.Lines, "ubfx") == 1);
         }
 #endif
-        for (uint32_t Mask = 0; Mask < 16; ++Mask) {
-          YmmVal V {};
-          for (uint32_t i = 0; i < 4; ++i) {
-            V[i] = ((Mask >> i) & 1U) ? (0x8000'0000'0000'0000ULL | (i * 0x1111ULL)) : (0x7FFF'FFFF'FFFF'FFFFULL - i);
+        if (Env.CanExecute) {
+          for (uint32_t Mask = 0; Mask < 16; ++Mask) {
+            YmmVal V {};
+            for (uint32_t i = 0; i < 4; ++i) {
+              V[i] = ((Mask >> i) & 1U) ? (0x8000'0000'0000'0000ULL | (i * 0x1111ULL)) : (0x7FFF'FFFF'FFFF'FFFFULL - i);
+            }
+            Env.ResetRunState();
+            Env.SetYmm(1, V);
+            Env.Execute();
+            CHECK(Env.GetRAX() == Mask);
           }
-          Env.ResetRunState();
-          Env.SetYmm(1, V);
-          Env.Execute();
-          CHECK(Env.GetRAX() == Mask);
         }
 
         fextl::vector<uint8_t> CodeCanon;
@@ -696,19 +712,21 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
           CHECK(CountContaining(Env.Capture.Lines, "shrn") == 1);
         }
 #endif
-        for (uint32_t Mask = 0; Mask < 16; ++Mask) {
-          YmmVal A {1, 2, 3, 4};
-          YmmVal B {
-            (Mask & 1U) ? 1ULL : 9ULL,
-            (Mask & 2U) ? 2ULL : 9ULL,
-            (Mask & 4U) ? 3ULL : 9ULL,
-            (Mask & 8U) ? 4ULL : 9ULL,
-          };
-          Env.ResetRunState();
-          Env.SetYmm(2, A);
-          Env.SetYmm(3, B);
-          Env.Execute();
-          CHECK(Env.GetRAX() == Mask);
+        if (Env.CanExecute) {
+          for (uint32_t Mask = 0; Mask < 16; ++Mask) {
+            YmmVal A {1, 2, 3, 4};
+            YmmVal B {
+              (Mask & 1U) ? 1ULL : 9ULL,
+              (Mask & 2U) ? 2ULL : 9ULL,
+              (Mask & 4U) ? 3ULL : 9ULL,
+              (Mask & 8U) ? 4ULL : 9ULL,
+            };
+            Env.ResetRunState();
+            Env.SetYmm(2, A);
+            Env.SetYmm(3, B);
+            Env.Execute();
+            CHECK(Env.GetRAX() == Mask);
+          }
         }
       }
 
@@ -725,18 +743,20 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
           CHECK(CountContaining(Env.Capture.Lines, "cmlt") == 0);
         }
 #endif
-        for (uint32_t Mask = 0; Mask < 256; ++Mask) {
-          std::array<uint32_t, 8> A {};
-          std::array<uint32_t, 8> B {};
-          for (uint32_t i = 0; i < 8; ++i) {
-            A[i] = i + 1;
-            B[i] = ((Mask >> i) & 1U) ? (i + 1) : (i + 100);
+        if (Env.CanExecute) {
+          for (uint32_t Mask = 0; Mask < 256; ++Mask) {
+            std::array<uint32_t, 8> A {};
+            std::array<uint32_t, 8> B {};
+            for (uint32_t i = 0; i < 8; ++i) {
+              A[i] = i + 1;
+              B[i] = ((Mask >> i) & 1U) ? (i + 1) : (i + 100);
+            }
+            Env.ResetRunState();
+            Env.SetYmm(2, MakeDwords(A));
+            Env.SetYmm(3, MakeDwords(B));
+            Env.Execute();
+            CHECK(Env.GetRAX() == Mask);
           }
-          Env.ResetRunState();
-          Env.SetYmm(2, MakeDwords(A));
-          Env.SetYmm(3, MakeDwords(B));
-          Env.Execute();
-          CHECK(Env.GetRAX() == Mask);
         }
       }
 
@@ -748,15 +768,17 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
         AppendVMovMskPS(Code, true, 0, 1);
         AppendRet(Code);
         Env.CompileOnly(Code);
-        for (uint32_t HighMask = 0; HighMask < 16; ++HighMask) {
-          std::array<uint32_t, 8> X2 {};
-          for (uint32_t i = 0; i < 4; ++i) {
-            X2[i] = ((HighMask >> i) & 1U) ? 0xBF80'0000U : 0x3F80'0000U;
+        if (Env.CanExecute) {
+          for (uint32_t HighMask = 0; HighMask < 16; ++HighMask) {
+            std::array<uint32_t, 8> X2 {};
+            for (uint32_t i = 0; i < 4; ++i) {
+              X2[i] = ((HighMask >> i) & 1U) ? 0xBF80'0000U : 0x3F80'0000U;
+            }
+            Env.ResetRunState();
+            Env.SetYmm(2, MakeDwords(X2));
+            Env.Execute();
+            CHECK(Env.GetRAX() == (HighMask << 4));
           }
-          Env.ResetRunState();
-          Env.SetYmm(2, MakeDwords(X2));
-          Env.Execute();
-          CHECK(Env.GetRAX() == (HighMask << 4));
         }
 
         fextl::vector<uint8_t> CodeMaskB;
@@ -769,19 +791,21 @@ TEST_CASE("AVX128 Round-2 MOVMSK and MOVMSKB compact AdvSIMD lowering", "[AVX128
           CHECK(CountContaining(Env.Capture.Lines, "cmlt") == 0);
         }
 #endif
-        const std::array<uint32_t, 5> Patterns {0x0000'0000U, 0xFFFF'FFFFU, 0xA55A'3C96U, 0x8000'0001U, 0x00FF'FF00U};
-        for (uint32_t Pat : Patterns) {
-          std::array<uint8_t, 32> A {};
-          std::array<uint8_t, 32> B {};
-          for (uint32_t i = 0; i < 32; ++i) {
-            A[i] = static_cast<uint8_t>(i);
-            B[i] = ((Pat >> i) & 1U) ? static_cast<uint8_t>(i) : static_cast<uint8_t>(i ^ 0xFFU);
+        if (Env.CanExecute) {
+          const std::array<uint32_t, 5> Patterns {0x0000'0000U, 0xFFFF'FFFFU, 0xA55A'3C96U, 0x8000'0001U, 0x00FF'FF00U};
+          for (uint32_t Pat : Patterns) {
+            std::array<uint8_t, 32> A {};
+            std::array<uint8_t, 32> B {};
+            for (uint32_t i = 0; i < 32; ++i) {
+              A[i] = static_cast<uint8_t>(i);
+              B[i] = ((Pat >> i) & 1U) ? static_cast<uint8_t>(i) : static_cast<uint8_t>(i ^ 0xFFU);
+            }
+            Env.ResetRunState();
+            Env.SetYmm(2, MakeBytes(A));
+            Env.SetYmm(3, MakeBytes(B));
+            Env.Execute();
+            CHECK(Env.GetRAX() == Pat);
           }
-          Env.ResetRunState();
-          Env.SetYmm(2, MakeBytes(A));
-          Env.SetYmm(3, MakeBytes(B));
-          Env.Execute();
-          CHECK(Env.GetRAX() == Pat);
         }
       }
     }
@@ -838,13 +862,15 @@ TEST_CASE("AVX128 Round-2 saturating 256-bit VPDPBUSDS DotProd neg+sdot lowering
         },
       }};
 
-      for (const auto& C : Cases) {
-        Env.ResetRunState();
-        Env.SetYmm(0, C[0]);
-        Env.SetYmm(1, C[1]);
-        Env.SetYmm(2, C[2]);
-        Env.Execute();
-        CHECK(Env.GetYmm(0) == RefVPDPBUSDS(C[0], C[1], C[2]));
+      if (Env.CanExecute) {
+        for (const auto& C : Cases) {
+          Env.ResetRunState();
+          Env.SetYmm(0, C[0]);
+          Env.SetYmm(1, C[1]);
+          Env.SetYmm(2, C[2]);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == RefVPDPBUSDS(C[0], C[1], C[2]));
+        }
       }
     }
   }
@@ -876,25 +902,27 @@ TEST_CASE("AVX128 Round-2 VectorALU and VANDN known-zero and all-ones folding", 
           CHECK(CountContaining(Env.Capture.Lines, "cmlt v") == 4);
         }
 #endif
-        Env.ResetRunState();
-        Env.SetYmm(2, Sample);
-        Env.Execute();
-        const auto In = ToDwords(Sample);
-        std::array<uint32_t, 8> Eq0 {}, Gt0 {}, Lt0 {};
-        for (size_t i = 0; i < 8; ++i) {
-          const int32_t S = static_cast<int32_t>(In[i]);
-          Eq0[i] = S == 0 ? 0xFFFF'FFFFU : 0U;
-          Gt0[i] = S > 0 ? 0xFFFF'FFFFU : 0U;
-          Lt0[i] = S < 0 ? 0xFFFF'FFFFU : 0U;
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(2, Sample);
+          Env.Execute();
+          const auto In = ToDwords(Sample);
+          std::array<uint32_t, 8> Eq0 {}, Gt0 {}, Lt0 {};
+          for (size_t i = 0; i < 8; ++i) {
+            const int32_t S = static_cast<int32_t>(In[i]);
+            Eq0[i] = S == 0 ? 0xFFFF'FFFFU : 0U;
+            Gt0[i] = S > 0 ? 0xFFFF'FFFFU : 0U;
+            Lt0[i] = S < 0 ? 0xFFFF'FFFFU : 0U;
+          }
+          CHECK(Env.GetYmm(0) == MakeDwords(Eq0));
+          CHECK(Env.GetYmm(3) == MakeDwords(Gt0));
+          CHECK(Env.GetYmm(4) == MakeDwords(Lt0));
+          YmmVal ExpLt64 {};
+          for (size_t i = 0; i < 4; ++i) {
+            ExpLt64[i] = static_cast<int64_t>(Sample[i]) < 0 ? ~0ULL : 0ULL;
+          }
+          CHECK(Env.GetYmm(7) == ExpLt64);
         }
-        CHECK(Env.GetYmm(0) == MakeDwords(Eq0));
-        CHECK(Env.GetYmm(3) == MakeDwords(Gt0));
-        CHECK(Env.GetYmm(4) == MakeDwords(Lt0));
-        YmmVal ExpLt64 {};
-        for (size_t i = 0; i < 4; ++i) {
-          ExpLt64[i] = static_cast<int64_t>(Sample[i]) < 0 ? ~0ULL : 0ULL;
-        }
-        CHECK(Env.GetYmm(7) == ExpLt64);
       }
 
       // 2. All-ones folds: vpxor -> mvn, vpandn -> mvn, vpmulld -> neg, vpor -> ~0, in-place vpand -> no-op.
@@ -919,20 +947,22 @@ TEST_CASE("AVX128 Round-2 VectorALU and VANDN known-zero and all-ones folding", 
           CHECK(CountContaining(Env.Capture.Lines, "neg v") == 2);
         }
 #endif
-        Env.ResetRunState();
-        Env.SetYmm(2, Sample);
-        Env.Execute();
-        const auto In = ToDwords(Sample);
-        std::array<uint32_t, 8> NotV {}, NegV {};
-        for (size_t i = 0; i < 8; ++i) {
-          NotV[i] = ~In[i];
-          NegV[i] = static_cast<uint32_t>(0U - In[i]);
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(2, Sample);
+          Env.Execute();
+          const auto In = ToDwords(Sample);
+          std::array<uint32_t, 8> NotV {}, NegV {};
+          for (size_t i = 0; i < 8; ++i) {
+            NotV[i] = ~In[i];
+            NegV[i] = static_cast<uint32_t>(0U - In[i]);
+          }
+          CHECK(Env.GetYmm(0) == MakeDwords(NotV));
+          CHECK(Env.GetYmm(3) == MakeDwords(NotV));
+          CHECK(Env.GetYmm(4) == MakeDwords(NegV));
+          CHECK(Env.GetYmm(5) == YmmVal {~0ULL, ~0ULL, ~0ULL, ~0ULL});
+          CHECK(Env.GetYmm(2) == Sample);
         }
-        CHECK(Env.GetYmm(0) == MakeDwords(NotV));
-        CHECK(Env.GetYmm(3) == MakeDwords(NotV));
-        CHECK(Env.GetYmm(4) == MakeDwords(NegV));
-        CHECK(Env.GetYmm(5) == YmmVal {~0ULL, ~0ULL, ~0ULL, ~0ULL});
-        CHECK(Env.GetYmm(2) == Sample);
       }
 
       // 3. Subtraction with 0 (0 - x -> neg for vpsubd, x - 0 -> x for vpsubsw, 0 - x -> 0 for vpsubusb) & umin/umax folds.
@@ -957,21 +987,23 @@ TEST_CASE("AVX128 Round-2 VectorALU and VANDN known-zero and all-ones folding", 
           CHECK(CountContaining(Env.Capture.Lines, "umax v") == 0);
         }
 #endif
-        const YmmVal Words =
-          MakeDwords({0x8000'7FFFU, 0x0000'FFFFU, 0x8001'0001U, 0x1234'EDCCU, 0x8000'8000U, 0x0001'FFFFU, 0x7FFF'0000U, 0xABCD'5433U});
-        Env.ResetRunState();
-        Env.SetYmm(2, Words);
-        Env.Execute();
-        const auto InD = ToDwords(Words);
-        std::array<uint32_t, 8> NegD {};
-        for (size_t i = 0; i < 8; ++i) {
-          NegD[i] = static_cast<uint32_t>(0U - InD[i]);
+        if (Env.CanExecute) {
+          const YmmVal Words =
+            MakeDwords({0x8000'7FFFU, 0x0000'FFFFU, 0x8001'0001U, 0x1234'EDCCU, 0x8000'8000U, 0x0001'FFFFU, 0x7FFF'0000U, 0xABCD'5433U});
+          Env.ResetRunState();
+          Env.SetYmm(2, Words);
+          Env.Execute();
+          const auto InD = ToDwords(Words);
+          std::array<uint32_t, 8> NegD {};
+          for (size_t i = 0; i < 8; ++i) {
+            NegD[i] = static_cast<uint32_t>(0U - InD[i]);
+          }
+          CHECK(Env.GetYmm(0) == MakeDwords(NegD));
+          CHECK(Env.GetYmm(7) == Words);
+          CHECK(Env.GetYmm(3) == YmmVal {0, 0, 0, 0});
+          CHECK(Env.GetYmm(4) == Words);
+          CHECK(Env.GetYmm(6) == Words);
         }
-        CHECK(Env.GetYmm(0) == MakeDwords(NegD));
-        CHECK(Env.GetYmm(7) == Words);
-        CHECK(Env.GetYmm(3) == YmmVal {0, 0, 0, 0});
-        CHECK(Env.GetYmm(4) == Words);
-        CHECK(Env.GetYmm(6) == Words);
       }
 
       // 4. Mixed 128-bit high-zero + in-place 256-bit vpaddd elides high-half add, and memory vpand preserves load.
@@ -986,22 +1018,26 @@ TEST_CASE("AVX128 Round-2 VectorALU and VANDN known-zero and all-ones folding", 
           CHECK(CountContaining(Env.Capture.Lines, "add v") == 1);
         }
 #endif
-        Env.ResetRunState();
-        Env.SetYmm(2, MakeDwords({1, 2, 3, 4, 50, 60, 70, 80}));
-        Env.SetYmm(3, MakeDwords({10, 20, 30, 40, 999, 999, 999, 999}));
-        Env.Execute();
-        CHECK(Env.GetYmm(2) == MakeDwords({11, 22, 33, 44, 50, 60, 70, 80}));
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(2, MakeDwords({1, 2, 3, 4, 50, 60, 70, 80}));
+          Env.SetYmm(3, MakeDwords({10, 20, 30, 40, 999, 999, 999, 999}));
+          Env.Execute();
+          CHECK(Env.GetYmm(2) == MakeDwords({11, 22, 33, 44, 50, 60, 70, 80}));
+        }
 
         fextl::vector<uint8_t> CodeMem;
         AppendVXorPS(CodeMem, true, 1, 1, 1);
         AppendVPAndMemRdi(CodeMem, true, 0, 1);
         AppendRet(CodeMem);
         Env.CompileOnly(CodeMem);
-        std::memset(Env.DataBuf, 0xFF, 32);
-        Env.ResetRunState(Env.DataAddr());
-        Env.SetYmm(0, Sample);
-        Env.Execute();
-        CHECK(Env.GetYmm(0) == YmmVal {0, 0, 0, 0});
+        if (Env.CanExecute) {
+          std::memset(Env.DataBuf, 0xFF, 32);
+          Env.ResetRunState(Env.DataAddr());
+          Env.SetYmm(0, Sample);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == YmmVal {0, 0, 0, 0});
+        }
       }
     }
   }
@@ -1031,19 +1067,21 @@ TEST_CASE("AVX128 Round-2 VTESTPS, VTESTPD, and VPTEST known-zero and all-ones f
           CHECK(CountContaining(Env.Capture.Lines, "mvn") == 1);
         }
 #endif
-        const std::array<std::pair<YmmVal, std::pair<bool, bool>>, 5> Cases {{
-          {YmmVal {0, 0, 0, 0}, {true, false}},
-          {YmmVal {~0ULL, ~0ULL, ~0ULL, ~0ULL}, {false, true}},
-          {MakeDwords({0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U}),
-           {false, Kind != 0}},
-          {MakeDwords({0x8000'0000U, 0, 0, 0, 0, 0, 0, 0}), {Kind == 2, false}},
-          {MakeDwords({0, 0, 0, 0, 0, 0, 0, 0x8000'0000U}), {false, false}},
-        }};
-        for (const auto& [Val, Expect] : Cases) {
-          Env.ResetRunState();
-          Env.SetYmm(0, Val);
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(Expect.first, Expect.second));
+        if (Env.CanExecute) {
+          const std::array<std::pair<YmmVal, std::pair<bool, bool>>, 5> Cases {{
+            {YmmVal {0, 0, 0, 0}, {true, false}},
+            {YmmVal {~0ULL, ~0ULL, ~0ULL, ~0ULL}, {false, true}},
+            {MakeDwords({0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U, 0x8000'0000U}),
+             {false, Kind != 0}},
+            {MakeDwords({0x8000'0000U, 0, 0, 0, 0, 0, 0, 0}), {Kind == 2, false}},
+            {MakeDwords({0, 0, 0, 0, 0, 0, 0, 0x8000'0000U}), {false, false}},
+          }};
+          for (const auto& [Val, Expect] : Cases) {
+            Env.ResetRunState();
+            Env.SetYmm(0, Val);
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(Expect.first, Expect.second));
+          }
         }
       }
 
@@ -1066,10 +1104,12 @@ TEST_CASE("AVX128 Round-2 VTESTPS, VTESTPD, and VPTEST known-zero and all-ones f
           EmitTest(Code, 0, 1);
           AppendSaveFlagsRet(Code);
           Env.CompileOnly(Code);
-          Env.ResetRunState();
-          Env.SetYmm(0, YmmVal {~0ULL, 1, ~0ULL, 2});
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, true));
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(0, YmmVal {~0ULL, 1, ~0ULL, 2});
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, true));
+          }
         }
 
         // Src1 == ~0
@@ -1080,15 +1120,17 @@ TEST_CASE("AVX128 Round-2 VTESTPS, VTESTPD, and VPTEST known-zero and all-ones f
           AppendSaveFlagsRet(Code);
           Env.CompileOnly(Code);
 
-          Env.ResetRunState();
-          Env.SetYmm(1, YmmVal {0, 0, 0, 0});
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, true));
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(1, YmmVal {0, 0, 0, 0});
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, true));
 
-          Env.ResetRunState();
-          Env.SetYmm(1, YmmVal {0, 0, 0, 0x8000'0000'0000'0000ULL});
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(false, true));
+            Env.ResetRunState();
+            Env.SetYmm(1, YmmVal {0, 0, 0, 0x8000'0000'0000'0000ULL});
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(false, true));
+          }
         }
 
         // Src1 == 0
@@ -1099,15 +1141,17 @@ TEST_CASE("AVX128 Round-2 VTESTPS, VTESTPD, and VPTEST known-zero and all-ones f
           AppendSaveFlagsRet(Code);
           Env.CompileOnly(Code);
 
-          Env.ResetRunState();
-          Env.SetYmm(1, YmmVal {0, 0, 0, 0});
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, true));
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(1, YmmVal {0, 0, 0, 0});
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, true));
 
-          Env.ResetRunState();
-          Env.SetYmm(1, YmmVal {0, 0, 0x8000'0000'0000'0000ULL, 0});
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, false));
+            Env.ResetRunState();
+            Env.SetYmm(1, YmmVal {0, 0, 0x8000'0000'0000'0000ULL, 0});
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, false));
+          }
         }
 
         // Src2.High == 0 (via 128-bit vmovdqa xmm1, xmm2): collapses 256-bit test to 128-bit!
@@ -1118,18 +1162,20 @@ TEST_CASE("AVX128 Round-2 VTESTPS, VTESTPD, and VPTEST known-zero and all-ones f
           AppendSaveFlagsRet(Code);
           Env.CompileOnly(Code);
 
-          // Upper half of ymm0 has all-1s, but Src2.High == 0 so upper half must not affect flags.
-          Env.ResetRunState();
-          Env.SetYmm(0, YmmVal {0, 0, ~0ULL, ~0ULL});
-          Env.SetYmm(2, YmmVal {0x8000'0000'0000'0000ULL, 0, ~0ULL, ~0ULL});
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, false));
+          if (Env.CanExecute) {
+            // Upper half of ymm0 has all-1s, but Src2.High == 0 so upper half must not affect flags.
+            Env.ResetRunState();
+            Env.SetYmm(0, YmmVal {0, 0, ~0ULL, ~0ULL});
+            Env.SetYmm(2, YmmVal {0x8000'0000'0000'0000ULL, 0, ~0ULL, ~0ULL});
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(true, false));
 
-          Env.ResetRunState();
-          Env.SetYmm(0, YmmVal {0x8000'0000'0000'0000ULL, 0, 0, 0});
-          Env.SetYmm(2, YmmVal {0x8000'0000'0000'0000ULL, 0, ~0ULL, ~0ULL});
-          Env.Execute();
-          CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(false, true));
+            Env.ResetRunState();
+            Env.SetYmm(0, YmmVal {0x8000'0000'0000'0000ULL, 0, 0, 0});
+            Env.SetYmm(2, YmmVal {0x8000'0000'0000'0000ULL, 0, ~0ULL, ~0ULL});
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(false, true));
+          }
         }
       }
 
@@ -1143,13 +1189,15 @@ TEST_CASE("AVX128 Round-2 VTESTPS, VTESTPD, and VPTEST known-zero and all-ones f
         AppendSaveFlagsRet(Code);
         Env.CompileOnly(Code);
 
-        // ZF = (ymm1.high == 0), CF = (ymm1.low == 0)
-        for (int LowNZ = 0; LowNZ < 2; ++LowNZ) {
-          for (int HighNZ = 0; HighNZ < 2; ++HighNZ) {
-            Env.ResetRunState();
-            Env.SetYmm(1, YmmVal {LowNZ ? 0x10ULL : 0ULL, 0, HighNZ ? 0x20ULL : 0ULL, 0});
-            Env.Execute();
-            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(HighNZ == 0, LowNZ == 0));
+        if (Env.CanExecute) {
+          // ZF = (ymm1.high == 0), CF = (ymm1.low == 0)
+          for (int LowNZ = 0; LowNZ < 2; ++LowNZ) {
+            for (int HighNZ = 0; HighNZ < 2; ++HighNZ) {
+              Env.ResetRunState();
+              Env.SetYmm(1, YmmVal {LowNZ ? 0x10ULL : 0ULL, 0, HighNZ ? 0x20ULL : 0ULL, 0});
+              Env.Execute();
+              CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(HighNZ == 0, LowNZ == 0));
+            }
           }
         }
       }
@@ -1174,20 +1222,22 @@ TEST_CASE("AVX128 Round-2 VPMULL, VPSADBW, VPSHUFB, VPERMD/VPERMIL, VPSIGN, and 
           CHECK(CountContaining(Env.Capture.Lines, "uzp1") == 2); // 1 per op instead of 2 per op
         }
 #endif
-        const YmmVal In = MakeDwords({0xFFFF'FFFB, 0xDEAD'BEEF, 0x8000'0000, 0x1111'1111, 0x7FFF'FFFF, 0x2222'2222, 0xFFFF'FFFF, 0x3333'3333});
-        Env.ResetRunState();
-        Env.SetYmm(1, In);
-        Env.Execute();
-        const auto D = ToDwords(In);
-        YmmVal ExpS {}, ExpU {};
-        for (size_t i = 0; i < 4; ++i) {
-          const int64_t S = static_cast<int32_t>(D[i * 2]);
-          const uint64_t U = D[i * 2];
-          ExpS[i] = static_cast<uint64_t>(S * S);
-          ExpU[i] = U * U;
+        if (Env.CanExecute) {
+          const YmmVal In = MakeDwords({0xFFFF'FFFB, 0xDEAD'BEEF, 0x8000'0000, 0x1111'1111, 0x7FFF'FFFF, 0x2222'2222, 0xFFFF'FFFF, 0x3333'3333});
+          Env.ResetRunState();
+          Env.SetYmm(1, In);
+          Env.Execute();
+          const auto D = ToDwords(In);
+          YmmVal ExpS {}, ExpU {};
+          for (size_t i = 0; i < 4; ++i) {
+            const int64_t S = static_cast<int32_t>(D[i * 2]);
+            const uint64_t U = D[i * 2];
+            ExpS[i] = static_cast<uint64_t>(S * S);
+            ExpU[i] = U * U;
+          }
+          CHECK(Env.GetYmm(0) == ExpS);
+          CHECK(Env.GetYmm(2) == ExpU);
         }
-        CHECK(Env.GetYmm(0) == ExpS);
-        CHECK(Env.GetYmm(2) == ExpU);
       }
 
       // 2. Self-operand vpsadbw -> zero (0 uabd).
@@ -1201,10 +1251,12 @@ TEST_CASE("AVX128 Round-2 VPMULL, VPSADBW, VPSHUFB, VPERMD/VPERMIL, VPSIGN, and 
           CHECK(CountContaining(Env.Capture.Lines, "uabd") == 0);
         }
 #endif
-        Env.ResetRunState();
-        Env.SetYmm(1, YmmVal {0x0123'4567'89AB'CDEFULL, 0xFEDC'BA98'7654'3210ULL, 0xAAAA'BBBB'CCCC'DDDDULL, 0x1111'2222'3333'4444ULL});
-        Env.Execute();
-        CHECK(Env.GetYmm(0) == YmmVal {0, 0, 0, 0});
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(1, YmmVal {0x0123'4567'89AB'CDEFULL, 0xFEDC'BA98'7654'3210ULL, 0xAAAA'BBBB'CCCC'DDDDULL, 0x1111'2222'3333'4444ULL});
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == YmmVal {0, 0, 0, 0});
+        }
       }
 
       // 3. vpshufb zero mask -> dup byte 0, all-ones mask -> zero (0 tbl).
@@ -1222,18 +1274,20 @@ TEST_CASE("AVX128 Round-2 VPMULL, VPSADBW, VPSHUFB, VPERMD/VPERMIL, VPSIGN, and 
           CHECK(CountContaining(Env.Capture.Lines, "dup") == 2);
         }
 #endif
-        std::array<uint8_t, 32> InB {};
-        for (size_t i = 0; i < 32; ++i) {
-          InB[i] = static_cast<uint8_t>(0x30 + i);
+        if (Env.CanExecute) {
+          std::array<uint8_t, 32> InB {};
+          for (size_t i = 0; i < 32; ++i) {
+            InB[i] = static_cast<uint8_t>(0x30 + i);
+          }
+          Env.ResetRunState();
+          Env.SetYmm(1, MakeBytes(InB));
+          Env.Execute();
+          std::array<uint8_t, 32> ExpDup {};
+          std::fill_n(ExpDup.begin(), 16, InB[0]);
+          std::fill_n(ExpDup.begin() + 16, 16, InB[16]);
+          CHECK(Env.GetYmm(0) == MakeBytes(ExpDup));
+          CHECK(Env.GetYmm(4) == YmmVal {0, 0, 0, 0});
         }
-        Env.ResetRunState();
-        Env.SetYmm(1, MakeBytes(InB));
-        Env.Execute();
-        std::array<uint8_t, 32> ExpDup {};
-        std::fill_n(ExpDup.begin(), 16, InB[0]);
-        std::fill_n(ExpDup.begin() + 16, 16, InB[16]);
-        CHECK(Env.GetYmm(0) == MakeBytes(ExpDup));
-        CHECK(Env.GetYmm(4) == YmmVal {0, 0, 0, 0});
       }
 
       // 4. vpermd & vpermilps/pd with known-zero and known-all-ones indices (0 tbl).
@@ -1252,14 +1306,16 @@ TEST_CASE("AVX128 Round-2 VPMULL, VPSADBW, VPSHUFB, VPERMD/VPERMIL, VPSIGN, and 
           CHECK(CountContaining(Env.Capture.Lines, "tbl") == 0);
         }
 #endif
-        const YmmVal In = MakeDwords({10, 20, 30, 40, 50, 60, 70, 80});
-        Env.ResetRunState();
-        Env.SetYmm(1, In);
-        Env.Execute();
-        CHECK(Env.GetYmm(0) == MakeDwords({10, 10, 10, 10, 10, 10, 10, 10}));
-        CHECK(Env.GetYmm(4) == MakeDwords({80, 80, 80, 80, 80, 80, 80, 80}));
-        CHECK(Env.GetYmm(5) == MakeDwords({10, 10, 10, 10, 50, 50, 50, 50}));
-        CHECK(Env.GetYmm(6) == YmmVal {In[1], In[1], In[3], In[3]});
+        if (Env.CanExecute) {
+          const YmmVal In = MakeDwords({10, 20, 30, 40, 50, 60, 70, 80});
+          Env.ResetRunState();
+          Env.SetYmm(1, In);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeDwords({10, 10, 10, 10, 10, 10, 10, 10}));
+          CHECK(Env.GetYmm(4) == MakeDwords({80, 80, 80, 80, 80, 80, 80, 80}));
+          CHECK(Env.GetYmm(5) == MakeDwords({10, 10, 10, 10, 50, 50, 50, 50}));
+          CHECK(Env.GetYmm(6) == YmmVal {In[1], In[1], In[3], In[3]});
+        }
       }
 
       // 5. vpsignd with zero & all-ones control; variable & wide shifts with zero & all-ones count.
@@ -1284,22 +1340,24 @@ TEST_CASE("AVX128 Round-2 VPMULL, VPSADBW, VPSHUFB, VPERMD/VPERMIL, VPSIGN, and 
           CHECK(CountContaining(Env.Capture.Lines, "sshr v") == 4);
         }
 #endif
-        const YmmVal In = MakeDwords({0U, 1U, 0xFFFF'FFFFU, 0x8000'0000U, 0x7FFF'FFFFU, 42U, 0x8000'0001U, 0x1234'5678U});
-        Env.ResetRunState();
-        Env.SetYmm(1, In);
-        Env.Execute();
-        const auto D = ToDwords(In);
-        std::array<uint32_t, 8> Neg {}, Sign {};
-        for (size_t i = 0; i < 8; ++i) {
-          Neg[i] = static_cast<uint32_t>(0U - D[i]);
-          Sign[i] = (D[i] & 0x8000'0000U) ? 0xFFFF'FFFFU : 0U;
+        if (Env.CanExecute) {
+          const YmmVal In = MakeDwords({0U, 1U, 0xFFFF'FFFFU, 0x8000'0000U, 0x7FFF'FFFFU, 42U, 0x8000'0001U, 0x1234'5678U});
+          Env.ResetRunState();
+          Env.SetYmm(1, In);
+          Env.Execute();
+          const auto D = ToDwords(In);
+          std::array<uint32_t, 8> Neg {}, Sign {};
+          for (size_t i = 0; i < 8; ++i) {
+            Neg[i] = static_cast<uint32_t>(0U - D[i]);
+            Sign[i] = (D[i] & 0x8000'0000U) ? 0xFFFF'FFFFU : 0U;
+          }
+          CHECK(Env.GetYmm(0) == MakeDwords(Neg));
+          CHECK(Env.GetYmm(4) == MakeDwords(Sign));
+          CHECK(Env.GetYmm(5) == In);
+          CHECK(Env.GetYmm(6) == YmmVal {0, 0, 0, 0});
+          CHECK(Env.GetYmm(7) == MakeDwords(Sign));
+          CHECK(Env.GetYmm(2) == YmmVal {0, 0, 0, 0});
         }
-        CHECK(Env.GetYmm(0) == MakeDwords(Neg));
-        CHECK(Env.GetYmm(4) == MakeDwords(Sign));
-        CHECK(Env.GetYmm(5) == In);
-        CHECK(Env.GetYmm(6) == YmmVal {0, 0, 0, 0});
-        CHECK(Env.GetYmm(7) == MakeDwords(Sign));
-        CHECK(Env.GetYmm(2) == YmmVal {0, 0, 0, 0});
       }
     }
   }
@@ -1331,29 +1389,31 @@ TEST_CASE("VectorOps Round-2 self-operand collapses and VBSL boolean algebra", "
           CHECK(CountContaining(Env.Capture.Lines, "smax") == 0);
         }
 #endif
-        const YmmVal V3 {0x0123'4567'89AB'CDEFULL, 0xFEDC'BA98'7654'3210ULL, 0xAAAA'BBBB'CCCC'DDDDULL, 0x1111'2222'3333'4444ULL};
-        const YmmVal V4 {0xFFFF'FFFF'0000'0001ULL, 0x8000'0000'7FFF'FFFFULL, 0x5555'6666'7777'8888ULL, 0x9999'AAAA'BBBB'CCCCULL};
-        const YmmVal V5 {0x8000'0000'8000'0001ULL, 0x7FFF'FFFF'0000'0000ULL, 0x1234'5678'9ABC'DEF0ULL, 0x0FED'CBA9'8765'4321ULL};
-        Env.ResetRunState();
-        Env.SetYmm(0, V3);
-        Env.SetYmm(1, V4);
-        Env.SetYmm(2, V5);
-        Env.SetYmm(3, V3);
-        Env.SetYmm(4, V4);
-        Env.SetYmm(5, V5);
-        Env.Execute();
-        CHECK(Env.GetYmm(0)[0] == 0);
-        CHECK(Env.GetYmm(0)[1] == 0);
-        CHECK(Env.GetYmm(1)[0] == 0);
-        CHECK(Env.GetYmm(1)[1] == 0);
-        CHECK(Env.GetYmm(2)[0] == 0);
-        CHECK(Env.GetYmm(2)[1] == 0);
-        CHECK(Env.GetYmm(3)[0] == V3[0]);
-        CHECK(Env.GetYmm(3)[1] == V3[1]);
-        CHECK(Env.GetYmm(4)[0] == V4[0]);
-        CHECK(Env.GetYmm(4)[1] == V4[1]);
-        CHECK(Env.GetYmm(5)[0] == V5[0]);
-        CHECK(Env.GetYmm(5)[1] == V5[1]);
+        if (Env.CanExecute) {
+          const YmmVal V3 {0x0123'4567'89AB'CDEFULL, 0xFEDC'BA98'7654'3210ULL, 0xAAAA'BBBB'CCCC'DDDDULL, 0x1111'2222'3333'4444ULL};
+          const YmmVal V4 {0xFFFF'FFFF'0000'0001ULL, 0x8000'0000'7FFF'FFFFULL, 0x5555'6666'7777'8888ULL, 0x9999'AAAA'BBBB'CCCCULL};
+          const YmmVal V5 {0x8000'0000'8000'0001ULL, 0x7FFF'FFFF'0000'0000ULL, 0x1234'5678'9ABC'DEF0ULL, 0x0FED'CBA9'8765'4321ULL};
+          Env.ResetRunState();
+          Env.SetYmm(0, V3);
+          Env.SetYmm(1, V4);
+          Env.SetYmm(2, V5);
+          Env.SetYmm(3, V3);
+          Env.SetYmm(4, V4);
+          Env.SetYmm(5, V5);
+          Env.Execute();
+          CHECK(Env.GetYmm(0)[0] == 0);
+          CHECK(Env.GetYmm(0)[1] == 0);
+          CHECK(Env.GetYmm(1)[0] == 0);
+          CHECK(Env.GetYmm(1)[1] == 0);
+          CHECK(Env.GetYmm(2)[0] == 0);
+          CHECK(Env.GetYmm(2)[1] == 0);
+          CHECK(Env.GetYmm(3)[0] == V3[0]);
+          CHECK(Env.GetYmm(3)[1] == V3[1]);
+          CHECK(Env.GetYmm(4)[0] == V4[0]);
+          CHECK(Env.GetYmm(4)[1] == V4[1]);
+          CHECK(Env.GetYmm(5)[0] == V5[0]);
+          CHECK(Env.GetYmm(5)[1] == V5[1]);
+        }
       }
 
       // 2. Non-AFP scalar minss/maxsd/cmpltss/cmpltsd self-operand collapses (incl. -0.0, sNaN, qNaN).
@@ -1374,30 +1434,33 @@ TEST_CASE("VectorOps Round-2 self-operand collapses and VBSL boolean algebra", "
           CHECK(CountContaining(Env.Capture.Lines, "fcmgt") == 0);
         }
 #endif
-        const std::array<uint32_t, 5> F32Cases {0x0000'0000U, 0x8000'0000U, 0x3F80'0000U, 0x7FC0'1234U, 0x7F80'1234U};
-        const std::array<uint64_t, 5> F64Cases {
-          0x0000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL, 0xBFF0'0000'0000'0000ULL, 0x7FF8'0000'0000'1234ULL, 0x7FF0'0000'0000'1234ULL,
-        };
-        for (size_t i = 0; i < F32Cases.size(); ++i) {
-          const YmmVal In0 = MakeDwords({F32Cases[i], 0xAAAA'BBBB, 0xCCCC'DDDD, 0xEEEE'FFFF, 0, 0, 0, 0});
-          const YmmVal In1 {F64Cases[i], 0x1122'3344'5566'7788ULL, 0, 0};
-          Env.ResetRunState();
-          Env.SetYmm(0, In0);
-          Env.SetYmm(1, In1);
-          Env.SetYmm(2, In0);
-          Env.SetYmm(3, In1);
-          Env.Execute();
-          CHECK(Env.GetYmm(0)[0] == In0[0]);
-          CHECK(Env.GetYmm(0)[1] == In0[1]);
-          CHECK(Env.GetYmm(1)[0] == In1[0]);
-          CHECK(Env.GetYmm(1)[1] == In1[1]);
-          const auto Cmp32 = ToDwords(Env.GetYmm(2));
-          CHECK(Cmp32[0] == 0U);
-          CHECK(Cmp32[1] == 0xAAAA'BBBBU);
-          CHECK(Cmp32[2] == 0xCCCC'DDDDU);
-          CHECK(Cmp32[3] == 0xEEEE'FFFFU);
-          CHECK(Env.GetYmm(3)[0] == 0ULL);
-          CHECK(Env.GetYmm(3)[1] == In1[1]);
+        if (Env.CanExecute) {
+          const std::array<uint32_t, 5> F32Cases {0x0000'0000U, 0x8000'0000U, 0x3F80'0000U, 0x7FC0'1234U, 0x7F80'1234U};
+          const std::array<uint64_t, 5> F64Cases {
+            0x0000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL, 0xBFF0'0000'0000'0000ULL,
+            0x7FF8'0000'0000'1234ULL, 0x7FF0'0000'0000'1234ULL,
+          };
+          for (size_t i = 0; i < F32Cases.size(); ++i) {
+            const YmmVal In0 = MakeDwords({F32Cases[i], 0xAAAA'BBBB, 0xCCCC'DDDD, 0xEEEE'FFFF, 0, 0, 0, 0});
+            const YmmVal In1 {F64Cases[i], 0x1122'3344'5566'7788ULL, 0, 0};
+            Env.ResetRunState();
+            Env.SetYmm(0, In0);
+            Env.SetYmm(1, In1);
+            Env.SetYmm(2, In0);
+            Env.SetYmm(3, In1);
+            Env.Execute();
+            CHECK(Env.GetYmm(0)[0] == In0[0]);
+            CHECK(Env.GetYmm(0)[1] == In0[1]);
+            CHECK(Env.GetYmm(1)[0] == In1[0]);
+            CHECK(Env.GetYmm(1)[1] == In1[1]);
+            const auto Cmp32 = ToDwords(Env.GetYmm(2));
+            CHECK(Cmp32[0] == 0U);
+            CHECK(Cmp32[1] == 0xAAAA'BBBBU);
+            CHECK(Cmp32[2] == 0xCCCC'DDDDU);
+            CHECK(Cmp32[3] == 0xEEEE'FFFFU);
+            CHECK(Env.GetYmm(3)[0] == 0ULL);
+            CHECK(Env.GetYmm(3)[1] == In1[1]);
+          }
         }
       }
 
@@ -1418,24 +1481,26 @@ TEST_CASE("VectorOps Round-2 self-operand collapses and VBSL boolean algebra", "
           CHECK(CountContaining(Env.Capture.Lines, "and v") == 2);
         }
 #endif
-        const YmmVal A = MakeDwords({1, 2, 3, 4, 5, 6, 7, 8});
-        const YmmVal B = MakeDwords({1, 9, 3, 9, 9, 6, 9, 8});
-        const YmmVal V1 {0x1122'3344'5566'7788ULL, 0x99AA'BBCC'DDEE'FF00ULL, 0x0102'0304'0506'0708ULL, 0xF0E0'D0C0'B0A0'9080ULL};
-        const YmmVal V4 {0xA5A5'5A5A'1234'5678ULL, 0x8765'4321'CAFE'BABEULL, 0xDEAD'BEEF'0BAD'F00DULL, 0x3141'5926'5358'9793ULL};
-        Env.ResetRunState();
-        Env.SetYmm(1, V1);
-        Env.SetYmm(4, V4);
-        Env.SetYmm(6, A);
-        Env.SetYmm(7, B);
-        Env.Execute();
-        const YmmVal Mask = Env.GetYmm(3);
-        YmmVal ExpOr {}, ExpAnd {};
-        for (size_t i = 0; i < 4; ++i) {
-          ExpOr[i] = Mask[i] | V1[i];
-          ExpAnd[i] = Mask[i] & V4[i];
+        if (Env.CanExecute) {
+          const YmmVal A = MakeDwords({1, 2, 3, 4, 5, 6, 7, 8});
+          const YmmVal B = MakeDwords({1, 9, 3, 9, 9, 6, 9, 8});
+          const YmmVal V1 {0x1122'3344'5566'7788ULL, 0x99AA'BBCC'DDEE'FF00ULL, 0x0102'0304'0506'0708ULL, 0xF0E0'D0C0'B0A0'9080ULL};
+          const YmmVal V4 {0xA5A5'5A5A'1234'5678ULL, 0x8765'4321'CAFE'BABEULL, 0xDEAD'BEEF'0BAD'F00DULL, 0x3141'5926'5358'9793ULL};
+          Env.ResetRunState();
+          Env.SetYmm(1, V1);
+          Env.SetYmm(4, V4);
+          Env.SetYmm(6, A);
+          Env.SetYmm(7, B);
+          Env.Execute();
+          const YmmVal Mask = Env.GetYmm(3);
+          YmmVal ExpOr {}, ExpAnd {};
+          for (size_t i = 0; i < 4; ++i) {
+            ExpOr[i] = Mask[i] | V1[i];
+            ExpAnd[i] = Mask[i] & V4[i];
+          }
+          CHECK(Env.GetYmm(0) == ExpOr);
+          CHECK(Env.GetYmm(2) == ExpAnd);
         }
-        CHECK(Env.GetYmm(0) == ExpOr);
-        CHECK(Env.GetYmm(2) == ExpAnd);
       }
     }
   }
