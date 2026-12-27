@@ -7,6 +7,8 @@ $end_info$
 
 #include "Interface/Core/JIT/JITClass.h"
 
+#include <optional>
+
 namespace FEXCore::CPU {
 
 DEF_OP(VAESImc) {
@@ -14,165 +16,58 @@ DEF_OP(VAESImc) {
   aesimc(GetVReg(Node), GetVReg(Op->Vector));
 }
 
+template<bool Decrypt, bool Last>
+static void EmitAESRound(Arm64Emitter& Emit, ARMEmitter::VRegister Dst, ARMEmitter::VRegister State, ARMEmitter::VRegister PreXor,
+                         std::optional<ARMEmitter::VRegister> Key) {
+  // Keep the trailing key intact if it aliases the destination.
+  const auto Tmp = Key && Dst == *Key ? VTMP1 : Dst;
+  // Either XOR input can be the destructive operand of AESE/AESD.
+  const auto Other = Tmp == PreXor ? State : PreXor;
+  if (Tmp != State && Tmp != PreXor) {
+    Emit.mov(Tmp.Q(), State.Q());
+  }
+  if constexpr (Decrypt) {
+    Emit.aesd(Tmp.Q(), Other.Q());
+    if constexpr (!Last) {
+      Emit.aesimc(Tmp.Q(), Tmp.Q());
+    }
+  } else {
+    Emit.aese(Tmp.Q(), Other.Q());
+    if constexpr (!Last) {
+      Emit.aesmc(Tmp.Q(), Tmp.Q());
+    }
+  }
+  if (Key) {
+    Emit.eor(Dst.Q(), Tmp.Q(), Key->Q());
+  }
+}
+
 DEF_OP(VAESEnc) {
   const auto Op = IROp->C<IR::IROp_VAESEnc>();
-  const auto OpSize = IROp->Size;
-
-  const auto Dst = GetVReg(Node);
-  const auto State = GetVReg(Op->State);
-  const auto PreXor = GetVReg(Op->ZeroReg);
-
-  LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
-
-  if (Op->Key.IsInvalid()) {
-    if (Dst == State) {
-      aese(Dst.Q(), PreXor.Q());
-      aesmc(Dst.Q(), Dst.Q());
-    } else if (Dst == PreXor) {
-      aese(Dst.Q(), State.Q());
-      aesmc(Dst.Q(), Dst.Q());
-    } else {
-      mov(Dst.Q(), State.Q());
-      aese(Dst.Q(), PreXor.Q());
-      aesmc(Dst.Q(), Dst.Q());
-    }
-    return;
-  }
-
-  const auto Key = GetVReg(Op->Key);
-  if (Dst == State && Dst != Key) {
-    // Optimal case in which Dst already contains the starting state.
-    aese(Dst.Q(), PreXor.Q());
-    aesmc(Dst.Q(), Dst.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else if (Dst == PreXor && Dst != Key) {
-    // AESE is commutative in (State, PreXor).
-    aese(Dst.Q(), State.Q());
-    aesmc(Dst.Q(), Dst.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else {
-    mov(VTMP1.Q(), State.Q());
-    aese(VTMP1, PreXor.Q());
-    aesmc(VTMP1, VTMP1);
-    eor(Dst.Q(), VTMP1.Q(), Key.Q());
-  }
+  LOGMAN_THROW_A_FMT(IROp->Size == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
+  EmitAESRound<false, false>(*this, GetVReg(Node), GetVReg(Op->State), GetVReg(Op->ZeroReg),
+                             Op->Key.IsInvalid() ? std::nullopt : std::optional {GetVReg(Op->Key)});
 }
 
 DEF_OP(VAESEncLast) {
   const auto Op = IROp->C<IR::IROp_VAESEncLast>();
-  const auto OpSize = IROp->Size;
-
-  const auto Dst = GetVReg(Node);
-  const auto State = GetVReg(Op->State);
-  const auto PreXor = GetVReg(Op->ZeroReg);
-
-  LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
-
-  if (Op->Key.IsInvalid()) {
-    if (Dst == State) {
-      aese(Dst.Q(), PreXor.Q());
-    } else if (Dst == PreXor) {
-      aese(Dst.Q(), State.Q());
-    } else {
-      mov(Dst.Q(), State.Q());
-      aese(Dst.Q(), PreXor.Q());
-    }
-    return;
-  }
-
-  const auto Key = GetVReg(Op->Key);
-  if (Dst == State && Dst != Key) {
-    // Optimal case in which Dst already contains the starting state.
-    aese(Dst.Q(), PreXor.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else if (Dst == PreXor && Dst != Key) {
-    aese(Dst.Q(), State.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else {
-    mov(VTMP1.Q(), State.Q());
-    aese(VTMP1, PreXor.Q());
-    eor(Dst.Q(), VTMP1.Q(), Key.Q());
-  }
+  LOGMAN_THROW_A_FMT(IROp->Size == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
+  EmitAESRound<false, true>(*this, GetVReg(Node), GetVReg(Op->State), GetVReg(Op->ZeroReg),
+                            Op->Key.IsInvalid() ? std::nullopt : std::optional {GetVReg(Op->Key)});
 }
 
 DEF_OP(VAESDec) {
   const auto Op = IROp->C<IR::IROp_VAESDec>();
-  const auto OpSize = IROp->Size;
-
-  const auto Dst = GetVReg(Node);
-  const auto State = GetVReg(Op->State);
-  const auto PreXor = GetVReg(Op->ZeroReg);
-
-  LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
-
-  if (Op->Key.IsInvalid()) {
-    if (Dst == State) {
-      aesd(Dst.Q(), PreXor.Q());
-      aesimc(Dst.Q(), Dst.Q());
-    } else if (Dst == PreXor) {
-      aesd(Dst.Q(), State.Q());
-      aesimc(Dst.Q(), Dst.Q());
-    } else {
-      mov(Dst.Q(), State.Q());
-      aesd(Dst.Q(), PreXor.Q());
-      aesimc(Dst.Q(), Dst.Q());
-    }
-    return;
-  }
-
-  const auto Key = GetVReg(Op->Key);
-  if (Dst == State && Dst != Key) {
-    // Optimal case in which Dst already contains the starting state.
-    aesd(Dst.Q(), PreXor.Q());
-    aesimc(Dst.Q(), Dst.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else if (Dst == PreXor && Dst != Key) {
-    aesd(Dst.Q(), State.Q());
-    aesimc(Dst.Q(), Dst.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else {
-    mov(VTMP1.Q(), State.Q());
-    aesd(VTMP1, PreXor.Q());
-    aesimc(VTMP1, VTMP1);
-    eor(Dst.Q(), VTMP1.Q(), Key.Q());
-  }
+  LOGMAN_THROW_A_FMT(IROp->Size == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
+  EmitAESRound<true, false>(*this, GetVReg(Node), GetVReg(Op->State), GetVReg(Op->ZeroReg),
+                            Op->Key.IsInvalid() ? std::nullopt : std::optional {GetVReg(Op->Key)});
 }
 
 DEF_OP(VAESDecLast) {
   const auto Op = IROp->C<IR::IROp_VAESDecLast>();
-  const auto OpSize = IROp->Size;
-
-  const auto Dst = GetVReg(Node);
-  const auto State = GetVReg(Op->State);
-  const auto PreXor = GetVReg(Op->ZeroReg);
-
-  LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
-
-  if (Op->Key.IsInvalid()) {
-    if (Dst == State) {
-      aesd(Dst.Q(), PreXor.Q());
-    } else if (Dst == PreXor) {
-      aesd(Dst.Q(), State.Q());
-    } else {
-      mov(Dst.Q(), State.Q());
-      aesd(Dst.Q(), PreXor.Q());
-    }
-    return;
-  }
-
-  const auto Key = GetVReg(Op->Key);
-  if (Dst == State && Dst != Key) {
-    // Optimal case in which Dst already contains the starting state.
-    aesd(Dst.Q(), PreXor.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else if (Dst == PreXor && Dst != Key) {
-    aesd(Dst.Q(), State.Q());
-    eor(Dst.Q(), Dst.Q(), Key.Q());
-  } else {
-    mov(VTMP1.Q(), State.Q());
-    aesd(VTMP1, PreXor.Q());
-    eor(Dst.Q(), VTMP1.Q(), Key.Q());
-  }
+  LOGMAN_THROW_A_FMT(IROp->Size == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
+  EmitAESRound<true, true>(*this, GetVReg(Node), GetVReg(Op->State), GetVReg(Op->ZeroReg),
+                           Op->Key.IsInvalid() ? std::nullopt : std::optional {GetVReg(Op->Key)});
 }
 
 DEF_OP(VAESKeyGenAssist) {

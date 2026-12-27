@@ -19,6 +19,41 @@ class OrderedNode;
 #define OpcodeArgs [[maybe_unused]] FEXCore::X86Tables::DecodedOp Op
 
 namespace {
+  // Only inspect the latest complete definition of an XMM register. Scalar
+  // moves and loads clear the high half, unlike an insertion into a live XMM.
+  bool ClearsHighQword(const IROp_Header* Def) {
+    switch (Def->Op) {
+    case OP_VCASTFROMGPR: return Def->ElementSize <= OpSize::i64Bit;
+    case OP_VMOV: return Def->Size <= OpSize::i64Bit;
+    case OP_LOADMEM: return Def->Size <= OpSize::i64Bit && Def->C<IROp_LoadMem>()->Class == RegClass::FPR;
+    case OP_LOADMEMTSO: return Def->Size <= OpSize::i64Bit && Def->C<IROp_LoadMemTSO>()->Class == RegClass::FPR;
+    case OP_VEXTR:
+      // PSRLDQ by at least eight bytes, encoded as an extract into zero fill.
+      return Def->Size == OpSize::i128Bit && Def->ElementSize == OpSize::i8Bit && Def->C<IROp_VExtr>()->Index >= 24;
+    default: return false;
+    }
+  }
+
+  Ref EmitAESRoundIR(IREmitter& Emit, IROps Kind, Ref State, Ref Key, Ref PreXor) {
+    if (State == PreXor) {
+      // Equal inputs cancel. SubBytes(0) is uniform, so ShiftRows and
+      // MixColumns (also their inverses) leave the substituted bytes unchanged.
+      const bool Decrypt = Kind == OP_VAESDEC || Kind == OP_VAESDECLAST;
+      Ref Substituted = Emit._VectorImm(OpSize::i128Bit, OpSize::i8Bit, Decrypt ? 0x52 : 0x63);
+      if (Key == Emit.Invalid()) {
+        return Substituted;
+      }
+      return Emit._VXor(OpSize::i128Bit, Substituted, Key);
+    }
+    switch (Kind) {
+    case OP_VAESENC: return Emit._VAESEnc(OpSize::i128Bit, State, Key, PreXor);
+    case OP_VAESENCLAST: return Emit._VAESEncLast(OpSize::i128Bit, State, Key, PreXor);
+    case OP_VAESDEC: return Emit._VAESDec(OpSize::i128Bit, State, Key, PreXor);
+    case OP_VAESDECLAST: return Emit._VAESDecLast(OpSize::i128Bit, State, Key, PreXor);
+    default: FEX_UNREACHABLE;
+    }
+  }
+
   bool IsNonFaultingCryptoOp(IROps CheckOp) {
     switch (CheckOp) {
     case OP_GUESTOPCODE:
@@ -302,6 +337,12 @@ void OpDispatchBuilder::SHA1NEXTEOp(OpcodeArgs) {
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   if (!Sha1HInput) {
     Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+    // SHA1NEXTE adds only the rotated high dword of Dest to Src.
+    const Ref Def = DestXMM >= 0 ? RegCache.LastDef[FPR0Index + DestXMM] : nullptr;
+    if (IsVectorKnownZero(Dest) || (Def && ClearsHighQword(GetOpHeader(WrapNode(Def))))) {
+      StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
+      return;
+    }
     Sha1HInput = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Dest, 3);
   }
 
@@ -1115,7 +1156,12 @@ void OpDispatchBuilder::SHA256MSG2Op(OpcodeArgs) {
   // zero. Share the zero vector across updates and reuse the shuffle
   // until the source register is written again.
   Ref Zero = LoadZeroVector(OpSize::i128Bit);
-  Ref Msg = GetVectorPart(VectorOperandIndex(Op->Src[0]), VectorPart::SHA256Msg2High, [&]() {
+  const int32_t SrcIndex = VectorOperandIndex(Op->Src[0]);
+  Ref Msg = GetVectorPart(SrcIndex, VectorPart::SHA256Msg2High, [&]() {
+    const Ref Def = SrcIndex >= 0 ? RegCache.LastDef[SrcIndex] : nullptr;
+    if (Def && ClearsHighQword(GetOpHeader(WrapNode(Def)))) {
+      return Zero;
+    }
     Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
     return IsVectorKnownZero(Src) ? Zero : _VZip2(OpSize::i128Bit, OpSize::i64Bit, Zero, Src);
   });
@@ -1467,16 +1513,6 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
   }
   const Ref EffectiveKey = IsVectorKnownZero(Key) ? Invalid() : Key;
 
-  auto EmitKind = [this, Kind](Ref InState, Ref InKey, Ref InPreXor) -> Ref {
-    switch (Kind) {
-    case OP_VAESENC: return _VAESEnc(OpSize::i128Bit, InState, InKey, InPreXor);
-    case OP_VAESENCLAST: return _VAESEncLast(OpSize::i128Bit, InState, InKey, InPreXor);
-    case OP_VAESDEC: return _VAESDec(OpSize::i128Bit, InState, InKey, InPreXor);
-    case OP_VAESDECLAST: return _VAESDecLast(OpSize::i128Bit, InState, InKey, InPreXor);
-    default: FEX_UNREACHABLE;
-    }
-  };
-
   auto GetFixedFPRRaw = [this](Ref Node) -> uint8_t {
     if (Node == Invalid()) {
       return PhysicalRegister::Invalid().Raw;
@@ -1597,7 +1633,8 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
               const bool SwapToDest = GetFixedFPRRaw(OldB) == DestPhysRaw && GetFixedFPRRaw(OldA) != DestPhysRaw;
               Ref FreshA = RefreshFixedFPRLoad(OldA);
               Ref FreshB = RefreshFixedFPRLoad(OldB);
-              Ref Result = SwapToDest ? EmitKind(FreshB, EffectiveKey, FreshA) : EmitKind(FreshA, EffectiveKey, FreshB);
+              Ref Result = SwapToDest ? EmitAESRoundIR(*this, Kind, FreshB, EffectiveKey, FreshA) :
+                                        EmitAESRoundIR(*this, Kind, FreshA, EffectiveKey, FreshB);
               if (State->GetUses() == 0) {
                 const uint32_t RegIndex = FPR0Index + DestXMM;
                 if (RegCache.Value[RegIndex] == State) {
@@ -1632,7 +1669,7 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
               if (PrevKeyPhys != DestPhysRaw && CanFuseAcross(Prev, StoreNode, PrevKeyPhys, PhysicalRegister::Invalid().Raw)) {
                 Ref FreshPrevKey = RefreshFixedFPRLoad(OldPrevKey);
                 ReplaceNodeArgument(Prev, 1, Invalid());
-                Ref Result = EmitKind(State, EffectiveKey, FreshPrevKey);
+                Ref Result = EmitAESRoundIR(*this, Kind, State, EffectiveKey, FreshPrevKey);
                 if (OldPrevKey != FreshPrevKey && OldPrevKey->GetUses() == 0) {
                   SafeRemove(OldPrevKey);
                 }
@@ -1690,33 +1727,22 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
             const bool SwapToDest = (DestPhysRaw == PullPhys1 && DestPhysRaw != PullPhys0);
             Ref FreshA = RefreshFixedFPRLoad(OldA);
             Ref FreshB = RefreshFixedFPRLoad(OldB);
-            return SwapToDest ? EmitKind(FreshB, EffectiveKey, FreshA) : EmitKind(FreshA, EffectiveKey, FreshB);
+            return SwapToDest ? EmitAESRoundIR(*this, Kind, FreshB, EffectiveKey, FreshA) :
+                                EmitAESRoundIR(*this, Kind, FreshA, EffectiveKey, FreshB);
           }
         }
       }
     }
   }
 
-  // If State is known zero and distinct from Key, AESE/AESD(State, State) == AESE/AESD(0, 0)
-  // without materializing a separate zero vector.
   if (IsVectorKnownZero(State) && (EffectiveKey == Invalid() || State != EffectiveKey)) {
-    return EmitKind(State, EffectiveKey, State);
+    return EmitAESRoundIR(*this, Kind, State, EffectiveKey, State);
   }
-  return EmitKind(State, EffectiveKey, LoadZeroVector(OpSize::i128Bit));
+  return EmitAESRoundIR(*this, Kind, State, EffectiveKey, LoadZeroVector(OpSize::i128Bit));
 }
 
 Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int DestXMM) {
   const Ref EffectiveKey = IsVectorKnownZero(Key) ? Invalid() : Key;
-
-  auto EmitKind = [this, Kind](Ref InState, Ref InKey, Ref InPreXor) -> Ref {
-    switch (Kind) {
-    case OP_VAESENC: return _VAESEnc(OpSize::i128Bit, InState, InKey, InPreXor);
-    case OP_VAESENCLAST: return _VAESEncLast(OpSize::i128Bit, InState, InKey, InPreXor);
-    case OP_VAESDEC: return _VAESDec(OpSize::i128Bit, InState, InKey, InPreXor);
-    case OP_VAESDECLAST: return _VAESDecLast(OpSize::i128Bit, InState, InKey, InPreXor);
-    default: FEX_UNREACHABLE;
-    }
-  };
 
   if (DestXMM >= 0 && DestXMM < 16 && State != Key && State->GetUses() == 0) {
     bool Aliased = false;
@@ -1753,7 +1779,7 @@ Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int
             Ref OldA = UnwrapNode(XorOp->Vector1);
             Ref OldB = UnwrapNode(XorOp->Vector2);
             if (GetOpHeader(WrapNode(OldA))->Op != OP_LOADREGISTER && GetOpHeader(WrapNode(OldB))->Op != OP_LOADREGISTER) {
-              Ref Result = EmitKind(OldA, EffectiveKey, OldB);
+              Ref Result = EmitAESRoundIR(*this, Kind, OldA, EffectiveKey, OldB);
               ClearRegCacheDefReferences(State);
               Remove(State);
               return Result;
@@ -1764,7 +1790,7 @@ Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int
               Ref OldPrevKey = UnwrapNode(PrevKeyWrap);
               if (GetOpHeader(WrapNode(OldPrevKey))->Op != OP_LOADREGISTER) {
                 ReplaceNodeArgument(State, 1, Invalid());
-                return EmitKind(State, EffectiveKey, OldPrevKey);
+                return EmitAESRoundIR(*this, Kind, State, EffectiveKey, OldPrevKey);
               }
             }
           }
@@ -1774,9 +1800,9 @@ Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int
   }
 
   if (IsVectorKnownZero(State) && (EffectiveKey == Invalid() || State != EffectiveKey)) {
-    return EmitKind(State, EffectiveKey, State);
+    return EmitAESRoundIR(*this, Kind, State, EffectiveKey, State);
   }
-  return EmitKind(State, EffectiveKey, LoadZeroVector(OpSize::i128Bit));
+  return EmitAESRoundIR(*this, Kind, State, EffectiveKey, LoadZeroVector(OpSize::i128Bit));
 }
 
 void OpDispatchBuilder::AESEncOp(OpcodeArgs) {
@@ -1968,6 +1994,16 @@ Ref OpDispatchBuilder::AESKeyGenAssistImpl(OpcodeArgs) {
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   const uint64_t RCON = Op->Src[1].Literal();
 
+  if (IsVectorKnownZero(Src)) {
+    // SubWord(0) is uniform, so RotWord and the lane shuffle are identities.
+    Ref SubWord = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0x63);
+    if (!RCON) {
+      return SubWord;
+    }
+    Ref RoundConstant = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, RCON);
+    return _VXor(OpSize::i128Bit, SubWord, _VShlI(OpSize::i128Bit, OpSize::i64Bit, RoundConstant, 32));
+  }
+
   auto KeyGenSwizzle = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_AESKEYGENASSIST_SWIZZLE);
   return _VAESKeyGenAssist(Src, KeyGenSwizzle, LoadZeroVector(OpSize::i128Bit), RCON);
 }
@@ -1989,7 +2025,14 @@ void OpDispatchBuilder::AESKeyGenAssist(OpcodeArgs, bool IsAVX) {
 
 Ref OpDispatchBuilder::EmitPCLMUL128(Ref Src1, Ref Src2, uint8_t Selector, int32_t Src1Index, int32_t Src2Index) {
   Selector &= 0b1'0001;
-  if (IsVectorKnownZero(Src1) || IsVectorKnownZero(Src2)) {
+  auto IsZeroLane = [this](Ref Src, int32_t Index, bool High) {
+    if (IsVectorKnownZero(Src)) {
+      return true;
+    }
+    const Ref Def = High && Index >= FPR0Index && Index <= FPR15Index ? RegCache.LastDef[Index] : nullptr;
+    return Def && ClearsHighQword(GetOpHeader(WrapNode(Def)));
+  };
+  if (IsZeroLane(Src1, Src1Index, Selector & 1) || IsZeroLane(Src2, Src2Index, Selector & 0x10)) {
     return LoadZeroVector(OpSize::i128Bit);
   }
 

@@ -726,10 +726,63 @@ constexpr std::array<uint32_t, 64> SHA256_K = {
 // 1. SHA-1 Optimizations (SHA1SU0+SHA1SU1 fusion, dead copy/shuffle/nexte elision)
 // ============================================================================
 
+TEST_CASE("SHA high-lane shortcuts match separate execution across XMM redefinitions", "[CryptoEncryptionArm64Opt][SHA1][SHA256]") {
+  TestEnv Env(false);
+  if (!Env.Features.SupportsSHA) {
+    SKIP("SHA unavailable");
+  }
+  const std::array<uint64_t, 2> A {0x13579BDF2468ACE0ULL, 0xABCDEF0123456789ULL};
+  const std::array<uint64_t, 2> B {0xFFEEDDCCBBAA9988ULL, 0xF1E2D3C4B5A69788ULL};
+  for (const fextl::vector<uint8_t>& Prefix : {
+         fextl::vector<uint8_t> {0x66, 0x48, 0x0F, 0x6E, 0xC0},                   // movq xmm0, rax
+         fextl::vector<uint8_t> {0x66, 0x0F, 0xEF, 0xC0},                         // pxor xmm0, xmm0
+         fextl::vector<uint8_t> {0x66, 0x0F, 0x73, 0xD8, 8},                      // psrldq xmm0, 8
+         fextl::vector<uint8_t> {0x66, 0x0F, 0x73, 0xD8, 7},                      // one live byte in the upper qword
+         fextl::vector<uint8_t> {0x66, 0x0F, 0x6E, 0xC0, 0x66, 0x0F, 0x6F, 0xC2}, // movd, then full overwrite
+         fextl::vector<uint8_t> {0x0F, 0x12, 0x06},                               // movlps xmm0, [rsi] preserves high bits
+       }) {
+    CAPTURE(Prefix);
+    auto Execute = [&](bool Split) {
+      Env.SetGPR(FEXCore::X86State::REG_RAX, A[0]);
+      Env.SetGPR(FEXCore::X86State::REG_RSI, reinterpret_cast<uint64_t>(Env.DataBuf()));
+      std::memcpy(Env.DataBuf(), A.data(), 8);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, B);
+      auto Code = Prefix;
+      if (Split) {
+        EmitRet(Code);
+        Env.LoadCode(Code);
+        Env.Run();
+        Code.clear();
+      }
+      EmitSha256Msg2(Code, 1, 0);
+      EmitSha1Nexte(Code, 0, 2);
+      EmitRet(Code);
+      Env.LoadCode(Code);
+      Env.Run();
+      return std::array {Env.GetXMM64(0), Env.GetXMM64(1)};
+    };
+    const auto Expected = Execute(true);
+    CHECK(Execute(false) == Expected);
+  }
+}
+
 TEST_CASE("SHA1 message schedule fusion and dead copy/shuffle elision disasm", "[CryptoEncryptionArm64Opt][SHA1]") {
   RequireDisassembly();
 #ifdef VIXL_DISASSEMBLER
   TestEnv Env(true, true);
+  SECTION("Scalar destination needs neither a SHA1H rotation nor a SHA256MSG2 high shuffle") {
+    fextl::vector<uint8_t> Code {0x66, 0x48, 0x0F, 0x6E, 0xC0}; // movq xmm0, rax
+    EmitSha256Msg2(Code, 1, 0);
+    EmitSha1Nexte(Code, 0, 2);
+    EmitRet(Code);
+    const auto& Lines = Env.CompileDisasm(Code, 3);
+    INFO(FormatDisasm(Lines));
+    CHECK(CountMnemonic(Lines, "sha1h") == 0);
+    CHECK(CountMnemonic(Lines, "zip2") == 0);
+    CHECK(CountMnemonic(Lines, "sha256su1") == 1);
+  }
   SECTION("Full 80-round SHA1 emits sha1su0 and eliminates per-quad tbl/ext/mov overhead") {
     const auto Code = BuildSha1Compress80Rounds();
     const auto& Lines = Env.CompileDisasm(Code);
@@ -1181,6 +1234,48 @@ TEST_CASE("PCLMULQDQ and VPCLMULQDQ caching, folding, and loop hoisting disasm",
 #endif
 }
 
+TEST_CASE("PCLMULQDQ only folds a selected, cleared high qword", "[CryptoEncryptionArm64Opt][PCLMUL]") {
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Env(true, true);
+    fextl::vector<uint8_t> Code {0xF3, 0x0F, 0x7E, 0x0E}; // movq xmm1, [rsi]
+    EmitPclmulqdq(Code, 0, 1, 0x10);
+    EmitRet(Code);
+    const auto& Lines = Env.CompileDisasm(Code, 2);
+    INFO(FormatDisasm(Lines));
+    CHECK(CountContaining(Lines, "ldr d") == 1);
+    CHECK(CountMnemonic(Lines, "pmull") + CountMnemonic(Lines, "pmull2") == 0);
+    CHECK(CountMnemonic(Lines, "ext") == 0);
+  }
+#endif
+  TestEnv Env(false);
+  if (!Env.Features.SupportsPMULL_128Bit) {
+    SKIP("PMULL unavailable");
+  }
+  const std::array<uint64_t, 2> A {0xFEDCBA9876543210ULL, 0xF13579BDF2468ACEULL};
+  const std::array<uint64_t, 2> B {0xDEADBEEFCAFEBABEULL, 0x8000000000000001ULL};
+  for (uint8_t Selector : {0x00, 0x01, 0x10, 0x11, 0xFF}) {
+    CAPTURE(Selector);
+    fextl::vector<uint8_t> C {0x66, 0x48, 0x0F, 0x6E, 0xC0}; // movq xmm0, rax
+    EmitVpclmulqdq(C, true, 3, 0, 1, Selector);
+    EmitVpclmulqdq(C, false, 4, 1, 0, Selector);
+    EmitPclmulqdq(C, 0, 1, Selector);
+    EmitRet(C);
+    Env.LoadCode(C);
+    Env.SetGPR(FEXCore::X86State::REG_RAX, A[0]);
+    Env.SetYMM64(0, {A[0], A[1], B[0], B[1]});
+    Env.SetYMM64(1, {B[0], B[1], A[0], A[1]});
+    Env.SetYMM64(4, {1, 2, 3, 4});
+    Env.Run();
+    const auto Low = RefPclmulqdq({A[0], 0}, B, Selector);
+    const auto High = RefPclmulqdq(B, A, Selector);
+    const auto Reverse = RefPclmulqdq(B, {A[0], 0}, Selector);
+    CHECK(Env.GetXMM64(0) == Low);
+    CHECK(Env.GetYMM64(3) == std::array<uint64_t, 4> {Low[0], Low[1], High[0], High[1]});
+    CHECK(Env.GetYMM64(4) == std::array<uint64_t, 4> {Reverse[0], Reverse[1], 0, 0});
+  }
+}
+
 TEST_CASE("PCLMULQDQ and VPCLMULQDQ execution across selectors, aliasing, memory, and loop", "[CryptoEncryptionArm64Opt][PCLMUL]") {
   TestEnv Env(false);
   if (!Env.Features.SupportsPMULL_128Bit) {
@@ -1381,15 +1476,28 @@ TEST_CASE("AES and VAES zero-key, zero-state, ping-pong, and 8-way VAES256 disas
     CHECK(CountMnemonic(Lines, "eor") == 0);
   }
 
-  SECTION("Zero-state elides second movi #0") {
+  SECTION("Equal AESE inputs produce a uniform substituted column") {
     fextl::vector<uint8_t> Code;
     EmitPxor(Code, 0, 0);
     EmitAesEnc(Code, 0, 1);
     EmitRet(Code);
     const auto& Lines = Env.CompileDisasm(Code, 2);
     INFO(FormatDisasm(Lines));
-    CHECK(CountMnemonic(Lines, "aese") == 1);
-    CHECK(CountMnemonic(Lines, "movi") == 1);
+    CHECK(CountMnemonic(Lines, "aese") == 0);
+    CHECK(CountMnemonic(Lines, "aesmc") == 0);
+    CHECK(CountContaining(Lines, "#0x63") == 1);
+  }
+
+  SECTION("Zero AESKEYGENASSIST needs neither a substitution nor a table lookup") {
+    fextl::vector<uint8_t> Code;
+    EmitPxor(Code, 0, 0);
+    EmitAesKeyGenAssist(Code, 0, 0, 1);
+    EmitRet(Code);
+    const auto& Lines = Env.CompileDisasm(Code, 2);
+    INFO(FormatDisasm(Lines));
+    CHECK(CountMnemonic(Lines, "aese") == 0);
+    CHECK(CountMnemonic(Lines, "tbl") == 0);
+    CHECK(CountContaining(Lines, "#0x63") == 1);
   }
 
   SECTION("Ping-pong 3-operand VEX whitening fuses read-only directly into aese") {
@@ -1423,6 +1531,39 @@ TEST_CASE("AES and VAES zero-key, zero-state, ping-pong, and 8-way VAES256 disas
     CHECK(CountMnemonic(Lines, "eor") == 16);
   }
 #endif
+}
+
+TEST_CASE("Zero-state AES rounds preserve aliased keys and apply RCON to odd words", "[CryptoEncryptionArm64Opt][AES]") {
+  TestEnv Env(false);
+  if (!Env.Features.SupportsAES) {
+    SKIP("AES unavailable");
+  }
+  const std::array<uint64_t, 2> Key {0xABCDEFFEDCBA0123ULL, 0x9876543210ABCDEFULL};
+  for (auto Round : {EmitVaesEnc, EmitVaesEncLast, EmitVaesDec, EmitVaesDecLast}) {
+    const uint64_t ByteMask = (Round == EmitVaesEnc || Round == EmitVaesEncLast) ? 0x6363636363636363ULL : 0x5252525252525252ULL;
+    fextl::vector<uint8_t> C;
+    EmitPxor(C, 0, 0);
+    Round(C, false, 1, 0, 1);
+    Round(C, false, 2, 0, 0);
+    EmitRet(C);
+    Env.LoadCode(C);
+    Env.SetXMM64(0, Key);
+    Env.SetYMM64(1, {Key[0], Key[1], 1, 2});
+    Env.Run();
+    CHECK(Env.GetYMM64(1) == std::array<uint64_t, 4> {Key[0] ^ ByteMask, Key[1] ^ ByteMask, 0, 0});
+    CHECK(Env.GetXMM64(2) == std::array<uint64_t, 2> {ByteMask, ByteMask});
+  }
+  for (uint8_t Rcon : {0, 1, 0x80, 0xFF}) {
+    fextl::vector<uint8_t> C;
+    EmitPxor(C, 0, 0);
+    EmitAesKeyGenAssist(C, 0, 0, Rcon);
+    EmitRet(C);
+    Env.LoadCode(C);
+    Env.SetXMM64(0, Key);
+    Env.Run();
+    const uint64_t Value = 0x6363636363636363ULL ^ (uint64_t {Rcon} << 32);
+    CHECK(Env.GetXMM64(0) == std::array<uint64_t, 2> {Value, Value});
+  }
 }
 
 TEST_CASE("AES-128 FIPS-197 encrypt/decrypt, VAES256 8-way, and edge cases execution", "[CryptoEncryptionArm64Opt][AES]") {
