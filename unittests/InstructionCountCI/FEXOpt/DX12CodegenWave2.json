@@ -38,7 +38,7 @@
     },
     "vmovmskps and-7 narrow self-test": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "x86Insts": [
         "vmovmskps eax, xmm0",
         "and al, 7",
@@ -47,12 +47,11 @@
         "add r8, r9"
       ],
       "ExpectedArm64ASM": [
-        "uzp2 v2.8h, v16.8h, v16.8h",
+        "cmlt v2.4s, v16.4s, #0",
+        "shrn v2.2s, v2.2d, #31",
         "mov x20, v2.d[0]",
-        "and x20, x20, #0x8000800080008000",
-        "orr x20, x20, x20, lsr #15",
-        "orr x20, x20, x20, lsr #30",
-        "ubfx x4, x20, #15, #3",
+        "bfi x20, x20, #30, #2",
+        "ubfx x4, x20, #30, #3",
         "tst w4, #0xff",
         "cset x20, ne",
         "bfxil x5, x20, #0, #8",

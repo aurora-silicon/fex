@@ -344,10 +344,35 @@ DEF_OP(VSub) {
     sub(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
   }
 }
+#define DEF_BINOP_SELFZERO(FEXOp, ARMOp)                                                                                            \
+  DEF_OP(FEXOp) {                                                                                                                   \
+    const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
+    const auto OpSize = IROp->Size;                                                                                                 \
+                                                                                                                                    \
+    const auto Is256Bit = OpSize == IR::OpSize::i256Bit;                                                                            \
+    LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__); \
+    const auto SubRegSize = ConvertSubRegSize8(IROp);                                                                               \
+                                                                                                                                    \
+    const auto Dst = GetVReg(Node);                                                                                                 \
+    const auto Vector1 = GetVReg(Op->Vector1);                                                                                      \
+    const auto Vector2 = GetVReg(Op->Vector2);                                                                                      \
+                                                                                                                                    \
+    if (Vector1 == Vector2) {                                                                                                       \
+      movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);                                                                             \
+      return;                                                                                                                       \
+    }                                                                                                                               \
+                                                                                                                                    \
+    if (HostSupportsSVE256 && Is256Bit) {                                                                                           \
+      ARMOp(SubRegSize, Dst.Z(), Vector1.Z(), Vector2.Z());                                                                         \
+    } else {                                                                                                                        \
+      ARMOp(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());                                                                         \
+    }                                                                                                                               \
+  }
+
 DEF_BINOP(VUQAdd, uqadd)
-DEF_BINOP(VUQSub, uqsub)
+DEF_BINOP_SELFZERO(VUQSub, uqsub)
 DEF_BINOP(VSQAdd, sqadd)
-DEF_BINOP(VSQSub, sqsub)
+DEF_BINOP_SELFZERO(VSQSub, sqsub)
 
 DEF_ZIPOP(VZip, zip1)
 DEF_ZIPOP(VZip2, zip2)
@@ -621,6 +646,20 @@ DEF_OP(VFMinScalarInsert) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
+  if (!HostSupportsAFP && Vector1 == Vector2) {
+    // Without FEAT_AFP, fcmp(x, x) + fcsel(x, x) always selects Vector1 unchanged (preserving NaN/-0.0).
+    if (IROp->Size == ElementSize) {
+      fmov(SubRegSize.Scalar, Dst, Vector1);
+    } else if (HostSupportsSVE256 && IROp->Size == IR::OpSize::i256Bit && !Op->ZeroUpperBits) {
+      if (Dst != Vector1) {
+        mov(Dst.Z(), Vector1.Z());
+      }
+    } else if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
+
   VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, ScalarEmit, Dst, Vector1, Vector2);
 }
 
@@ -646,6 +685,20 @@ DEF_OP(VFMaxScalarInsert) {
   const auto Dst = GetVReg(Node);
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
+
+  if (!HostSupportsAFP && Vector1 == Vector2) {
+    // Without FEAT_AFP, fcmp(x, x) + fcsel(x, x) always selects Vector1 unchanged (preserving NaN/-0.0).
+    if (IROp->Size == ElementSize) {
+      fmov(SubRegSize.Scalar, Dst, Vector1);
+    } else if (HostSupportsSVE256 && IROp->Size == IR::OpSize::i256Bit && !Op->ZeroUpperBits) {
+      if (Dst != Vector1) {
+        mov(Dst.Z(), Vector1.Z());
+      }
+    } else if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
 
   VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, ScalarEmit, Dst, Vector1, Vector2);
 }
@@ -1118,8 +1171,23 @@ DEF_OP(VFCMPScalarInsert) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
-  // Self-compare fast paths: x is ordered with itself iff x == x (not NaN),
+  // Self-compare fast paths: x < x is always false (0), x is ordered with itself iff x == x (not NaN),
   // and unordered with itself iff !(x == x).
+  if (!HostSupportsAFP && Vector1 == Vector2 && Op->Op == IR::FloatCompareOp::LT) {
+    if (IsScalar) {
+      movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
+      return;
+    }
+    if (!Is256Bit || ZeroUpperBits) {
+      if (Dst != Vector1) {
+        mov(Dst.Q(), Vector1.Q());
+      }
+      // On SVE256 with ZeroUpperBits, AdvSIMD INS also architecturally zeroes Z[Dst][VL-1:128].
+      ins(SubRegSize.Vector, Dst, 0, ARMEmitter::Reg::zr);
+      return;
+    }
+  }
+
   const auto EffectiveOp = (Vector1 == Vector2 && Op->Op == IR::FloatCompareOp::ORD) ? IR::FloatCompareOp::EQ :
                            (Vector1 == Vector2 && Op->Op == IR::FloatCompareOp::UNO) ? IR::FloatCompareOp::NEQ :
                                                                                        Op->Op;
@@ -1700,6 +1768,18 @@ DEF_OP(VURAvg) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
+  if (Vector1 == Vector2) {
+    // Unsigned rounding average (x + x + 1) >> 1 == x unconditionally.
+    if (HostSupportsSVE256 && Is256Bit) {
+      if (Dst != Vector1) {
+        mov(Dst.Z(), Vector1.Z());
+      }
+    } else if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
+
   if (HostSupportsSVE256 && Is256Bit) {
     const auto Mask = PRED_TMP_32B.Merging();
 
@@ -2233,6 +2313,17 @@ DEF_OP(VUMin) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
+  if (Vector1 == Vector2) {
+    if (HostSupportsSVE256 && Is256Bit) {
+      if (Dst != Vector1) {
+        mov(Dst.Z(), Vector1.Z());
+      }
+    } else if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
+
   if (HostSupportsSVE256 && Is256Bit) {
     const auto Pred = PRED_TMP_32B.Merging();
 
@@ -2287,6 +2378,17 @@ DEF_OP(VSMin) {
   const auto Dst = GetVReg(Node);
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
+
+  if (Vector1 == Vector2) {
+    if (HostSupportsSVE256 && Is256Bit) {
+      if (Dst != Vector1) {
+        mov(Dst.Z(), Vector1.Z());
+      }
+    } else if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
 
   if (HostSupportsSVE256 && Is256Bit) {
     const auto Pred = PRED_TMP_32B.Merging();
@@ -2343,6 +2445,17 @@ DEF_OP(VUMax) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
+  if (Vector1 == Vector2) {
+    if (HostSupportsSVE256 && Is256Bit) {
+      if (Dst != Vector1) {
+        mov(Dst.Z(), Vector1.Z());
+      }
+    } else if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
+
   if (HostSupportsSVE256 && Is256Bit) {
     const auto Pred = PRED_TMP_32B.Merging();
 
@@ -2397,6 +2510,17 @@ DEF_OP(VSMax) {
   const auto Dst = GetVReg(Node);
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
+
+  if (Vector1 == Vector2) {
+    if (HostSupportsSVE256 && Is256Bit) {
+      if (Dst != Vector1) {
+        mov(Dst.Z(), Vector1.Z());
+      }
+    } else if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
 
   if (HostSupportsSVE256 && Is256Bit) {
     const auto Pred = PRED_TMP_32B.Merging();
@@ -2462,6 +2586,30 @@ DEF_OP(VBSL) {
       mov(Dst.D(), VectorFalse.D());
     } else if (HostSupportsSVE256 || Dst != VectorFalse) {
       mov(Dst.Q(), VectorFalse.Q());
+    }
+    return;
+  }
+
+  if (VectorMask == VectorTrue) {
+    // (M & M) | (~M & F) == M | F: non-destructive 3-operand ORR avoids MOV/MOVPRFX on non-aliasing Dst.
+    if (HostSupportsSVE256 && Is256Bit) {
+      orr(Dst.Z(), VectorMask.Z(), VectorFalse.Z());
+    } else if (OpSize == IR::OpSize::i64Bit) {
+      orr(Dst.D(), VectorMask.D(), VectorFalse.D());
+    } else {
+      orr(Dst.Q(), VectorMask.Q(), VectorFalse.Q());
+    }
+    return;
+  }
+
+  if (VectorMask == VectorFalse) {
+    // (M & T) | (~M & M) == M & T: non-destructive 3-operand AND avoids MOV/MOVPRFX on non-aliasing Dst.
+    if (HostSupportsSVE256 && Is256Bit) {
+      and_(Dst.Z(), VectorMask.Z(), VectorTrue.Z());
+    } else if (OpSize == IR::OpSize::i64Bit) {
+      and_(Dst.D(), VectorMask.D(), VectorTrue.D());
+    } else {
+      and_(Dst.Q(), VectorMask.Q(), VectorTrue.Q());
     }
     return;
   }
@@ -5095,6 +5243,12 @@ DEF_OP(VUSAD8) {
   const auto Dst = GetVReg(Node);
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
+
+  if (Vector1 == Vector2) {
+    // |x - x| == 0 unconditionally for every byte lane (AdvSIMD MOVI also zeroes Z[Dst][VL-1:128]).
+    movi(SubRegSize::i64Bit, Dst.Q(), 0);
+    return;
+  }
 
   if (IROp->Size == IR::OpSize::i256Bit) {
     LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
