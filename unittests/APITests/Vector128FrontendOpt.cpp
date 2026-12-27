@@ -565,6 +565,96 @@ void AppendMinps(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src) {
   Out.insert(Out.end(), {0x0F, 0x5D, ModRMReg(Dst, Src)});
 }
 
+void AppendPmaddwdMm(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src) {
+  Out.insert(Out.end(), {0x0F, 0xF5, ModRMReg(Dst, Src)});
+}
+
+void AppendPmaddwdMmMemRdiDisp(fextl::vector<uint8_t>& Out, uint8_t Dst, uint32_t Disp) {
+  Out.insert(Out.end(), {0x0F, 0xF5, static_cast<uint8_t>(0x87U | ((Dst & 7U) << 3))});
+  for (int i = 0; i < 4; ++i) {
+    Out.push_back(static_cast<uint8_t>((Disp >> (i * 8)) & 0xFFU));
+  }
+}
+
+void AppendPmaddwdXmm(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src) {
+  Out.insert(Out.end(), {0x66, 0x0F, 0xF5, ModRMReg(Dst, Src)});
+}
+
+void AppendVPmaddwd(fextl::vector<uint8_t>& Out, bool L256, uint8_t Dst, uint8_t Src1, uint8_t Src2) {
+  // VEX.128/256.66.0F.WIG F5 /r
+  AppendVEX3(Out, 1, 1, L256, Src1, 0xF5, ModRMReg(Dst, Src2), false);
+}
+
+void AppendPadddMm(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src) {
+  Out.insert(Out.end(), {0x0F, 0xFE, ModRMReg(Dst, Src)});
+}
+
+void AppendLoadYmmRsiDisp(fextl::vector<uint8_t>& Out, uint8_t Dst, uint32_t Disp) {
+  // VEX.256.F3.0F.WIG 6F /r  (vmovdqu ymm, [rsi + disp32])
+  const uint8_t Byte1 = static_cast<uint8_t>(0x61U | ((Dst < 8U) ? 0x80U : 0U));
+  Out.insert(Out.end(), {0xC4, Byte1, 0x7E, 0x6F, static_cast<uint8_t>(0x86U | ((Dst & 7U) << 3))});
+  for (int i = 0; i < 4; ++i) {
+    Out.push_back(static_cast<uint8_t>((Disp >> (i * 8)) & 0xFFU));
+  }
+}
+
+void AppendStoreYmmRsiDisp(fextl::vector<uint8_t>& Out, uint8_t Src, uint32_t Disp) {
+  // VEX.256.F3.0F.WIG 7F /r  (vmovdqu [rsi + disp32], ymm)
+  const uint8_t Byte1 = static_cast<uint8_t>(0x61U | ((Src < 8U) ? 0x80U : 0U));
+  Out.insert(Out.end(), {0xC4, Byte1, 0x7E, 0x7F, static_cast<uint8_t>(0x86U | ((Src & 7U) << 3))});
+  for (int i = 0; i < 4; ++i) {
+    Out.push_back(static_cast<uint8_t>((Disp >> (i * 8)) & 0xFFU));
+  }
+}
+
+void AppendVPadddYmm(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src1, uint8_t Src2) {
+  // VEX.256.66.0F.WIG FE /r
+  const uint8_t Byte1 = static_cast<uint8_t>(0x41U | ((Dst < 8U) ? 0x80U : 0U) | ((Src2 < 8U) ? 0x20U : 0U));
+  const uint8_t Byte2 = static_cast<uint8_t>(0x05U | ((~Src1 & 0xFU) << 3));
+  Out.insert(Out.end(), {0xC4, Byte1, Byte2, 0xFE, ModRMReg(Dst, Src2)});
+}
+
+void AppendPmaddubswXmm(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src) {
+  Out.push_back(0x66);
+  const uint8_t Rex = static_cast<uint8_t>(0x40U | ((Dst >= 8U) ? 4U : 0U) | ((Src >= 8U) ? 1U : 0U));
+  if (Rex != 0x40U) {
+    Out.push_back(Rex);
+  }
+  Out.insert(Out.end(), {0x0F, 0x38, 0x04, ModRMReg(Dst, Src)});
+}
+
+void AppendStoreMmRdiDisp(fextl::vector<uint8_t>& Out, uint8_t Src, uint32_t Disp) {
+  Out.insert(Out.end(), {0x0F, 0x7F, static_cast<uint8_t>(0x87U | ((Src & 7U) << 3))});
+  for (int i = 0; i < 4; ++i) {
+    Out.push_back(static_cast<uint8_t>((Disp >> (i * 8)) & 0xFFU));
+  }
+}
+
+void AppendMovq2dq(fextl::vector<uint8_t>& Out, uint8_t XmmDst, uint8_t MmSrc) {
+  Out.insert(Out.end(), {0xF3, 0x0F, 0xD6, ModRMReg(XmmDst, MmSrc)});
+}
+
+uint64_t PackI16x4(int16_t L0, int16_t L1, int16_t L2, int16_t L3) {
+  return static_cast<uint64_t>(static_cast<uint16_t>(L0)) | (static_cast<uint64_t>(static_cast<uint16_t>(L1)) << 16) |
+         (static_cast<uint64_t>(static_cast<uint16_t>(L2)) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(L3)) << 48);
+}
+
+uint64_t RefPmaddwd64(uint64_t A, uint64_t B) {
+  auto Lane16 = [](uint64_t V, unsigned Idx) -> int64_t {
+    return static_cast<int16_t>((V >> (Idx * 16U)) & 0xFFFFU);
+  };
+  const uint32_t Lo = static_cast<uint32_t>(Lane16(A, 0) * Lane16(B, 0) + Lane16(A, 1) * Lane16(B, 1));
+  const uint32_t Hi = static_cast<uint32_t>(Lane16(A, 2) * Lane16(B, 2) + Lane16(A, 3) * Lane16(B, 3));
+  return static_cast<uint64_t>(Lo) | (static_cast<uint64_t>(Hi) << 32);
+}
+
+uint64_t SplitMix64(uint64_t& State) {
+  uint64_t Z = (State += 0x9E37'79B9'7F4A'7C15ULL);
+  Z = (Z ^ (Z >> 30)) * 0xBF58'476D'1CE4'E5B9ULL;
+  Z = (Z ^ (Z >> 27)) * 0x94D0'49BB'1331'11EBULL;
+  return Z ^ (Z >> 31);
+}
+
 uint32_t F32Bits(float F) {
   return std::bit_cast<uint32_t>(F);
 }
@@ -1830,6 +1920,315 @@ TEST_CASE("Vector128FrontendOpt: ALU idioms, PSADBW, PMULL, PTEST, VPDPBUSD, shi
 #endif
       CHECK(Got[2] == F32Bits(1.0f));
       CHECK(Got[3] == 0x7FC0'1234U);
+    }
+  }
+}
+
+TEST_CASE("Vector128FrontendOpt: MMX/SSE2/AVX2 PMADDWD full-width preservation and edge cases", "[Vector128FrontendOpt][MMX][PMADDWD]") {
+  const auto Native = ProbeNativeHostFeatures();
+  const std::array<ModeSpec, 2> Modes {{
+    {.Name = "AdvSIMD", .EnableSVE256 = false},
+    {.Name = "SVE256", .EnableSVE256 = true},
+  }};
+
+  const std::array<std::pair<uint64_t, uint64_t>, 12> EdgePairs {{
+    // Positive/negative values in all 4 lanes (both 32-bit output lanes non-zero)
+    {PackI16x4(1, 2, 3, 4), PackI16x4(5, 6, 7, 8)},
+    {PackI16x4(-100, 200, -300, 400), PackI16x4(50, -60, 70, -80)},
+    {PackI16x4(1234, -5678, 9012, -3456), PackI16x4(-4321, 8765, -2109, 6543)},
+    // Isolate upper 32-bit lane 1 while lower 32-bit lane 0 is zero
+    {PackI16x4(0, 0, 1000, -2000), PackI16x4(0, 0, 300, -400)},
+    // Isolate lower 32-bit lane 0 while upper 32-bit lane 1 is zero
+    {PackI16x4(1000, -2000, 0, 0), PackI16x4(300, -400, 0, 0)},
+    // Signed 32-bit wraparound: (-32768)*(-32768) + (-32768)*(-32768) = 0x80000000 in both lanes
+    {PackI16x4(-32768, -32768, -32768, -32768), PackI16x4(-32768, -32768, -32768, -32768)},
+    // Signed wraparound in upper lane only, max positive in lower lane
+    {PackI16x4(32767, 32767, -32768, -32768), PackI16x4(32767, 32767, -32768, -32768)},
+    // INT16_MAX * INT16_MAX in all lanes
+    {PackI16x4(32767, 32767, 32767, 32767), PackI16x4(32767, 32767, 32767, 32767)},
+    // INT16_MIN * INT16_MAX in all lanes
+    {PackI16x4(-32768, -32768, -32768, -32768), PackI16x4(32767, 32767, 32767, 32767)},
+    // Alternating signs cancelling in lane 0 and reinforcing in lane 1
+    {PackI16x4(32767, -32767, -32768, 32767), PackI16x4(100, 100, 1, -1)},
+    // Zero inputs
+    {0ULL, PackI16x4(-1, 2, -3, 4)},
+    {PackI16x4(-32768, 32767, -1, 1), 0ULL},
+  }};
+
+  SECTION("MMX pmaddwd direct, edge cases, and 1024-input PRNG sweep") {
+    for (const auto& Mode : Modes) {
+      if (!CanExecuteMode(Native, Mode)) {
+        continue;
+      }
+      DYNAMIC_SECTION(Mode.Name) {
+        JITEnv Env(Mode);
+        fextl::vector<uint8_t> Code;
+        AppendPmaddwdMm(Code, 0, 1);
+        AppendPmaddwdMm(Code, 2, 2);
+        AppendRet(Code);
+        Env.LoadCode(Code);
+
+        for (const auto& [A, B] : EdgePairs) {
+          Env.ResetRunState();
+          Env.SetMM(0, A);
+          Env.SetMM(1, B);
+          Env.SetMM(2, A);
+          Env.Execute();
+          CHECK(Env.GetMM(0) == RefPmaddwd64(A, B));
+          CHECK(Env.GetMM(2) == RefPmaddwd64(A, A));
+        }
+
+        // Verify the exact INT16_MIN wraparound value 0x80000000 in both lanes explicitly.
+        {
+          const uint64_t AllMin = PackI16x4(-32768, -32768, -32768, -32768);
+          Env.ResetRunState();
+          Env.SetMM(0, AllMin);
+          Env.SetMM(1, AllMin);
+          Env.SetMM(2, AllMin);
+          Env.Execute();
+          CHECK(Env.GetMM(0) == 0x8000'0000'8000'0000ULL);
+          CHECK(Env.GetMM(2) == 0x8000'0000'8000'0000ULL);
+        }
+
+        uint64_t Seed = 0x504D'4144'4457'4431ULL;
+        for (size_t i = 0; i < 1024; ++i) {
+          const uint64_t A = SplitMix64(Seed);
+          const uint64_t B = SplitMix64(Seed);
+          Env.ResetRunState();
+          Env.SetMM(0, A);
+          Env.SetMM(1, B);
+          Env.SetMM(2, B);
+          Env.Execute();
+          REQUIRE(Env.GetMM(0) == RefPmaddwd64(A, B));
+          REQUIRE(Env.GetMM(2) == RefPmaddwd64(B, B));
+        }
+      }
+    }
+  }
+
+  SECTION("MMX pmaddwd preserves upper 32-bit lane across register eviction, spill/fill, and downstream consumers") {
+    for (const auto& Mode : Modes) {
+      if (!CanExecuteMode(Native, Mode)) {
+        continue;
+      }
+      DYNAMIC_SECTION(Mode.Name) {
+        // Build a single basic block that computes 8 live MMX pmaddwd results, then saturates all 16
+        // XMM SRA registers and FPR temps with live vector ops to force SRA eviction and stack spilling
+        // of the MMX pmaddwd outputs before storing them and consuming them in-block.
+        fextl::vector<uint8_t> Code;
+        AppendPmaddwdMm(Code, 0, 1);
+        AppendPmaddwdMm(Code, 2, 3);
+        AppendPmaddwdMm(Code, 4, 5);
+        AppendPmaddwdMm(Code, 6, 7);
+        AppendPmaddwdMmMemRdiDisp(Code, 1, 0);
+        AppendPmaddwdMmMemRdiDisp(Code, 3, 8);
+        AppendPmaddwdMmMemRdiDisp(Code, 5, 16);
+        AppendPmaddwdMmMemRdiDisp(Code, 7, 24);
+
+        // Touch all 16 YMM registers (allocating 16 non-SRA avx_high FPRs on AdvSIMD) and
+        // reuse pmaddubsw coefficients (caching VectorParts in non-SRA FPRs on both AdvSIMD
+        // and SVE256) so live MMX pmaddwd values must be spilled/filled across the block.
+        for (uint8_t r = 0; r < 16; ++r) {
+          AppendLoadYmmRsiDisp(Code, r, static_cast<uint32_t>(r) * 32U);
+        }
+        for (uint8_t r = 0; r < 16; ++r) {
+          AppendVPadddYmm(Code, r, r, static_cast<uint8_t>((r + 1U) & 15U));
+        }
+        for (uint8_t r = 0; r < 4; ++r) {
+          AppendPmaddubswXmm(Code, r, static_cast<uint8_t>(r + 4U));
+        }
+        for (uint8_t r = 0; r < 4; ++r) {
+          AppendPmaddubswXmm(Code, static_cast<uint8_t>(r + 8U), static_cast<uint8_t>(r + 4U));
+        }
+        for (uint8_t r = 0; r < 4; ++r) {
+          AppendPmaddubswXmm(Code, static_cast<uint8_t>(r + 12U), static_cast<uint8_t>(r + 4U));
+        }
+        for (uint8_t r = 0; r < 16; ++r) {
+          AppendStoreYmmRsiDisp(Code, r, 512U + static_cast<uint32_t>(r) * 32U);
+        }
+
+        // Store all 8 live MMX results to [rdi + 64 + k*8], plus test downstream MMX/XMM consumers
+        // (movq2dq zero-extension, pmovmskb, and paddd) on the surviving pmaddwd results.
+        for (uint8_t m = 0; m < 8; ++m) {
+          AppendStoreMmRdiDisp(Code, m, 64U + static_cast<uint32_t>(m) * 8U);
+        }
+        AppendMovq2dq(Code, 0, 0);
+        AppendPmovmskbMm(Code, 0, 0);
+        AppendPadddMm(Code, 0, 2);
+        AppendRet(Code);
+
+#ifdef VIXL_DISASSEMBLER
+        {
+          JITEnv DisasmEnv(Mode, true);
+          DisasmEnv.CompileOnly(Code);
+          CHECK(CountContaining(DisasmEnv.Capture->Lines, "smull") >= 8);
+          CHECK(CountContaining(DisasmEnv.Capture->Lines, "addp") >= 8);
+          CHECK(CountContaining(DisasmEnv.Capture->Lines, "str s") == 0);
+          CHECK(CountContaining(DisasmEnv.Capture->Lines, "ldr s") == 0);
+        }
+#endif
+
+        JITEnv Env(Mode);
+        Env.LoadCode(Code);
+
+        auto RunStressCase = [&](const std::array<uint64_t, 8>& InitMM, const std::array<uint64_t, 4>& MemRHS) {
+          const uint64_t Rdi = Env.DataAddr();
+          const uint64_t Rsi = Env.DataAddr() + 512;
+          std::memset(Env.DataBuf, 0, 2048);
+          for (size_t i = 0; i < 4; ++i) {
+            std::memcpy(Env.DataBuf + i * 8, &MemRHS[i], sizeof(uint64_t));
+          }
+          for (uint32_t r = 0; r < 16; ++r) {
+            const uint64_t W0 = 0x0102'0304'0506'0708ULL * (r + 1U);
+            const uint64_t W1 = 0x1112'1314'1516'1718ULL * (r + 1U);
+            const uint64_t W2 = 0x2122'2324'2526'2728ULL * (r + 1U);
+            const uint64_t W3 = 0x3132'3334'3536'3738ULL * (r + 1U);
+            std::memcpy(Env.DataBuf + 512 + r * 32 + 0, &W0, sizeof(W0));
+            std::memcpy(Env.DataBuf + 512 + r * 32 + 8, &W1, sizeof(W1));
+            std::memcpy(Env.DataBuf + 512 + r * 32 + 16, &W2, sizeof(W2));
+            std::memcpy(Env.DataBuf + 512 + r * 32 + 24, &W3, sizeof(W3));
+          }
+
+          Env.ResetRunState(Rdi, Rsi);
+          for (uint32_t m = 0; m < 8; ++m) {
+            Env.SetMM(m, InitMM[m]);
+          }
+          Env.Execute();
+
+          const std::array<uint64_t, 8> Expected {{
+            RefPmaddwd64(InitMM[0], InitMM[1]),
+            RefPmaddwd64(InitMM[1], MemRHS[0]),
+            RefPmaddwd64(InitMM[2], InitMM[3]),
+            RefPmaddwd64(InitMM[3], MemRHS[1]),
+            RefPmaddwd64(InitMM[4], InitMM[5]),
+            RefPmaddwd64(InitMM[5], MemRHS[2]),
+            RefPmaddwd64(InitMM[6], InitMM[7]),
+            RefPmaddwd64(InitMM[7], MemRHS[3]),
+          }};
+
+          for (size_t m = 0; m < 8; ++m) {
+            uint64_t Stored {};
+            std::memcpy(&Stored, Env.DataBuf + 64 + m * 8, sizeof(Stored));
+            REQUIRE(Stored == Expected[m]);
+            if (m != 0) {
+              REQUIRE(Env.GetMM(static_cast<uint32_t>(m)) == Expected[m]);
+            }
+          }
+
+          // movq2dq xmm0, mm0 must preserve all 64 bits of Expected[0] and zero bits [127:64].
+          const auto GotXmm0 = Env.GetYmm(0);
+          REQUIRE(GotXmm0[0] == Expected[0]);
+          REQUIRE(GotXmm0[1] == 0ULL);
+
+          // pmovmskb eax, mm0 must match byte sign bits of Expected[0].
+          uint64_t ExpMask = 0;
+          for (unsigned b = 0; b < 8; ++b) {
+            if (((Expected[0] >> (b * 8U + 7U)) & 1U) != 0) {
+              ExpMask |= 1ULL << b;
+            }
+          }
+          REQUIRE(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == ExpMask);
+
+          // paddd mm0, mm2 must add both 32-bit lanes independently.
+          const uint32_t SumLo = static_cast<uint32_t>(Expected[0]) + static_cast<uint32_t>(Expected[2]);
+          const uint32_t SumHi = static_cast<uint32_t>(Expected[0] >> 32) + static_cast<uint32_t>(Expected[2] >> 32);
+          const uint64_t ExpSum = static_cast<uint64_t>(SumLo) | (static_cast<uint64_t>(SumHi) << 32);
+          REQUIRE(Env.GetMM(0) == ExpSum);
+        };
+
+        // Targeted edge cases under full spill/eviction pressure.
+        RunStressCase(
+          {
+            EdgePairs[0].first,
+            EdgePairs[0].second,
+            EdgePairs[1].first,
+            EdgePairs[1].second,
+            EdgePairs[3].first,
+            EdgePairs[3].second,
+            EdgePairs[5].first,
+            EdgePairs[5].second,
+          },
+          {EdgePairs[2].second, EdgePairs[6].second, EdgePairs[7].second, EdgePairs[8].second});
+
+        // Deterministic PRNG sweep (256 iterations x 8 MMX pmaddwd ops = 2048 stressed MMX pmaddwd evaluations).
+        uint64_t Seed = 0xDEAD'BEEF'504D'4144ULL;
+        for (size_t iter = 0; iter < 256; ++iter) {
+          std::array<uint64_t, 8> InitMM {};
+          std::array<uint64_t, 4> MemRHS {};
+          for (auto& V : InitMM) {
+            V = SplitMix64(Seed);
+          }
+          for (auto& V : MemRHS) {
+            V = SplitMix64(Seed);
+          }
+          RunStressCase(InitMM, MemRHS);
+        }
+      }
+    }
+  }
+
+  SECTION("SSE2 pmaddwd xmm and AVX2 vpmaddwd xmm/ymm correctness and upper-lane semantics") {
+    for (const auto& Mode : Modes) {
+      if (!CanExecuteMode(Native, Mode)) {
+        continue;
+      }
+      DYNAMIC_SECTION(Mode.Name) {
+        JITEnv Env(Mode);
+        fextl::vector<uint8_t> Code;
+        // SSE2 pmaddwd xmm0, xmm1 (must preserve ymm0[255:128])
+        AppendPmaddwdXmm(Code, 0, 1);
+        // AVX 128-bit vpmaddwd xmm2, xmm3, xmm4 (must zero ymm2[255:128])
+        AppendVPmaddwd(Code, false, 2, 3, 4);
+        // AVX2 256-bit vpmaddwd ymm5, ymm6, ymm7 (computes all 8x int32 lanes)
+        AppendVPmaddwd(Code, true, 5, 6, 7);
+        AppendRet(Code);
+        Env.LoadCode(Code);
+
+        const uint64_t SentinelHi0 = 0xCAFE'BABE'1234'5678ULL;
+        const uint64_t SentinelHi1 = 0xFEED'FACE'8765'4321ULL;
+
+        auto RunWideCase = [&](const YmmVal& A, const YmmVal& B) {
+          Env.ResetRunState();
+          Env.SetYmm(0, {A[0], A[1], SentinelHi0, SentinelHi1});
+          Env.SetYmm(1, B);
+          Env.SetYmm(2, {0, 0, SentinelHi0, SentinelHi1});
+          Env.SetYmm(3, A);
+          Env.SetYmm(4, B);
+          Env.SetYmm(6, A);
+          Env.SetYmm(7, B);
+          Env.Execute();
+
+          const YmmVal ExpSSE {RefPmaddwd64(A[0], B[0]), RefPmaddwd64(A[1], B[1]), SentinelHi0, SentinelHi1};
+          const YmmVal ExpVEX128 {RefPmaddwd64(A[0], B[0]), RefPmaddwd64(A[1], B[1]), 0ULL, 0ULL};
+          const YmmVal ExpVEX256 {
+            RefPmaddwd64(A[0], B[0]),
+            RefPmaddwd64(A[1], B[1]),
+            RefPmaddwd64(A[2], B[2]),
+            RefPmaddwd64(A[3], B[3]),
+          };
+
+          REQUIRE(Env.GetYmm(0) == ExpSSE);
+          REQUIRE(Env.GetYmm(2) == ExpVEX128);
+          REQUIRE(Env.GetYmm(5) == ExpVEX256);
+        };
+
+        // Cover all edge pairs across all 4x 64-bit chunks of YMM.
+        for (size_t i = 0; i < EdgePairs.size(); ++i) {
+          const auto& P0 = EdgePairs[i];
+          const auto& P1 = EdgePairs[(i + 3) % EdgePairs.size()];
+          const auto& P2 = EdgePairs[(i + 5) % EdgePairs.size()];
+          const auto& P3 = EdgePairs[(i + 7) % EdgePairs.size()];
+          RunWideCase({P0.first, P1.first, P2.first, P3.first}, {P0.second, P1.second, P2.second, P3.second});
+        }
+
+        // Deterministic PRNG sweep across 256 wide vectors.
+        uint64_t Seed = 0x5650'4D41'4444'5744ULL;
+        for (size_t i = 0; i < 256; ++i) {
+          const YmmVal A {SplitMix64(Seed), SplitMix64(Seed), SplitMix64(Seed), SplitMix64(Seed)};
+          const YmmVal B {SplitMix64(Seed), SplitMix64(Seed), SplitMix64(Seed), SplitMix64(Seed)};
+          RunWideCase(A, B);
+        }
+      }
     }
   }
 }
