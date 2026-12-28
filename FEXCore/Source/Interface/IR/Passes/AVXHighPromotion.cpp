@@ -362,7 +362,9 @@ private:
     SlotMask Slots {};
   };
   static SlotMask DecodePinnedMask(uint64_t PinnedSlots);
-  void AlignPinsToPromotedPred(uint32_t Header, LoopPins& Pins) const;
+  bool AlignPinsToPromotedPred(uint32_t Header, LoopPins& Pins) const;
+  bool AlignPinsToPromotedSucc(const fextl::vector<uint32_t>& Region, LoopPins& Pins) const;
+  void OrderPinsForUnpromotedSuccs(const fextl::vector<uint32_t>& Loop, const fextl::vector<uint8_t>& InAnyLoop, LoopPins& Pins) const;
   // Returns the blocks to look for inner loops in, if this loop as a whole needs too many registers.
   fextl::vector<uint32_t> PromoteLoop(const fextl::vector<uint32_t>& Loop, const fextl::vector<uint8_t>& InAnyLoop);
   TailSplitCandidate FindTailSplit(uint32_t ID);
@@ -925,6 +927,36 @@ void AVXHighPromotion::TryFoldZeroVectorOp(Ref OpNode, IROp_Header* IROp) {
       Ref V2 = GetArg(2);
       if (V1 && V1 == V2 && IsVec128(Acc)) {
         Replacement = Acc;
+      }
+      break;
+    }
+    case OP_VSQXTNPAIR: {
+      Ref Lower = GetArg(0);
+      Ref Upper = GetArg(1);
+      if (IsZeroNode(Upper) && IsVec128(Lower) && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i32Bit &&
+          OpNode->GetUses() != 0) {
+        IREmit->SetWriteCursorBefore(OpNode);
+        Replacement = IREmit->_VSQXTN(OpSize::i128Bit, IROp->ElementSize << 1, Lower);
+      }
+      break;
+    }
+    case OP_VSQXTUNPAIR: {
+      Ref Lower = GetArg(0);
+      Ref Upper = GetArg(1);
+      if (IsZeroNode(Upper) && IsVec128(Lower) && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i32Bit &&
+          OpNode->GetUses() != 0) {
+        IREmit->SetWriteCursorBefore(OpNode);
+        Replacement = IREmit->_VSQXTUN(OpSize::i128Bit, IROp->ElementSize << 1, Lower);
+      }
+      break;
+    }
+    case OP_VRSHRNPAIR: {
+      Ref Lower = GetArg(0);
+      Ref Upper = GetArg(1);
+      if (IsZeroNode(Upper) && IsVec128(Lower) && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i32Bit &&
+          OpNode->GetUses() != 0) {
+        IREmit->SetWriteCursorBefore(OpNode);
+        Replacement = IREmit->_VRSHRN(OpSize::i128Bit, IROp->ElementSize << 1, Lower, IROp->C<IROp_VRSHRNPair>()->BitShift);
       }
       break;
     }
@@ -1746,9 +1778,9 @@ void AVXHighPromotion::RewritePinnedRegion(const fextl::vector<uint32_t>& Region
   }
 }
 
-void AVXHighPromotion::AlignPinsToPromotedPred(uint32_t Header, LoopPins& Pins) const {
+bool AVXHighPromotion::AlignPinsToPromotedPred(uint32_t Header, LoopPins& Pins) const {
   if (Pins.Count <= 1) {
-    return;
+    return false;
   }
 
   uint64_t UniquePredSlots = 0;
@@ -1765,6 +1797,24 @@ void AVXHighPromotion::AlignPinsToPromotedPred(uint32_t Header, LoopPins& Pins) 
     }
   };
 
+  auto InspectPredThroughExit = [&](uint32_t CandID) {
+    if (Blocks[CandID].IsSynthesizedExit) {
+      for (uint32_t P = 0; P < Blocks.size() && !Ambiguous; ++P) {
+        if (!Blocks[P].Node || InLoop(P) || Blocks[P].IsSynthesizedExit) {
+          continue;
+        }
+        for (const uint32_t PSucc : SuccsOf(Blocks[P])) {
+          if (PSucc == CandID) {
+            InspectPred(P);
+            break;
+          }
+        }
+      }
+    } else {
+      InspectPred(CandID);
+    }
+  };
+
   for (uint32_t ID = 0; ID < Blocks.size() && !Ambiguous; ++ID) {
     if (!Blocks[ID].Node || InLoop(ID)) {
       continue;
@@ -1774,13 +1824,17 @@ void AVXHighPromotion::AlignPinsToPromotedPred(uint32_t Header, LoopPins& Pins) 
         continue;
       }
       if (Blocks[ID].IsSynthesizedExit) {
+        InspectPredThroughExit(ID);
+      } else if (!Blocks[ID].IsSynthesizedEntry && Blocks[ID].Op->NumPinnedFPRs == 0 && Blocks[ID].Op->PinnedFPRSlots == 0 && !Blocks[ID].Barrier &&
+                 Blocks[ID].Read == 0 && Blocks[ID].Write == 0 && !Blocks[ID].HasContextClear && Blocks[ID].NumSuccs == 1) {
+        // Look 1 hop backward through an empty-AVX-high loop-setup bridge block (e.g. `mov ecx, N`).
         for (uint32_t P = 0; P < Blocks.size() && !Ambiguous; ++P) {
-          if (!Blocks[P].Node || InLoop(P) || Blocks[P].IsSynthesizedExit) {
+          if (!Blocks[P].Node || InLoop(P) || P == ID) {
             continue;
           }
           for (const uint32_t PSucc : SuccsOf(Blocks[P])) {
             if (PSucc == ID) {
-              InspectPred(P);
+              InspectPredThroughExit(P);
               break;
             }
           }
@@ -1793,46 +1847,198 @@ void AVXHighPromotion::AlignPinsToPromotedPred(uint32_t Header, LoopPins& Pins) 
   }
 
   if (Ambiguous || UniquePredSlots == 0) {
-    return;
+    return false;
   }
 
   std::array<uint8_t, MaxPinnedFPRs> PredOrder {};
   uint32_t PredCount = 0;
-  SlotMask PredMask {};
   for (uint64_t Enc = UniquePredSlots; Enc != 0 && PredCount < MaxPinnedFPRs; Enc >>= 8) {
     const uint32_t SlotEnc = static_cast<uint32_t>(Enc & 0xFFU);
     if (SlotEnc > 0 && SlotEnc <= NumSlots) {
       PredOrder[PredCount++] = static_cast<uint8_t>(SlotEnc - 1);
-      PredMask |= static_cast<SlotMask>(1U << (SlotEnc - 1));
     }
   }
 
   if (PredCount == 0) {
+    return false;
+  }
+
+  // Align to the longest prefix of PredOrder whose slots are all present in Pins.Slots.
+  // This handles exact match, superset, prefix-subset, and partial-overlap handoffs.
+  uint32_t MatchLen = 0;
+  SlotMask PrefixMask {};
+  while (MatchLen < PredCount && (Pins.Slots & (1U << PredOrder[MatchLen])) != 0) {
+    PrefixMask |= static_cast<SlotMask>(1U << PredOrder[MatchLen]);
+    ++MatchLen;
+  }
+  if (MatchLen == 0) {
+    return false;
+  }
+
+  uint32_t Out = 0;
+  for (uint32_t i = 0; i < MatchLen; ++i) {
+    Pins.Slot[Out++] = PredOrder[i];
+  }
+  ForEachSlot(static_cast<SlotMask>(Pins.Slots & ~PrefixMask), [&](uint32_t Slot) { Pins.Slot[Out++] = static_cast<uint8_t>(Slot); });
+  return true;
+}
+
+bool AVXHighPromotion::AlignPinsToPromotedSucc(const fextl::vector<uint32_t>& Region, LoopPins& Pins) const {
+  if (Pins.Count <= 1) {
+    return false;
+  }
+
+  uint64_t UniqueSuccSlots = 0;
+  bool Ambiguous = false;
+  for (const uint32_t ID : Region) {
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (InLoop(Succ) || !Blocks[Succ].Node) {
+        continue;
+      }
+      const uint32_t Target = Blocks[Succ].IsSynthesizedEntry && Blocks[Succ].EntryHeader != NoBlock ? Blocks[Succ].EntryHeader : Succ;
+      if (!Blocks[Target].Node) {
+        continue;
+      }
+      const uint64_t Slots = Blocks[Target].Op->PinnedFPRSlots;
+      if (Slots == 0) {
+        continue;
+      }
+      if (UniqueSuccSlots == 0) {
+        UniqueSuccSlots = Slots;
+      } else if (UniqueSuccSlots != Slots) {
+        Ambiguous = true;
+        break;
+      }
+    }
+    if (Ambiguous) {
+      break;
+    }
+  }
+
+  if (Ambiguous || UniqueSuccSlots == 0) {
+    return false;
+  }
+
+  std::array<uint8_t, MaxPinnedFPRs> SuccOrder {};
+  uint32_t SuccCount = 0;
+  for (uint64_t Enc = UniqueSuccSlots; Enc != 0 && SuccCount < MaxPinnedFPRs; Enc >>= 8) {
+    const uint32_t SlotEnc = static_cast<uint32_t>(Enc & 0xFFU);
+    if (SlotEnc > 0 && SlotEnc <= NumSlots) {
+      SuccOrder[SuccCount++] = static_cast<uint8_t>(SlotEnc - 1);
+    }
+  }
+
+  uint32_t MatchLen = 0;
+  SlotMask PrefixMask {};
+  while (MatchLen < SuccCount && (Pins.Slots & (1U << SuccOrder[MatchLen])) != 0) {
+    PrefixMask |= static_cast<SlotMask>(1U << SuccOrder[MatchLen]);
+    ++MatchLen;
+  }
+  if (MatchLen == 0) {
+    return false;
+  }
+
+  uint32_t Out = 0;
+  for (uint32_t i = 0; i < MatchLen; ++i) {
+    Pins.Slot[Out++] = SuccOrder[i];
+  }
+  ForEachSlot(static_cast<SlotMask>(Pins.Slots & ~PrefixMask), [&](uint32_t Slot) { Pins.Slot[Out++] = static_cast<uint8_t>(Slot); });
+  return true;
+}
+
+void AVXHighPromotion::OrderPinsForUnpromotedSuccs(const fextl::vector<uint32_t>& Loop, const fextl::vector<uint8_t>& InAnyLoop,
+                                                   LoopPins& Pins) const {
+  if (Pins.Count <= 1) {
     return;
   }
 
-  if ((PredMask & Pins.Slots) == PredMask) {
-    // Superset (or exact match): preserve predecessor's pin prefix verbatim, then append new slots sorted ascending.
-    uint32_t Out = 0;
-    for (uint32_t i = 0; i < PredCount; ++i) {
-      Pins.Slot[Out++] = PredOrder[i];
+  const uint32_t NumBlocks = Blocks.size();
+  fextl::vector<uint8_t> Visited(NumBlocks, 0);
+  fextl::vector<uint32_t> LoopSeeds;
+
+  // Walk up to 2 unpromoted acyclic bridge hops from Loop exits to find downstream unpromoted loops.
+  struct BridgeItem {
+    uint32_t ID;
+    uint8_t Depth;
+  };
+  fextl::vector<BridgeItem> BridgeWork;
+  for (const uint32_t ID : Loop) {
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (Succ >= NumBlocks || InLoop(Succ) || Visited[Succ] || !Blocks[Succ].Node) {
+        continue;
+      }
+      Visited[Succ] = 1;
+      BridgeWork.push_back({Succ, 0});
     }
-    ForEachSlot(static_cast<SlotMask>(Pins.Slots & ~PredMask), [&](uint32_t Slot) { Pins.Slot[Out++] = static_cast<uint8_t>(Slot); });
-    return;
   }
 
-  if (Pins.Count < PredCount) {
-    // Prefix subset: if Pins.Slots matches the predecessor's first Pins.Count slots, align to that prefix.
-    SlotMask PrefixMask {};
-    for (uint32_t i = 0; i < Pins.Count; ++i) {
-      PrefixMask |= static_cast<SlotMask>(1U << PredOrder[i]);
+  for (size_t i = 0; i < BridgeWork.size() && BridgeWork.size() <= 16; ++i) {
+    const auto [ID, Depth] = BridgeWork[i];
+    const auto& Block = Blocks[ID];
+    if (Block.Barrier || Block.Op->NumPinnedFPRs != 0 || Block.Op->PinnedFPRSlots != 0) {
+      continue;
     }
-    if (PrefixMask == Pins.Slots) {
-      for (uint32_t i = 0; i < Pins.Count; ++i) {
-        Pins.Slot[i] = PredOrder[i];
+    if (ID < InAnyLoop.size() && InAnyLoop[ID]) {
+      LoopSeeds.push_back(ID);
+      continue;
+    }
+    if (Depth < 2) {
+      for (const uint32_t Succ : SuccsOf(Block)) {
+        if (Succ < NumBlocks && !InLoop(Succ) && !Visited[Succ] && Blocks[Succ].Node) {
+          Visited[Succ] = 1;
+          BridgeWork.push_back({Succ, static_cast<uint8_t>(Depth + 1)});
+        }
       }
     }
   }
+
+  if (LoopSeeds.empty()) {
+    return;
+  }
+
+  SlotMask UniqueOverlap = 0;
+  bool Ambiguous = false;
+  fextl::vector<uint8_t> LoopSeen(NumBlocks, 0);
+  fextl::vector<uint32_t> Queue;
+  for (const uint32_t Seed : LoopSeeds) {
+    if (LoopSeen[Seed]) {
+      continue;
+    }
+    Queue.clear();
+    Queue.push_back(Seed);
+    LoopSeen[Seed] = 1;
+    SlotMask DownstreamDirect = 0;
+    for (size_t i = 0; i < Queue.size() && Queue.size() <= 32; ++i) {
+      const uint32_t B = Queue[i];
+      DownstreamDirect |= Blocks[B].Direct;
+      for (const uint32_t Succ : SuccsOf(Blocks[B])) {
+        if (Succ < InAnyLoop.size() && InAnyLoop[Succ] && !InLoop(Succ) && !LoopSeen[Succ] && Blocks[Succ].Node && !Blocks[Succ].Barrier &&
+            Blocks[Succ].Op->NumPinnedFPRs == 0 && Blocks[Succ].Op->PinnedFPRSlots == 0) {
+          LoopSeen[Succ] = 1;
+          Queue.push_back(Succ);
+        }
+      }
+    }
+
+    const SlotMask Overlap = static_cast<SlotMask>(Pins.Slots & DownstreamDirect);
+    if (Overlap == 0) {
+      continue;
+    }
+    if (UniqueOverlap == 0) {
+      UniqueOverlap = Overlap;
+    } else if (UniqueOverlap != Overlap) {
+      Ambiguous = true;
+      break;
+    }
+  }
+
+  if (Ambiguous || UniqueOverlap == 0 || UniqueOverlap == Pins.Slots) {
+    return;
+  }
+
+  uint32_t Out = 0;
+  ForEachSlot(UniqueOverlap, [&](uint32_t Slot) { Pins.Slot[Out++] = static_cast<uint8_t>(Slot); });
+  ForEachSlot(static_cast<SlotMask>(Pins.Slots & ~UniqueOverlap), [&](uint32_t Slot) { Pins.Slot[Out++] = static_cast<uint8_t>(Slot); });
 }
 
 fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32_t>& Loop, const fextl::vector<uint8_t>& InAnyLoop) {
@@ -2129,10 +2335,15 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
 
   if (Pins.Count) {
     // Neighbours can be loaded and stored as pairs, unless aligning to a promoted predecessor
-    // unlocks a prefix-matching handoff without spilling/reloading shared pins.
+    // (or placing slots shared with a downstream unpromoted loop first) unlocks a prefix-matching
+    // handoff without spilling/reloading shared pins.
     std::sort(Pins.Slot.begin(), Pins.Slot.begin() + Pins.Count);
+    bool AlignedToPred = false;
     if (Headers.size() == 1) {
-      AlignPinsToPromotedPred(Headers[0], Pins);
+      AlignedToPred = AlignPinsToPromotedPred(Headers[0], Pins);
+    }
+    if (!AlignedToPred) {
+      OrderPinsForUnpromotedSuccs(Loop, InAnyLoop, Pins);
     }
   }
 
@@ -2954,8 +3165,12 @@ void AVXHighPromotion::PromoteAcyclicComponent(const fextl::vector<uint32_t>& Co
     Blocks[ID].Loop = LastLoop;
   }
 
+  bool AlignedToPred = false;
   if (FinalAnalysis.Headers.size() == 1) {
-    AlignPinsToPromotedPred(FinalAnalysis.Headers[0], Pins);
+    AlignedToPred = AlignPinsToPromotedPred(FinalAnalysis.Headers[0], Pins);
+  }
+  if (!AlignedToPred) {
+    AlignPinsToPromotedSucc(FinalRegion, Pins);
   }
 
   uint64_t PinnedSlots {};
@@ -3196,8 +3411,27 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
       }
 
       uint32_t ExitSpill = NoBlock;
+      uint32_t Bridge = NoBlock;
       uint32_t EntryB = NoBlock;
       SlotMask SpillMask = 0;
+
+      auto TryMatchBridgeToEntry = [&](uint32_t Cand) -> bool {
+        if (Cand >= NumBlocks || !Blocks[Cand].Node || Blocks[Cand].IsSynthesizedEntry || Blocks[Cand].IsSynthesizedExit) {
+          return false;
+        }
+        const auto& B = Blocks[Cand];
+        if (B.Op->NumPinnedFPRs != 0 || B.Op->PinnedFPRSlots != 0 || B.Barrier || B.Read != 0 || B.Write != 0 || B.HasContextClear ||
+            B.NumSuccs != 1 || PredCount[Cand] != 1 || IsCallReturn[Cand] || B.Op->EntryPoint || FirstBlockWrap == IREmit->WrapNode(B.Node)) {
+          return false;
+        }
+        const uint32_t AfterBridge = SuccTargets[B.SuccBegin];
+        if (AfterBridge < NumBlocks && Blocks[AfterBridge].Node && Blocks[AfterBridge].IsSynthesizedEntry) {
+          Bridge = Cand;
+          EntryB = AfterBridge;
+          return true;
+        }
+        return false;
+      };
 
       if (Blocks[Target].IsSynthesizedExit && Blocks[Target].NumSuccs == 1) {
         ExitSpill = Target;
@@ -3205,9 +3439,14 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
         const uint32_t Next = SuccTargets[Blocks[ExitSpill].SuccBegin];
         if (Next < NumBlocks && Blocks[Next].Node && Blocks[Next].IsSynthesizedEntry) {
           EntryB = Next;
+        } else if (PredCount[ExitSpill] == 1 && !IsCallReturn[ExitSpill] && !Blocks[ExitSpill].Op->EntryPoint &&
+                   FirstBlockWrap != IREmit->WrapNode(Blocks[ExitSpill].Node)) {
+          TryMatchBridgeToEntry(Next);
         }
       } else if (Blocks[Target].IsSynthesizedEntry) {
         EntryB = Target;
+      } else {
+        TryMatchBridgeToEntry(Target);
       }
 
       if (EntryB == NoBlock) {
@@ -3229,15 +3468,22 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
         continue;
       }
 
-      const uint32_t SharedCount = std::min<uint32_t>(SrcCount, DstCount);
-      const uint64_t PrefixMask64 = SharedCount == 8 ? ~uint64_t {0} : ((uint64_t {1} << (SharedCount * 8)) - 1);
-      if ((SrcSlots & PrefixMask64) != (DstSlots & PrefixMask64)) {
+      const uint32_t MinCount = std::min<uint32_t>(SrcCount, DstCount);
+      uint32_t SharedCount = 0;
+      while (SharedCount < MinCount && ((SrcSlots >> (SharedCount * 8)) & 0xFFU) == ((DstSlots >> (SharedCount * 8)) & 0xFFU)) {
+        ++SharedCount;
+      }
+      if (SharedCount == 0) {
         continue;
       }
 
+      const uint64_t PrefixMask64 = SharedCount == 8 ? ~uint64_t {0} : ((uint64_t {1} << (SharedCount * 8)) - 1);
+      const uint64_t SharedPrefixSlots = SrcSlots & PrefixMask64;
+      const bool PartialOverlap = SharedCount < SrcCount && SharedCount < DstCount;
+
       const SlotMask SrcMask = DecodePinnedMask(SrcSlots);
       const SlotMask DstMask = DecodePinnedMask(DstSlots);
-      const SlotMask SharedMask = DecodePinnedMask(SrcSlots & PrefixMask64);
+      const SlotMask SharedMask = DecodePinnedMask(SharedPrefixSlots);
       // Never clear a slot in context memory while SrcSlots still holds it in a pinned register.
       if ((EntryClear & SrcMask) != 0) {
         continue;
@@ -3246,6 +3492,133 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
       // Spill any dirty Src slot that HeaderB either does not pin or does not guarantee to spill on exit.
       const SlotMask NeedSpill = static_cast<SlotMask>((SpillMask & ~SharedMask) | (SpillMask & SharedMask & ~Blocks[HeaderB].RegionDirtySlots));
       const SlotMask NewMask = static_cast<SlotMask>(DstMask & ~SharedMask);
+
+      if (Bridge != NoBlock) {
+        // Carry SharedPrefixSlots pinned directly across the single-entry, single-exit, barrier-free,
+        // zero-AVX-high loop-setup bridge block (e.g. `mov ecx, N` between back-to-back loops).
+        const bool Profitable =
+          ExitSpill != NoBlock || (PredCount[EntryB] == 1 && !IsCallReturn[EntryB]) || (SharedCount >= 2 && EntryClear == 0);
+        if (!Profitable) {
+          continue;
+        }
+
+        SlotMask EntryLoadedMask {};
+        for (auto [OpNode, IROp] : IR->GetCode(Blocks[EntryB].Node)) {
+          if (IROp->Op == OP_LOADCONTEXT && IROp->Size == OpSize::i128Bit) {
+            EntryLoadedMask |= Decode(IROp).Read;
+          }
+        }
+
+        uint32_t PreBridgeTarget = Bridge;
+        if (NeedSpill != 0) {
+          LoopPins SpillPins {};
+          SpillPins.Count = SrcCount;
+          const uint32_t HandoffSpill = CreateBlock(SpillPins);
+          Blocks[HandoffSpill].Op->PinnedFPRSlots = SrcSlots;
+          std::array<Ref, MaxPinnedFPRs> SpillVals {};
+          std::array<uint8_t, MaxPinnedFPRs> SpillSlotIdx {};
+          for (uint32_t Pin = 0; Pin < SrcCount; ++Pin) {
+            const uint32_t SlotEnc = static_cast<uint32_t>((SrcSlots >> (Pin * 8)) & 0xFFU);
+            if (SlotEnc > 0 && SlotEnc <= NumSlots) {
+              const uint32_t Slot = SlotEnc - 1;
+              if (NeedSpill & (1U << Slot)) {
+                SpillVals[Pin] = IREmit->_LoadRegister(PinnedFPRBase + Pin, RegClass::FPR, OpSize::i128Bit);
+                SpillSlotIdx[Pin] = static_cast<uint8_t>(Slot);
+              }
+            }
+          }
+          for (uint32_t Pin = 0; Pin < SrcCount; ++Pin) {
+            if (SpillVals[Pin]) {
+              IREmit->_StoreContextFPR(OpSize::i128Bit, SpillVals[Pin], SlotOffset(SpillSlotIdx[Pin]));
+            }
+          }
+          auto SpillJump = IREmit->_Jump();
+          IREmit->SetJumpTarget(SpillJump, Blocks[Bridge].Node);
+          Blocks[HandoffSpill].Terminator = SpillJump;
+          Blocks[HandoffSpill].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
+          SuccTargets.push_back(Bridge);
+          Blocks[HandoffSpill].NumSuccs = 1;
+          Blocks[HandoffSpill].HasFallthrough = true;
+          Blocks[HandoffSpill].DeadIn = ExitSpill != NoBlock ? Blocks[ExitSpill].DeadIn : Blocks[Bridge].DeadIn;
+          Blocks[HandoffSpill].DeadOut = Blocks[Bridge].DeadIn;
+          Blocks[HandoffSpill].ZeroKeep = static_cast<SlotMask>(AllSlots & ~NeedSpill);
+          Blocks[HandoffSpill].ZeroGen = 0;
+          Blocks[HandoffSpill].HasContextClear = false;
+          Blocks[Bridge].Node->prepend(IR->GetListData(), Blocks[HandoffSpill].Node);
+          PreBridgeTarget = HandoffSpill;
+        }
+
+        Blocks[Bridge].Op->NumPinnedFPRs = static_cast<uint8_t>(SharedCount);
+        Blocks[Bridge].Op->PinnedFPRSlots = SharedPrefixSlots;
+
+        uint32_t PostBridgeTarget = HeaderB;
+        if (EntryClear != 0 || NewMask != 0) {
+          LoopPins LoadPins {};
+          LoadPins.Count = DstCount;
+          const uint32_t HandoffLoad = CreateBlock(LoadPins);
+          Blocks[HandoffLoad].Op->PinnedFPRSlots = SharedPrefixSlots;
+          if (EntryClear != 0) {
+            EmitZeroStores(EntryClear);
+          }
+          if (NewMask != 0) {
+            std::array<Ref, MaxPinnedFPRs> LoadVals {};
+            for (uint32_t Pin = SharedCount; Pin < DstCount; ++Pin) {
+              const uint32_t SlotEnc = static_cast<uint32_t>((DstSlots >> (Pin * 8)) & 0xFFU);
+              if (SlotEnc > 0 && SlotEnc <= NumSlots) {
+                const uint32_t Slot = SlotEnc - 1;
+                if (EntryLoadedMask & (1U << Slot)) {
+                  LoadVals[Pin] = IREmit->_LoadContextFPR(OpSize::i128Bit, SlotOffset(Slot));
+                }
+              }
+            }
+            for (uint32_t Pin = SharedCount; Pin < DstCount; ++Pin) {
+              if (LoadVals[Pin]) {
+                EmitStoreToPin(Pin, LoadVals[Pin]);
+              }
+            }
+            for (uint32_t Pin = SharedCount; Pin < DstCount; ++Pin) {
+              const uint32_t SlotEnc = static_cast<uint32_t>((DstSlots >> (Pin * 8)) & 0xFFU);
+              if (SlotEnc > 0 && SlotEnc <= NumSlots) {
+                const uint32_t Slot = SlotEnc - 1;
+                if (!(EntryLoadedMask & (1U << Slot))) {
+                  EmitStoreToPin(Pin, EmitZero());
+                }
+              }
+            }
+          }
+          auto LoadJump = IREmit->_Jump();
+          IREmit->SetJumpTarget(LoadJump, Blocks[HeaderB].Node);
+          Blocks[HandoffLoad].Terminator = LoadJump;
+          Blocks[HandoffLoad].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
+          SuccTargets.push_back(HeaderB);
+          Blocks[HandoffLoad].NumSuccs = 1;
+          Blocks[HandoffLoad].HasFallthrough = true;
+          Blocks[HandoffLoad].DeadIn = Blocks[EntryB].DeadIn;
+          Blocks[HandoffLoad].DeadOut = Blocks[HeaderB].DeadIn;
+          Blocks[HandoffLoad].ZeroKeep = AllSlots;
+          Blocks[HandoffLoad].ZeroGen = EntryClear;
+          Blocks[HandoffLoad].HasContextClear = (EntryClear == AllSlots);
+          IREmit->LinkCodeBlocks(Blocks[Bridge].Node, Blocks[HandoffLoad].Node);
+          PostBridgeTarget = HandoffLoad;
+        }
+
+        if (PreBridgeTarget != Target) {
+          RetargetEdge(Src, Edge, PreBridgeTarget);
+          --PredCount[Target];
+          ++PredCount[Bridge];
+        }
+        RetargetEdge(Bridge, 0, PostBridgeTarget);
+        --PredCount[EntryB];
+        ++PredCount[HeaderB];
+        AnyRetargeted = true;
+        AnyPostPromotionDeadStoreCandidate = true;
+
+        if (ExitSpill != NoBlock) {
+          CandidateDead.push_back(ExitSpill);
+        }
+        CandidateDead.push_back(EntryB);
+        continue;
+      }
 
       if (NeedSpill == 0 && EntryClear == 0 && NewMask == 0) {
         // Skip zero-spill handoffs when EntryB would still survive (multiple predecessors) and
@@ -3267,8 +3640,8 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
         continue;
       }
 
-      // Partial-spill / subset / superset prefix handoff: keep SharedCount slots live in their
-      // pinned registers across the transition, spilling only NeedSpill and loading only NewMask.
+      // Partial-spill / subset / superset / partial-overlap prefix handoff: keep SharedCount slots
+      // live in their pinned registers across the transition, spilling only NeedSpill and loading only NewMask.
       const bool Profitable = ExitSpill != NoBlock || (PredCount[EntryB] == 1 && !IsCallReturn[EntryB]) || (SharedCount >= 2 && EntryClear == 0);
       if (!Profitable) {
         continue;
@@ -3291,14 +3664,7 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
           }
         }
 
-        LoopPins HandoffPins {};
-        HandoffPins.Count = std::max<uint32_t>(SrcCount, DstCount);
-        Handoff = CreateBlock(HandoffPins);
-        // Keep SrcSlots authoritative for signal/suspend reconstruction across spills and NewMask loads
-        // into disjoint pins [SrcCount .. DstCount - 1].
-        Blocks[Handoff].Op->PinnedFPRSlots = SrcSlots;
-
-        if (NeedSpill != 0) {
+        auto EmitSpills = [&]() {
           std::array<Ref, MaxPinnedFPRs> SpillVals {};
           std::array<uint8_t, MaxPinnedFPRs> SpillSlotIdx {};
           for (uint32_t Pin = 0; Pin < SrcCount; ++Pin) {
@@ -3316,15 +3682,11 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
               IREmit->_StoreContextFPR(OpSize::i128Bit, SpillVals[Pin], SlotOffset(SpillSlotIdx[Pin]));
             }
           }
-        }
+        };
 
-        if (EntryClear != 0) {
-          EmitZeroStores(EntryClear);
-        }
-
-        if (NewMask != 0) {
+        auto EmitNewLoads = [&]() {
           std::array<Ref, MaxPinnedFPRs> LoadVals {};
-          for (uint32_t Pin = SrcCount; Pin < DstCount; ++Pin) {
+          for (uint32_t Pin = SharedCount; Pin < DstCount; ++Pin) {
             const uint32_t SlotEnc = static_cast<uint32_t>((DstSlots >> (Pin * 8)) & 0xFFU);
             if (SlotEnc > 0 && SlotEnc <= NumSlots) {
               const uint32_t Slot = SlotEnc - 1;
@@ -3333,12 +3695,12 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
               }
             }
           }
-          for (uint32_t Pin = SrcCount; Pin < DstCount; ++Pin) {
+          for (uint32_t Pin = SharedCount; Pin < DstCount; ++Pin) {
             if (LoadVals[Pin]) {
               EmitStoreToPin(Pin, LoadVals[Pin]);
             }
           }
-          for (uint32_t Pin = SrcCount; Pin < DstCount; ++Pin) {
+          for (uint32_t Pin = SharedCount; Pin < DstCount; ++Pin) {
             const uint32_t SlotEnc = static_cast<uint32_t>((DstSlots >> (Pin * 8)) & 0xFFU);
             if (SlotEnc > 0 && SlotEnc <= NumSlots) {
               const uint32_t Slot = SlotEnc - 1;
@@ -3347,25 +3709,104 @@ void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
               }
             }
           }
-        }
+        };
 
-        auto Jump = IREmit->_Jump();
-        IREmit->SetJumpTarget(Jump, Blocks[HeaderB].Node);
-        Blocks[Handoff].Terminator = Jump;
-        Blocks[Handoff].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
-        SuccTargets.push_back(HeaderB);
-        Blocks[Handoff].NumSuccs = 1;
-        Blocks[Handoff].HasFallthrough = true;
-        Blocks[Handoff].DeadIn = Blocks[EntryB].DeadIn;
-        Blocks[Handoff].DeadOut = Blocks[HeaderB].DeadIn;
-        Blocks[Handoff].ZeroKeep = static_cast<SlotMask>(AllSlots & ~NeedSpill);
-        Blocks[Handoff].ZeroGen = EntryClear;
-        Blocks[Handoff].HasContextClear = (EntryClear == AllSlots);
+        if (PartialOverlap && NeedSpill != 0) {
+          // Split into two fallthrough blocks so signal/suspend reconstruction stays exact at every PC:
+          // 1) HandoffSpill keeps SrcSlots authoritative while spilling NeedSpill to context memory.
+          // 2) HandoffLoad narrows PinnedFPRSlots to SharedPrefixSlots (contiguous, zero holes) while
+          //    emitting EntryClear and overwriting pins [SharedCount .. DstCount - 1] with Dst's new slots.
+          LoopPins SpillPins {};
+          SpillPins.Count = SrcCount;
+          const uint32_t HandoffSpill = CreateBlock(SpillPins);
+          Blocks[HandoffSpill].Op->PinnedFPRSlots = SrcSlots;
+          EmitSpills();
 
-        if (ExitSpill != NoBlock) {
-          IREmit->LinkCodeBlocks(Blocks[ExitSpill].Node, Blocks[Handoff].Node);
+          LoopPins LoadPins {};
+          LoadPins.Count = DstCount;
+          const uint32_t HandoffLoad = CreateBlock(LoadPins);
+          Blocks[HandoffLoad].Op->PinnedFPRSlots = SharedPrefixSlots;
+          if (EntryClear != 0) {
+            EmitZeroStores(EntryClear);
+          }
+          if (NewMask != 0) {
+            EmitNewLoads();
+          }
+
+          auto LoadJump = IREmit->_Jump();
+          IREmit->SetJumpTarget(LoadJump, Blocks[HeaderB].Node);
+          Blocks[HandoffLoad].Terminator = LoadJump;
+          Blocks[HandoffLoad].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
+          SuccTargets.push_back(HeaderB);
+          Blocks[HandoffLoad].NumSuccs = 1;
+          Blocks[HandoffLoad].HasFallthrough = true;
+          Blocks[HandoffLoad].DeadIn = Blocks[EntryB].DeadIn;
+          Blocks[HandoffLoad].DeadOut = Blocks[HeaderB].DeadIn;
+          Blocks[HandoffLoad].ZeroKeep = AllSlots;
+          Blocks[HandoffLoad].ZeroGen = EntryClear;
+          Blocks[HandoffLoad].HasContextClear = (EntryClear == AllSlots);
+
+          Ref SpillLast = IR->GetNode(Blocks[HandoffSpill].Op->Last);
+          IREmit->SetWriteCursor(SpillLast->Header.Previous.GetNode(IR->GetListData()));
+          auto SpillJump = IREmit->_Jump();
+          IREmit->SetJumpTarget(SpillJump, Blocks[HandoffLoad].Node);
+          Blocks[HandoffSpill].Terminator = SpillJump;
+          Blocks[HandoffSpill].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
+          SuccTargets.push_back(HandoffLoad);
+          Blocks[HandoffSpill].NumSuccs = 1;
+          Blocks[HandoffSpill].HasFallthrough = true;
+          Blocks[HandoffSpill].DeadIn = Blocks[ExitSpill].DeadIn;
+          Blocks[HandoffSpill].DeadOut = Blocks[EntryB].DeadIn;
+          Blocks[HandoffSpill].ZeroKeep = static_cast<SlotMask>(AllSlots & ~NeedSpill);
+          Blocks[HandoffSpill].ZeroGen = 0;
+          Blocks[HandoffSpill].HasContextClear = false;
+
+          if (ExitSpill != NoBlock) {
+            IREmit->LinkCodeBlocks(Blocks[ExitSpill].Node, Blocks[HandoffSpill].Node);
+          } else {
+            Blocks[EntryB].Node->prepend(IR->GetListData(), Blocks[HandoffSpill].Node);
+          }
+          IREmit->LinkCodeBlocks(Blocks[HandoffSpill].Node, Blocks[HandoffLoad].Node);
+          Handoff = HandoffSpill;
         } else {
-          Blocks[EntryB].Node->prepend(IR->GetListData(), Blocks[Handoff].Node);
+          LoopPins HandoffPins {};
+          HandoffPins.Count = std::max<uint32_t>(SrcCount, DstCount);
+          Handoff = CreateBlock(HandoffPins);
+          // For PartialOverlap with NeedSpill == 0, non-shared Src slots are already up-to-date/dead in
+          // context memory, so narrow PinnedFPRSlots to SharedPrefixSlots before overwriting pins
+          // [SharedCount .. DstCount - 1]. Otherwise keep SrcSlots authoritative across spills/loads.
+          Blocks[Handoff].Op->PinnedFPRSlots = PartialOverlap ? SharedPrefixSlots : SrcSlots;
+
+          if (NeedSpill != 0) {
+            EmitSpills();
+          }
+
+          if (EntryClear != 0) {
+            EmitZeroStores(EntryClear);
+          }
+
+          if (NewMask != 0) {
+            EmitNewLoads();
+          }
+
+          auto Jump = IREmit->_Jump();
+          IREmit->SetJumpTarget(Jump, Blocks[HeaderB].Node);
+          Blocks[Handoff].Terminator = Jump;
+          Blocks[Handoff].SuccBegin = static_cast<uint32_t>(SuccTargets.size());
+          SuccTargets.push_back(HeaderB);
+          Blocks[Handoff].NumSuccs = 1;
+          Blocks[Handoff].HasFallthrough = true;
+          Blocks[Handoff].DeadIn = Blocks[EntryB].DeadIn;
+          Blocks[Handoff].DeadOut = Blocks[HeaderB].DeadIn;
+          Blocks[Handoff].ZeroKeep = static_cast<SlotMask>(AllSlots & ~NeedSpill);
+          Blocks[Handoff].ZeroGen = EntryClear;
+          Blocks[Handoff].HasContextClear = (EntryClear == AllSlots);
+
+          if (ExitSpill != NoBlock) {
+            IREmit->LinkCodeBlocks(Blocks[ExitSpill].Node, Blocks[Handoff].Node);
+          } else {
+            Blocks[EntryB].Node->prepend(IR->GetListData(), Blocks[Handoff].Node);
+          }
         }
 
         ++PredCount[HeaderB];

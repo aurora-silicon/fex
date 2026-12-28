@@ -10,6 +10,8 @@ $end_info$
 
 #include <FEXCore/Utils/MathUtils.h>
 
+#include <bit>
+
 namespace FEXCore::CPU {
 
 #define DEF_UNOP(FEXOp, ARMOp, ScalarCase, NeedsAFP)                                                                                \
@@ -1315,9 +1317,21 @@ DEF_OP(VectorImm) {
   } else {
     if (!Op->Do64BitExpansion && ElementSize == IR::OpSize::i64Bit) {
       const uint64_t Val = static_cast<uint64_t>(Op->Immediate) << Op->ShiftAmount;
+      const uint32_t ByteShift = Val != 0 ? (static_cast<uint32_t>(std::countr_zero(Val)) & ~7U) : 0;
+      const uint64_t ByteVal = Val >> ByteShift;
       if (Val == 0 || (Op->Immediate == 0xFF && (Op->ShiftAmount & 7) == 0)) {
         // Pure-SIMD 64-bit MOVI encodes any value whose bytes are each 0x00 or 0xFF.
         movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), Val);
+      } else if (ByteVal <= 0xFF) {
+        // Pure-SIMD synthesis for any single-byte 64-bit constant: replicate the shifted byte
+        // into both 32-bit halves with MOVI.4S, then shift into the target 32-bit half with USHR/SHL.2D.
+        if (ByteShift < 32) {
+          movi(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), ByteVal, ByteShift);
+          ushr(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), Dst.Q(), 32);
+        } else {
+          movi(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), ByteVal, ByteShift - 32);
+          shl(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), Dst.Q(), 32);
+        }
       } else {
         // movi with 64bit element size doesn't do what we want here
         LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Val);

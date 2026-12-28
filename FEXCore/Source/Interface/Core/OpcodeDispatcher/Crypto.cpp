@@ -1917,6 +1917,21 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
     return false;
   };
 
+  auto IsCachedInAVXHigh = [this](Ref N) -> bool {
+    if (!N) {
+      return false;
+    }
+    uint64_t HighCached = RegCache.Cached >> AVXHigh0Index;
+    while (HighCached) {
+      const uint32_t k = static_cast<uint32_t>(std::countr_zero(HighCached));
+      HighCached &= HighCached - 1;
+      if (k < 16 && RegCache.Value[AVXHigh0Index + k] == N) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   auto SafeRemove = [this](Ref N) {
     if (GetWriteCursor() == N) {
       SetWriteCursor(UnwrapNode(N->Header.Previous));
@@ -1942,7 +1957,7 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
                                  StateLoadHdr->C<IR::IROp_LoadRegister>()->Reg == static_cast<uint32_t>(DestXMM);
 
     const Ref Prev = StateIsDestLoad ? RegCache.LastDef[FPR0Index + DestXMM] : nullptr;
-    if (Prev && Prev->GetUses() == 1 && !Prev->Header.Next.IsInvalid()) {
+    if (Prev && Prev->GetUses() == 1 && !Prev->Header.Next.IsInvalid() && !IsCachedInAVXHigh(Prev)) {
       const uint8_t DestPhysRaw = PhysicalRegister(RegClass::FPRFixed, DestXMM).Raw;
       // Locate the sole StoreRegister of Prev (in AVX128 mode, high-half ops or zero-vector
       // materialization may sit between Prev and FlushRegisterCachePerInst's StoreRegister).
@@ -1991,10 +2006,10 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
               SafeRemove(StoreNode);
               ClearRegCacheDefReferences(Prev);
               SafeRemove(Prev);
-              if (OldA != FreshA && OldA->GetUses() == 0) {
+              if (OldA != FreshA && OldA->GetUses() == 0 && !IsCachedInAVXHigh(OldA)) {
                 SafeRemove(OldA);
               }
-              if (OldB != FreshB && OldB != OldA && OldB->GetUses() == 0) {
+              if (OldB != FreshB && OldB != OldA && OldB->GetUses() == 0 && !IsCachedInAVXHigh(OldB)) {
                 SafeRemove(OldB);
               }
               return Result;
@@ -2015,7 +2030,7 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
                 Ref FreshPrevKey = RefreshFixedFPRLoad(OldPrevKey);
                 ReplaceNodeArgument(Prev, 1, Invalid());
                 Ref Result = EmitAESRoundIR(*this, Kind, State, EffectiveKey, FreshPrevKey);
-                if (OldPrevKey != FreshPrevKey && OldPrevKey->GetUses() == 0) {
+                if (OldPrevKey != FreshPrevKey && OldPrevKey->GetUses() == 0 && !IsCachedInAVXHigh(OldPrevKey)) {
                   SafeRemove(OldPrevKey);
                 }
                 return Result;
@@ -2045,8 +2060,8 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
       return nullptr;
     };
 
-    auto SafeRemoveDeadLoad = [this, &SafeRemove](Ref N) {
-      if (!N || N->GetUses() != 0) {
+    auto SafeRemoveDeadLoad = [this, &SafeRemove, &IsCachedInAVXHigh](Ref N) {
+      if (!N || N->GetUses() != 0 || IsCachedInAVXHigh(N)) {
         return;
       }
       const auto* NHdr = GetOpHeader(WrapNode(N));
@@ -2067,7 +2082,7 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
     //    when `PrevSrc` was the sole reader of DestXMM.
     if ((GetGuestVectorLength() == OpSize::i128Bit || IsVEX) && KeyPhysRaw != DestPhysRaw) {
       const Ref PrevDest = RegCache.LastDef[FPR0Index + DestXMM];
-      if (PrevDest && PrevDest != State && PrevDest != Key) {
+      if (PrevDest && PrevDest != State && PrevDest != Key && !IsCachedInAVXHigh(PrevDest)) {
         const auto* PrevDestHdr = GetOpHeader(WrapNode(PrevDest));
         if (PrevDestHdr->Size == OpSize::i128Bit && PrevDestHdr->Op == OP_VXOR && PrevDest->GetUses() == 1) {
           if (Ref PrevDestStore = FindSoleStore(PrevDest, DestPhysRaw)) {
@@ -2242,8 +2257,116 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
 
 Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int DestXMM) {
   const Ref EffectiveKey = IsVectorKnownZero(Key) ? Invalid() : Key;
+  const uint8_t InvalidPhysRaw = PhysicalRegister::Invalid().Raw;
 
-  if (DestXMM >= 0 && DestXMM < 16 && State != Key && State->GetUses() == 0) {
+  auto GetFixedFPRRaw = [this, InvalidPhysRaw](Ref Node) -> uint8_t {
+    if (Node == Invalid()) {
+      return InvalidPhysRaw;
+    }
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op == OP_LOADREGISTER) {
+      const auto* LoadOp = Hdr->C<IR::IROp_LoadRegister>();
+      if (LoadOp->Class == RegClass::FPR) {
+        return PhysicalRegister(RegClass::FPRFixed, LoadOp->Reg).Raw;
+      }
+    }
+    return InvalidPhysRaw;
+  };
+
+  auto IsPullableHighArg = [this](Ref Node) -> bool {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op != OP_LOADREGISTER) {
+      return true;
+    }
+    return Hdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR;
+  };
+
+  auto IsCachedInAVXHigh = [this](Ref N) -> bool {
+    if (!N) {
+      return false;
+    }
+    uint64_t HighCached = RegCache.Cached >> AVXHigh0Index;
+    while (HighCached) {
+      const uint32_t k = static_cast<uint32_t>(std::countr_zero(HighCached));
+      HighCached &= HighCached - 1;
+      if (k < 16 && RegCache.Value[AVXHigh0Index + k] == N) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto SafeRemove = [this](Ref N) {
+    if (GetWriteCursor() == N) {
+      SetWriteCursor(UnwrapNode(N->Header.Previous));
+    }
+    Remove(N);
+  };
+
+  auto SafeRemoveDeadFPRLoad = [this, &SafeRemove, &IsCachedInAVXHigh](Ref N) {
+    if (!N || N->GetUses() != 0 || IsCachedInAVXHigh(N)) {
+      return;
+    }
+    const auto* NHdr = GetOpHeader(WrapNode(N));
+    if (NHdr->Op == OP_LOADREGISTER && NHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
+      const uint32_t Reg = NHdr->C<IR::IROp_LoadRegister>()->Reg;
+      if (Reg < 16 && RegCache.Value[FPR0Index + Reg] == N) {
+        RegCache.Cached &= ~(1ull << (FPR0Index + Reg));
+        RegCache.Value[FPR0Index + Reg] = nullptr;
+      }
+      SafeRemove(N);
+    }
+  };
+
+  auto RefreshFixedFPRLoad = [this](Ref Node) -> Ref {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op == OP_LOADREGISTER) {
+      const auto* LoadOp = Hdr->C<IR::IROp_LoadRegister>();
+      if (LoadOp->Class == RegClass::FPR) {
+        return LoadXMMRegister(LoadOp->Reg);
+      }
+    }
+    return Node;
+  };
+
+  auto CanPullAcrossHigh = [this, InvalidPhysRaw](Ref StartNode, uint8_t PullPhys0, uint8_t PullPhys1) -> bool {
+    Ref Cursor = StartNode;
+    Ref End = GetWriteCursor();
+    for (uint32_t Steps = 0; Steps < 256; ++Steps) {
+      if (Cursor == End) {
+        return true;
+      }
+      if (Cursor->Header.Next.IsInvalid()) {
+        return false;
+      }
+      Cursor = UnwrapNode(Cursor->Header.Next);
+      const auto* Hdr = GetOpHeader(WrapNode(Cursor));
+      if (!IsNonFaultingCryptoOp(Hdr->Op)) {
+        return false;
+      }
+      if (Hdr->Op == OP_STOREREGISTER) {
+        if ((PullPhys0 != InvalidPhysRaw && Cursor->Reg == PullPhys0) || (PullPhys1 != InvalidPhysRaw && Cursor->Reg == PullPhys1)) {
+          return false;
+        }
+      }
+    }
+    return false;
+  };
+
+  // For OP_LOADREGISTER(FPR, R) arguments (e.g. vinserti128 broadcast keys), walk from the load node
+  // itself to verify R was not overwritten anywhere between the load and the current write cursor.
+  auto CanRefreshPullableArg = [&](Ref Arg) -> bool {
+    const uint8_t PhysRaw = GetFixedFPRRaw(Arg);
+    if (PhysRaw == InvalidPhysRaw) {
+      return true;
+    }
+    return CanPullAcrossHigh(Arg, PhysRaw, InvalidPhysRaw);
+  };
+
+  const bool HasValidDest = DestXMM >= 0 && DestXMM < 16;
+  const bool InPlace = HasValidDest && (RegCache.Cached & (1ull << (AVXHigh0Index + DestXMM))) && RegCache.Value[AVXHigh0Index + DestXMM] == State;
+
+  if (InPlace && State != Key && State->GetUses() == 0) {
     bool Aliased = false;
     for (int k = 0; k < 16; ++k) {
       if (k != DestXMM && (RegCache.Cached & (1ull << (AVXHigh0Index + k))) && RegCache.Value[AVXHigh0Index + k] == State) {
@@ -2253,67 +2376,145 @@ Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int
     }
 
     if (!Aliased) {
-      Ref Cursor = State;
-      Ref End = GetWriteCursor();
-      bool NonFaulting = false;
-      for (uint32_t Steps = 0; Steps < 256; ++Steps) {
-        if (Cursor == End) {
-          NonFaulting = true;
-          break;
-        }
-        if (Cursor->Header.Next.IsInvalid()) {
-          break;
-        }
-        Cursor = UnwrapNode(Cursor->Header.Next);
-        if (!IsNonFaultingCryptoOp(GetOpHeader(WrapNode(Cursor))->Op)) {
-          break;
-        }
-      }
-
-      if (NonFaulting) {
-        const auto* PrevHdr = GetOpHeader(WrapNode(State));
-        if (PrevHdr->Size == OpSize::i128Bit) {
-          if (PrevHdr->Op == OP_VXOR) {
-            const auto* XorOp = PrevHdr->C<IR::IROp_VXor>();
-            Ref OldA = UnwrapNode(XorOp->Vector1);
-            Ref OldB = UnwrapNode(XorOp->Vector2);
-            if (GetOpHeader(WrapNode(OldA))->Op != OP_LOADREGISTER && GetOpHeader(WrapNode(OldB))->Op != OP_LOADREGISTER) {
-              Ref Result = EmitAESRoundIR(*this, Kind, OldA, EffectiveKey, OldB);
-              ClearRegCacheDefReferences(State);
-              Remove(State);
+      const auto* PrevHdr = GetOpHeader(WrapNode(State));
+      if (PrevHdr->Size == OpSize::i128Bit) {
+        if (PrevHdr->Op == OP_VXOR) {
+          const auto* XorOp = PrevHdr->C<IR::IROp_VXor>();
+          Ref OldA = UnwrapNode(XorOp->Vector1);
+          Ref OldB = UnwrapNode(XorOp->Vector2);
+          if (IsPullableHighArg(OldA) && IsPullableHighArg(OldB) && CanPullAcrossHigh(State, InvalidPhysRaw, InvalidPhysRaw) &&
+              CanRefreshPullableArg(OldA) && CanRefreshPullableArg(OldB)) {
+            Ref FreshA = RefreshFixedFPRLoad(OldA);
+            Ref FreshB = RefreshFixedFPRLoad(OldB);
+            Ref Result = EmitAESRoundIR(*this, Kind, FreshA, EffectiveKey, FreshB);
+            RegCache.Cached &= ~(1ull << (AVXHigh0Index + DestXMM));
+            RegCache.Value[AVXHigh0Index + DestXMM] = nullptr;
+            ClearRegCacheDefReferences(State);
+            SafeRemove(State);
+            if (OldA != FreshA) {
+              SafeRemoveDeadFPRLoad(OldA);
+            }
+            if (OldB != FreshB && OldB != OldA) {
+              SafeRemoveDeadFPRLoad(OldB);
+            }
+            return Result;
+          }
+        } else if (PrevHdr->Op == OP_VAESENC || PrevHdr->Op == OP_VAESENCLAST || PrevHdr->Op == OP_VAESDEC || PrevHdr->Op == OP_VAESDECLAST) {
+          const OrderedNodeWrapper PrevKeyWrap = PrevHdr->Args[1];
+          if (!PrevKeyWrap.IsInvalid()) {
+            Ref OldPrevKey = UnwrapNode(PrevKeyWrap);
+            if (IsPullableHighArg(OldPrevKey) && CanPullAcrossHigh(State, InvalidPhysRaw, InvalidPhysRaw) && CanRefreshPullableArg(OldPrevKey)) {
+              Ref FreshPrevKey = RefreshFixedFPRLoad(OldPrevKey);
+              ReplaceNodeArgument(State, 1, Invalid());
+              Ref Result = EmitAESRoundIR(*this, Kind, State, EffectiveKey, FreshPrevKey);
+              if (OldPrevKey != FreshPrevKey) {
+                SafeRemoveDeadFPRLoad(OldPrevKey);
+              }
               return Result;
             }
-          } else if (PrevHdr->Op == OP_VAESENC || PrevHdr->Op == OP_VAESENCLAST || PrevHdr->Op == OP_VAESDEC || PrevHdr->Op == OP_VAESDECLAST) {
-            const OrderedNodeWrapper PrevKeyWrap = PrevHdr->Args[1];
-            if (!PrevKeyWrap.IsInvalid()) {
-              Ref OldPrevKey = UnwrapNode(PrevKeyWrap);
-              if (GetOpHeader(WrapNode(OldPrevKey))->Op != OP_LOADREGISTER) {
-                ReplaceNodeArgument(State, 1, Invalid());
-                return EmitAESRoundIR(*this, Kind, State, EffectiveKey, OldPrevKey);
+          }
+        }
+      }
+    }
+  } else {
+    // 256-bit ping-pong high-half cleanup: since this instruction overwrites DestXMM's upper half
+    // without reading it as State (and when Key doesn't reference it), clean up dead prior work:
+    // 1. Elide a dead prior `vpxor ymm_dest, ...` high half bypassed by the previous round, or
+    // 2. Retroactively fold a prior `vaes* ymm_dest` high half's trailing key XOR into `State`'s
+    //    zero PreXor when `State` is the sole user of `PrevDest`.
+    if (HasValidDest && (RegCache.Cached & (1ull << (AVXHigh0Index + DestXMM)))) {
+      Ref PrevDest = RegCache.Value[AVXHigh0Index + DestXMM];
+      if (PrevDest && PrevDest != State && PrevDest != Key) {
+        bool PrevAliased = false;
+        for (int k = 0; k < 16; ++k) {
+          if (k != DestXMM && (RegCache.Cached & (1ull << (AVXHigh0Index + k))) && RegCache.Value[AVXHigh0Index + k] == PrevDest) {
+            PrevAliased = true;
+            break;
+          }
+        }
+        if (!PrevAliased) {
+          const auto* PrevDestHdr = GetOpHeader(WrapNode(PrevDest));
+          if (PrevDestHdr->Size == OpSize::i128Bit && PrevDestHdr->Op == OP_VXOR && PrevDest->GetUses() == 0) {
+            if (CanPullAcrossHigh(PrevDest, InvalidPhysRaw, InvalidPhysRaw)) {
+              const auto* XorOp = PrevDestHdr->C<IR::IROp_VXor>();
+              Ref Arg0 = UnwrapNode(XorOp->Vector1);
+              Ref Arg1 = UnwrapNode(XorOp->Vector2);
+              RegCache.Cached &= ~(1ull << (AVXHigh0Index + DestXMM));
+              RegCache.Value[AVXHigh0Index + DestXMM] = nullptr;
+              ClearRegCacheDefReferences(PrevDest);
+              SafeRemove(PrevDest);
+              SafeRemoveDeadFPRLoad(Arg0);
+              if (Arg1 != Arg0) {
+                SafeRemoveDeadFPRLoad(Arg1);
+              }
+            }
+          } else if (PrevDestHdr->Size == OpSize::i128Bit &&
+                     (PrevDestHdr->Op == OP_VAESENC || PrevDestHdr->Op == OP_VAESENCLAST || PrevDestHdr->Op == OP_VAESDEC ||
+                      PrevDestHdr->Op == OP_VAESDECLAST) &&
+                     !PrevDestHdr->Args[1].IsInvalid() && PrevDest->GetUses() == 1) {
+            const auto* StateHdr = GetOpHeader(WrapNode(State));
+            if (StateHdr->Size == OpSize::i128Bit &&
+                (StateHdr->Op == OP_VAESENC || StateHdr->Op == OP_VAESENCLAST || StateHdr->Op == OP_VAESDEC || StateHdr->Op == OP_VAESDECLAST) &&
+                StateHdr->Args[0] == WrapNode(PrevDest) && !StateHdr->Args[2].IsInvalid() && IsVectorKnownZero(UnwrapNode(StateHdr->Args[2]))) {
+              Ref OldPrevKey = UnwrapNode(PrevDestHdr->Args[1]);
+              if (IsPullableHighArg(OldPrevKey)) {
+                const uint8_t PrevKeyPhys = GetFixedFPRRaw(OldPrevKey);
+                Ref Cursor = PrevDest;
+                Ref End = GetWriteCursor();
+                bool Safe = false;
+                bool SeenState = false;
+                for (uint32_t Steps = 0; Steps < 256; ++Steps) {
+                  if (Cursor == End) {
+                    Safe = SeenState;
+                    break;
+                  }
+                  if (Cursor->Header.Next.IsInvalid()) {
+                    break;
+                  }
+                  Cursor = UnwrapNode(Cursor->Header.Next);
+                  if (Cursor == State) {
+                    SeenState = true;
+                  }
+                  const auto* Hdr = GetOpHeader(WrapNode(Cursor));
+                  if (!IsNonFaultingCryptoOp(Hdr->Op)) {
+                    break;
+                  }
+                  if (!SeenState && PrevKeyPhys != InvalidPhysRaw && Hdr->Op == OP_STOREREGISTER && Cursor->Reg == PrevKeyPhys) {
+                    break;
+                  }
+                }
+                if (Safe) {
+                  ReplaceNodeArgument(PrevDest, 1, Invalid());
+                  ReplaceNodeArgument(State, 2, OldPrevKey);
+                }
               }
             }
           }
         }
       }
     }
-  } else if (State != Key && State->GetUses() == 0) {
+
     // Non-destructive high-half whitening bypass for 256-bit ping-pong VEX chains:
-    // if State is a single-slot OP_VXOR whose operands are pure virtual SSA values,
-    // read (OldA, OldB) directly into AESE/AESD without removing State so it remains
-    // valid if live, and becomes dead for DCE if the source YMM is later overwritten.
-    uint32_t AliasCount = 0;
-    for (int k = 0; k < 16; ++k) {
-      if ((RegCache.Cached & (1ull << (AVXHigh0Index + k))) && RegCache.Value[AVXHigh0Index + k] == State) {
-        ++AliasCount;
+    // if State is a single-slot OP_VXOR whose operands are safely pullable, read (OldA, OldB)
+    // directly into AESE/AESD without removing State so it remains valid if live, and becomes
+    // dead for subsequent overwrite cleanup or DCE.
+    if (State != Key && State->GetUses() == 0) {
+      uint32_t AliasCount = 0;
+      for (int k = 0; k < 16; ++k) {
+        if ((RegCache.Cached & (1ull << (AVXHigh0Index + k))) && RegCache.Value[AVXHigh0Index + k] == State) {
+          ++AliasCount;
+        }
       }
-    }
-    const auto* PrevHdr = GetOpHeader(WrapNode(State));
-    if (AliasCount <= 1 && PrevHdr->Op == OP_VXOR && PrevHdr->Size == OpSize::i128Bit) {
-      const auto* XorOp = PrevHdr->C<IR::IROp_VXor>();
-      Ref OldA = UnwrapNode(XorOp->Vector1);
-      Ref OldB = UnwrapNode(XorOp->Vector2);
-      if (GetOpHeader(WrapNode(OldA))->Op != OP_LOADREGISTER && GetOpHeader(WrapNode(OldB))->Op != OP_LOADREGISTER) {
-        return EmitAESRoundIR(*this, Kind, OldA, EffectiveKey, OldB);
+      const auto* PrevHdr = GetOpHeader(WrapNode(State));
+      if (AliasCount <= 1 && PrevHdr->Op == OP_VXOR && PrevHdr->Size == OpSize::i128Bit) {
+        const auto* XorOp = PrevHdr->C<IR::IROp_VXor>();
+        Ref OldA = UnwrapNode(XorOp->Vector1);
+        Ref OldB = UnwrapNode(XorOp->Vector2);
+        if (IsPullableHighArg(OldA) && IsPullableHighArg(OldB) && CanRefreshPullableArg(OldA) && CanRefreshPullableArg(OldB)) {
+          Ref FreshA = RefreshFixedFPRLoad(OldA);
+          Ref FreshB = RefreshFixedFPRLoad(OldB);
+          return EmitAESRoundIR(*this, Kind, FreshA, EffectiveKey, FreshB);
+        }
       }
     }
   }
@@ -2655,23 +2856,25 @@ Ref OpDispatchBuilder::EmitPCLMUL128(Ref Src1, Ref Src2, uint8_t Selector, int32
             Candidate = ExtrOp->VectorLower;
           }
         }
-      } else if (WantHighLane && Hdr->Op == OP_VZIP && Hdr->ElementSize == OpSize::i64Bit) {
-        Candidate = Hdr->C<IR::IROp_VZip>()->VectorUpper;
-      } else if (!WantHighLane && Hdr->Op == OP_VZIP2 && Hdr->ElementSize == OpSize::i64Bit) {
-        Candidate = Hdr->C<IR::IROp_VZip2>()->VectorLower;
+      } else if (WantHighLane && (Hdr->Op == OP_VZIP || Hdr->Op == OP_VTRN || Hdr->Op == OP_VUNZIP) && Hdr->ElementSize == OpSize::i64Bit) {
+        Candidate = Hdr->Args[1];
+      } else if (!WantHighLane && (Hdr->Op == OP_VZIP2 || Hdr->Op == OP_VTRN2 || Hdr->Op == OP_VUNZIP2) && Hdr->ElementSize == OpSize::i64Bit) {
+        Candidate = Hdr->Args[0];
       } else if (Hdr->Op == OP_VINSELEMENT && Hdr->ElementSize == OpSize::i64Bit) {
         const auto* InsOp = Hdr->C<IR::IROp_VInsElement>();
         if ((WantHighLane && InsOp->DestIdx == 1 && InsOp->SrcIdx == 0) || (!WantHighLane && InsOp->DestIdx == 0 && InsOp->SrcIdx == 1)) {
           Candidate = InsOp->SrcVector;
         }
-      } else if (!WantHighLane && Hdr->Op == OP_VTBL1) {
+      } else if (Hdr->Op == OP_VTBL1) {
         const auto* TblOp = Hdr->C<IR::IROp_VTBL1>();
         const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
         if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
           const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
-          if (ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD && (ConstOp->Index % 16U) == 0 &&
-              ((ConstOp->Index / 16U) & 0x0FU) == 0x0EU) {
-            Candidate = TblOp->VectorTable;
+          if (ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD && (ConstOp->Index % 16U) == 0) {
+            const uint32_t PshufdImm = ConstOp->Index / 16U;
+            if ((!WantHighLane && (PshufdImm & 0x0FU) == 0x0EU) || (WantHighLane && (PshufdImm & 0xF0U) == 0x40U)) {
+              Candidate = TblOp->VectorTable;
+            }
           }
         }
       }

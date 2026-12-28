@@ -756,6 +756,20 @@ void OpDispatchBuilder::AVX128_VectorBinaryPartsImpl(OpcodeArgs,
                                                      std::function<Ref(Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index)> Helper) {
   const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
 
+  if (!Is128Bit && Op->Src[0].IsGPR() && Op->Src[1].IsGPR()) {
+    auto HasSameHalves = [this](const X86Tables::DecodedOperand& Operand) -> bool {
+      const uint32_t XMM = Operand.Data.GPR.GPR - X86State::REG_XMM_0;
+      return HasSameCachedYMMHalves(RegCache, this, FPR0Index + XMM, AVXHigh0Index + XMM, XMM);
+    };
+    if (HasSameHalves(Op->Src[0]) && HasSameHalves(Op->Src[1])) {
+      Ref Src1Low = AVX128_LoadXMMRegister(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0, false);
+      Ref Src2Low = AVX128_LoadXMMRegister(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0, false);
+      Ref Result_Low = Helper(Src1Low, Src2Low, VectorOperandIndex(Op->Src[0]), VectorOperandIndex(Op->Src[1]));
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = Result_Low});
+      return;
+    }
+  }
+
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   RefPair Result {};
@@ -773,6 +787,20 @@ void OpDispatchBuilder::AVX128_VectorBinaryPartsImpl(OpcodeArgs,
 void OpDispatchBuilder::AVX128_VectorTrinaryImpl(OpcodeArgs, IR::OpSize SrcSize, IR::OpSize ElementSize, Ref Src3,
                                                  std::function<Ref(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src3)> Helper) {
   const auto Is128Bit = SrcSize == OpSize::i128Bit;
+
+  if (!Is128Bit && Op->Src[0].IsGPR() && Op->Src[1].IsGPR()) {
+    auto HasSameHalves = [this](const X86Tables::DecodedOperand& Operand) -> bool {
+      const uint32_t XMM = Operand.Data.GPR.GPR - X86State::REG_XMM_0;
+      return HasSameCachedYMMHalves(RegCache, this, FPR0Index + XMM, AVXHigh0Index + XMM, XMM);
+    };
+    if (HasSameHalves(Op->Src[0]) && HasSameHalves(Op->Src[1])) {
+      Ref Src1Low = AVX128_LoadXMMRegister(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0, false);
+      Ref Src2Low = AVX128_LoadXMMRegister(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0, false);
+      Ref Result_Low = Helper(ElementSize, Src1Low, Src2Low, Src3);
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = Result_Low});
+      return;
+    }
+  }
 
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
@@ -1661,13 +1689,28 @@ void OpDispatchBuilder::AVX128_VANDN(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VPACKSS(OpcodeArgs, IR::OpSize ElementSize) {
-  AVX128_VectorBinaryImpl(Op, OpSizeFromSrc(Op), ElementSize, [this](IR::OpSize _ElementSize, Ref Src1, Ref Src2) {
+  AVX128_VectorBinaryImpl(Op, OpSizeFromSrc(Op), ElementSize, [this](IR::OpSize _ElementSize, Ref Src1, Ref Src2) -> Ref {
+    if (IsVectorKnownZero(Src1) && IsVectorKnownZero(Src2)) {
+      return LoadZeroVector(OpSize::i128Bit);
+    }
+    if (GetCanonicalMaskWidth(Src1) >= _ElementSize && GetCanonicalMaskWidth(Src2) >= _ElementSize) {
+      // Signed narrowing preserves 0 and -1. Take the low half of each lane in one instruction.
+      return _VUnZip(OpSize::i128Bit, _ElementSize >> 1, Src1, Src2);
+    }
+    if (IsVectorKnownZero(Src2)) {
+      // SQXTN clears the upper 64 bits.
+      return _VSQXTN(OpSize::i128Bit, _ElementSize, Src1);
+    }
     return _VSQXTNPair(OpSize::i128Bit, _ElementSize, Src1, Src2);
   });
 }
 
 void OpDispatchBuilder::AVX128_VPACKUS(OpcodeArgs, IR::OpSize ElementSize) {
-  AVX128_VectorBinaryImpl(Op, OpSizeFromSrc(Op), ElementSize, [this](IR::OpSize _ElementSize, Ref Src1, Ref Src2) {
+  AVX128_VectorBinaryImpl(Op, OpSizeFromSrc(Op), ElementSize, [this](IR::OpSize _ElementSize, Ref Src1, Ref Src2) -> Ref {
+    if (GetCanonicalMaskWidth(Src2) >= _ElementSize) {
+      // Signed 0 and -1 both saturate to unsigned zero. SQXTUN clears the upper 64 bits.
+      return GetCanonicalMaskWidth(Src1) >= _ElementSize ? LoadZeroVector(OpSize::i128Bit) : _VSQXTUN(OpSize::i128Bit, _ElementSize, Src1);
+    }
     return _VSQXTUNPair(OpSize::i128Bit, _ElementSize, Src1, Src2);
   });
 }
@@ -2602,15 +2645,58 @@ void OpDispatchBuilder::AVX128_VPMULL(OpcodeArgs, IR::OpSize ElementSize, bool S
   }
 
   const bool SelfOp = Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR;
-  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, true);
-  // Pack all four even 32-bit lanes across both 128-bit halves with one UZP1 per distinct operand,
-  // then compute both 64-bit product halves via {U,S}MULL and {U,S}MULL2.
-  Ref EvenSrc1 = _VUnZip(OpSize::i128Bit, ElementSize, Src1.Low, Src1.High);
-  Ref EvenSrc2 = EvenSrc1;
-  if (!SelfOp) {
-    auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, true);
-    EvenSrc2 = _VUnZip(OpSize::i128Bit, ElementSize, Src2.Low, Src2.High);
+  auto HasSameHalves = [this](const X86Tables::DecodedOperand& Operand) -> bool {
+    if (!Operand.IsGPR()) {
+      return false;
+    }
+    const uint32_t XMM = Operand.Data.GPR.GPR - X86State::REG_XMM_0;
+    return HasSameCachedYMMHalves(RegCache, this, FPR0Index + XMM, AVXHigh0Index + XMM, XMM);
+  };
+  const bool Src1Same = HasSameHalves(Op->Src[0]);
+  const bool Src2Same = HasSameHalves(Op->Src[1]);
+
+  if (Src1Same && Src2Same) {
+    Ref Src1Low = AVX128_LoadXMMRegister(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0, false);
+    Ref Src2Low = SelfOp ? Src1Low : AVX128_LoadXMMRegister(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0, false);
+    Ref Result_Low = PMULLOpImpl(OpSize::i128Bit, ElementSize, Signed, Src1Low, Src2Low);
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = Result_Low});
+    return;
   }
+
+  auto IsUniform32 = [this](Ref V) -> bool {
+    if (!V) {
+      return false;
+    }
+    if (IsVectorKnownZero(V) || IsVectorKnownAllOnes(V)) {
+      return true;
+    }
+    const auto* Hdr = GetOpHeader(WrapNode(V));
+    if (Hdr->Size != OpSize::i128Bit) {
+      return false;
+    }
+    if (Hdr->Op == OP_VDUPELEMENT || Hdr->Op == OP_VDUPFROMGPR || Hdr->Op == OP_VECTORIMM || Hdr->Op == OP_VBROADCASTFROMMEM) {
+      return Hdr->ElementSize <= OpSize::i32Bit;
+    }
+    return false;
+  };
+
+  auto LoadEvenSrc = [&](const X86Tables::DecodedOperand& Operand, bool SameHalves) -> Ref {
+    if (SameHalves) {
+      const uint32_t XMM = Operand.Data.GPR.GPR - X86State::REG_XMM_0;
+      const Ref HighVal = RegCache.Value[AVXHigh0Index + XMM];
+      const Ref LowDef = RegCache.LastDef[FPR0Index + XMM];
+      const bool Uniform = IsUniform32(HighVal) || IsUniform32(LowDef);
+      Ref Low = AVX128_LoadXMMRegister(XMM, false);
+      return Uniform ? Low : _VUnZip(OpSize::i128Bit, ElementSize, Low, Low);
+    }
+    auto Src = AVX128_LoadSource_WithOpSize(Op, Operand, Op->Flags, true);
+    return _VUnZip(OpSize::i128Bit, ElementSize, Src.Low, Src.High);
+  };
+
+  // Pack all four even 32-bit lanes across both 128-bit halves with one UZP1 per distinct operand
+  // (or reuse a uniform 32-bit broadcast directly), then compute both 64-bit product halves via {U,S}MULL and {U,S}MULL2.
+  Ref EvenSrc1 = LoadEvenSrc(Op->Src[0], Src1Same);
+  Ref EvenSrc2 = SelfOp ? EvenSrc1 : LoadEvenSrc(Op->Src[1], Src2Same);
 
   RefPair Result {};
   if (Signed) {
@@ -2926,20 +3012,40 @@ void OpDispatchBuilder::AVX128_VEXTRACT128(OpcodeArgs) {
 
 void OpDispatchBuilder::AVX128_VAESImc(OpcodeArgs) {
   ///< 128-bit only.
-  AVX128_VectorUnaryImpl(Op, OpSize::i128Bit, OpSize::i128Bit, [this](IR::OpSize, Ref Src) { return _VAESImc(Src); });
+  AVX128_VectorUnaryImpl(Op, OpSize::i128Bit, OpSize::i128Bit,
+                         [this](IR::OpSize, Ref Src) { return IsVectorKnownZero(Src) ? LoadZeroVector(OpSize::i128Bit) : _VAESImc(Src); });
 }
 
 void OpDispatchBuilder::AVX128_VAESEnc(OpcodeArgs) {
   const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
-  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
-  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                         static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
                         -1;
   const int SrcXMM = (Op->Src[0].IsGPR() && Op->Src[0].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[0].Data.GPR.GPR <= X86State::REG_XMM_15) ?
                        static_cast<int>(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0) :
                        -1;
-  const int HighDestXMM = (DestXMM >= 0 && DestXMM == SrcXMM && Op->Src[1].IsGPR()) ? DestXMM : -1;
+  const int KeyXMM = (Op->Src[1].IsGPR() && Op->Src[1].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[1].Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                       static_cast<int>(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0) :
+                       -1;
+  const bool SameHalves = !Is128Bit && SrcXMM >= 0 && KeyXMM >= 0 &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + SrcXMM, AVXHigh0Index + SrcXMM, SrcXMM) &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + KeyXMM, AVXHigh0Index + KeyXMM, KeyXMM);
+  if (SameHalves) {
+    Ref Src1Low = AVX128_LoadXMMRegister(SrcXMM, false);
+    Ref Src2Low = SrcXMM == KeyXMM ? Src1Low : AVX128_LoadXMMRegister(KeyXMM, false);
+    if (DestXMM >= 0) {
+      // DestXMM's high half is unconditionally overwritten below, so clear its cached ref first to
+      // let EmitFusedAESRound elide an in-place same-halves producer when unaliased elsewhere.
+      RegCache.Cached &= ~(1ull << (AVXHigh0Index + DestXMM));
+      RegCache.Value[AVXHigh0Index + DestXMM] = nullptr;
+    }
+    Ref Low = EmitFusedAESRound(OP_VAESENC, Src1Low, Src2Low, DestXMM, true, SrcXMM);
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Low, .High = Low});
+    return;
+  }
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int HighDestXMM = (DestXMM >= 0 && Op->Src[1].IsGPR()) ? DestXMM : -1;
   RefPair Result {};
   Result.Low = EmitFusedAESRound(OP_VAESENC, Src1.Low, Src2.Low, DestXMM, true, SrcXMM);
   if (Is128Bit) {
@@ -2952,15 +3058,32 @@ void OpDispatchBuilder::AVX128_VAESEnc(OpcodeArgs) {
 
 void OpDispatchBuilder::AVX128_VAESEncLast(OpcodeArgs) {
   const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
-  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
-  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                         static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
                         -1;
   const int SrcXMM = (Op->Src[0].IsGPR() && Op->Src[0].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[0].Data.GPR.GPR <= X86State::REG_XMM_15) ?
                        static_cast<int>(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0) :
                        -1;
-  const int HighDestXMM = (DestXMM >= 0 && DestXMM == SrcXMM && Op->Src[1].IsGPR()) ? DestXMM : -1;
+  const int KeyXMM = (Op->Src[1].IsGPR() && Op->Src[1].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[1].Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                       static_cast<int>(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0) :
+                       -1;
+  const bool SameHalves = !Is128Bit && SrcXMM >= 0 && KeyXMM >= 0 &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + SrcXMM, AVXHigh0Index + SrcXMM, SrcXMM) &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + KeyXMM, AVXHigh0Index + KeyXMM, KeyXMM);
+  if (SameHalves) {
+    Ref Src1Low = AVX128_LoadXMMRegister(SrcXMM, false);
+    Ref Src2Low = SrcXMM == KeyXMM ? Src1Low : AVX128_LoadXMMRegister(KeyXMM, false);
+    if (DestXMM >= 0) {
+      RegCache.Cached &= ~(1ull << (AVXHigh0Index + DestXMM));
+      RegCache.Value[AVXHigh0Index + DestXMM] = nullptr;
+    }
+    Ref Low = EmitFusedAESRound(OP_VAESENCLAST, Src1Low, Src2Low, DestXMM, true, SrcXMM);
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Low, .High = Low});
+    return;
+  }
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int HighDestXMM = (DestXMM >= 0 && Op->Src[1].IsGPR()) ? DestXMM : -1;
   RefPair Result {};
   Result.Low = EmitFusedAESRound(OP_VAESENCLAST, Src1.Low, Src2.Low, DestXMM, true, SrcXMM);
   if (Is128Bit) {
@@ -2973,15 +3096,32 @@ void OpDispatchBuilder::AVX128_VAESEncLast(OpcodeArgs) {
 
 void OpDispatchBuilder::AVX128_VAESDec(OpcodeArgs) {
   const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
-  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
-  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                         static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
                         -1;
   const int SrcXMM = (Op->Src[0].IsGPR() && Op->Src[0].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[0].Data.GPR.GPR <= X86State::REG_XMM_15) ?
                        static_cast<int>(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0) :
                        -1;
-  const int HighDestXMM = (DestXMM >= 0 && DestXMM == SrcXMM && Op->Src[1].IsGPR()) ? DestXMM : -1;
+  const int KeyXMM = (Op->Src[1].IsGPR() && Op->Src[1].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[1].Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                       static_cast<int>(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0) :
+                       -1;
+  const bool SameHalves = !Is128Bit && SrcXMM >= 0 && KeyXMM >= 0 &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + SrcXMM, AVXHigh0Index + SrcXMM, SrcXMM) &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + KeyXMM, AVXHigh0Index + KeyXMM, KeyXMM);
+  if (SameHalves) {
+    Ref Src1Low = AVX128_LoadXMMRegister(SrcXMM, false);
+    Ref Src2Low = SrcXMM == KeyXMM ? Src1Low : AVX128_LoadXMMRegister(KeyXMM, false);
+    if (DestXMM >= 0) {
+      RegCache.Cached &= ~(1ull << (AVXHigh0Index + DestXMM));
+      RegCache.Value[AVXHigh0Index + DestXMM] = nullptr;
+    }
+    Ref Low = EmitFusedAESRound(OP_VAESDEC, Src1Low, Src2Low, DestXMM, true, SrcXMM);
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Low, .High = Low});
+    return;
+  }
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int HighDestXMM = (DestXMM >= 0 && Op->Src[1].IsGPR()) ? DestXMM : -1;
   RefPair Result {};
   Result.Low = EmitFusedAESRound(OP_VAESDEC, Src1.Low, Src2.Low, DestXMM, true, SrcXMM);
   if (Is128Bit) {
@@ -2994,15 +3134,32 @@ void OpDispatchBuilder::AVX128_VAESDec(OpcodeArgs) {
 
 void OpDispatchBuilder::AVX128_VAESDecLast(OpcodeArgs) {
   const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
-  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
-  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                         static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
                         -1;
   const int SrcXMM = (Op->Src[0].IsGPR() && Op->Src[0].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[0].Data.GPR.GPR <= X86State::REG_XMM_15) ?
                        static_cast<int>(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0) :
                        -1;
-  const int HighDestXMM = (DestXMM >= 0 && DestXMM == SrcXMM && Op->Src[1].IsGPR()) ? DestXMM : -1;
+  const int KeyXMM = (Op->Src[1].IsGPR() && Op->Src[1].Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Src[1].Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                       static_cast<int>(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0) :
+                       -1;
+  const bool SameHalves = !Is128Bit && SrcXMM >= 0 && KeyXMM >= 0 &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + SrcXMM, AVXHigh0Index + SrcXMM, SrcXMM) &&
+                          HasSameCachedYMMHalves(RegCache, this, FPR0Index + KeyXMM, AVXHigh0Index + KeyXMM, KeyXMM);
+  if (SameHalves) {
+    Ref Src1Low = AVX128_LoadXMMRegister(SrcXMM, false);
+    Ref Src2Low = SrcXMM == KeyXMM ? Src1Low : AVX128_LoadXMMRegister(KeyXMM, false);
+    if (DestXMM >= 0) {
+      RegCache.Cached &= ~(1ull << (AVXHigh0Index + DestXMM));
+      RegCache.Value[AVXHigh0Index + DestXMM] = nullptr;
+    }
+    Ref Low = EmitFusedAESRound(OP_VAESDECLAST, Src1Low, Src2Low, DestXMM, true, SrcXMM);
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Low, .High = Low});
+    return;
+  }
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int HighDestXMM = (DestXMM >= 0 && Op->Src[1].IsGPR()) ? DestXMM : -1;
   RefPair Result {};
   Result.Low = EmitFusedAESRound(OP_VAESDECLAST, Src1.Low, Src2.Low, DestXMM, true, SrcXMM);
   if (Is128Bit) {
@@ -3016,21 +3173,23 @@ void OpDispatchBuilder::AVX128_VAESDecLast(OpcodeArgs) {
 void OpDispatchBuilder::AVX128_VAESKeyGenAssist(OpcodeArgs) {
   ///< 128-bit only.
   const uint64_t RCON = Op->Src[1].Literal();
-  auto ZeroRegister = LoadZeroVector(OpSize::i128Bit);
-  auto KeyGenSwizzle = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_AESKEYGENASSIST_SWIZZLE);
-
-  struct {
-    Ref ZeroRegister;
-    Ref KeyGenSwizzle;
-    uint64_t RCON;
-  } Capture {
-    .ZeroRegister = ZeroRegister,
-    .KeyGenSwizzle = KeyGenSwizzle,
-    .RCON = RCON,
-  };
-
-  AVX128_VectorUnaryImpl(Op, OpSize::i128Bit, OpSize::i128Bit, [this, &Capture](IR::OpSize, Ref Src) {
-    return _VAESKeyGenAssist(Src, Capture.KeyGenSwizzle, Capture.ZeroRegister, Capture.RCON);
+  AVX128_VectorUnaryImpl(Op, OpSize::i128Bit, OpSize::i128Bit, [this, RCON](IR::OpSize, Ref Src) -> Ref {
+    if (IsVectorKnownZero(Src)) {
+      // SubWord(0) is uniform, so RotWord and the lane shuffle are identities.
+      Ref SubWord = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0x63);
+      if (!RCON) {
+        return SubWord;
+      }
+      if (RCON == 0xFF) {
+        Ref RoundConstant = _VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0xFF, 32);
+        return _VXor(OpSize::i128Bit, SubWord, RoundConstant);
+      }
+      Ref RoundConstant = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, RCON);
+      return _VXor(OpSize::i128Bit, SubWord, _VShlI(OpSize::i128Bit, OpSize::i64Bit, RoundConstant, 32));
+    }
+    auto ZeroRegister = LoadZeroVector(OpSize::i128Bit);
+    auto KeyGenSwizzle = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_AESKEYGENASSIST_SWIZZLE);
+    return _VAESKeyGenAssist(Src, KeyGenSwizzle, ZeroRegister, RCON);
   });
 }
 
@@ -4566,9 +4725,43 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
                                             const X86Tables::DecodedOperand& MaskOp, const X86Tables::DecodedOperand& DataOp) {
   const auto Is128Bit = DstSize == OpSize::i128Bit;
 
-  const auto Mask = AVX128_LoadSource_WithOpSize(Op, MaskOp, Op->Flags, !Is128Bit);
-  const bool SkipLow = IsVectorKnownZero(Mask.Low);
-  const bool SkipHigh = Is128Bit || IsVectorKnownZero(Mask.High);
+  bool SkipLow = false;
+  bool SkipHigh = Is128Bit;
+  bool AllOnesLow = false;
+  bool AllOnesHigh = false;
+  if (MaskOp.IsGPR()) {
+    const uint32_t MaskXMM = MaskOp.Data.GPR.GPR - X86State::REG_XMM_0;
+    const bool HighCached = !Is128Bit && ((RegCache.Cached >> (AVXHigh0Index + MaskXMM)) & 1ULL) != 0;
+    SkipLow = ((RegCache.VectorZeroValid >> MaskXMM) & 1U) != 0;
+    SkipHigh = Is128Bit || ((RegCache.VectorZeroValid >> (16U + MaskXMM)) & 1U) != 0;
+    AllOnesLow = ((RegCache.VectorAllOnesValid >> MaskXMM) & 1U) != 0;
+    AllOnesHigh = HighCached && ((RegCache.VectorAllOnesValid >> (16U + MaskXMM)) & 1U) != 0;
+  }
+
+  RefPair Mask {};
+  const bool NeedMaskLow = !SkipLow && !AllOnesLow;
+  const bool NeedMaskHigh = !SkipHigh && !AllOnesHigh;
+  if (NeedMaskLow || NeedMaskHigh) {
+    if (MaskOp.IsGPR()) {
+      const uint32_t MaskXMM = MaskOp.Data.GPR.GPR - X86State::REG_XMM_0;
+      if (NeedMaskLow) {
+        Mask.Low = AVX128_LoadXMMRegister(MaskXMM, false);
+        SkipLow = IsVectorKnownZero(Mask.Low);
+        AllOnesLow = !SkipLow && IsVectorKnownAllOnes(Mask.Low);
+      }
+      if (NeedMaskHigh) {
+        Mask.High = AVX128_LoadXMMRegister(MaskXMM, true);
+        SkipHigh = IsVectorKnownZero(Mask.High);
+        AllOnesHigh = !SkipHigh && IsVectorKnownAllOnes(Mask.High);
+      }
+    } else {
+      Mask = AVX128_LoadSource_WithOpSize(Op, MaskOp, Op->Flags, !Is128Bit);
+      SkipLow = IsVectorKnownZero(Mask.Low);
+      AllOnesLow = !SkipLow && IsVectorKnownAllOnes(Mask.Low);
+      SkipHigh = Is128Bit || IsVectorKnownZero(Mask.High);
+      AllOnesHigh = !SkipHigh && IsVectorKnownAllOnes(Mask.High);
+    }
+  }
 
   // A masked-off lane must never touch memory. An XMM write to the mask,
   // for example, disables the entire high half of a subsequent YMM access.
@@ -4580,31 +4773,114 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
     return;
   }
 
-  auto Address = MakeSegmentAddress(Op, IsStore ? Op->Dest : DataOp, GetGPROpSize());
-  const bool UsePair = !SkipLow && !SkipHigh && !CTX->HostFeatures.SupportsSVE();
-  if (IsStore) {
-    auto Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !SkipHigh);
-    if (UsePair) {
-      _VStoreVectorMaskedPair(OpSize::i128Bit, ElementSize, Mask.Low, Mask.High, Data.Low, Data.High, Address);
+  // When every active half has an all-ones mask, lower directly to unmasked vector load/store
+  // (single ldr/str or ldp/stp without masked runtime branches).
+  if (AllOnesLow && (Is128Bit || AllOnesHigh)) {
+    if (IsStore) {
+      auto Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !Is128Bit);
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, Data);
     } else {
+      auto Result = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !Is128Bit);
+      if (Is128Bit) {
+        Result.High = LoadZeroVector(OpSize::i128Bit);
+      }
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
+    }
+    return;
+  }
+
+  if ((AllOnesLow && SkipHigh) || (SkipLow && AllOnesHigh)) {
+    AddressMode A = DecodeAddress(Op, IsStore ? Op->Dest : DataOp, MemoryAccessType::DEFAULT, !IsStore);
+    if (SkipLow) {
+      A.Offset += 16;
+    }
+    if (IsStore) {
+      Ref HalfData {};
+      if (DataOp.IsGPR()) {
+        HalfData = AVX128_LoadXMMRegister(DataOp.Data.GPR.GPR - X86State::REG_XMM_0, SkipLow);
+      } else {
+        auto Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, SkipLow);
+        HalfData = SkipLow ? Data.High : Data.Low;
+      }
+      _StoreMemFPRAutoTSO(OpSize::i128Bit, A, HalfData, OpSize::i8Bit);
+    } else {
+      Ref Loaded = _LoadMemFPRAutoTSO(OpSize::i128Bit, A, OpSize::i8Bit);
+      // Materialize zero only after the potentially faulting load.
+      Ref Zero = LoadZeroVector(OpSize::i128Bit);
+      RefPair Result = SkipLow ? RefPair {.Low = Zero, .High = Loaded} : RefPair {.Low = Loaded, .High = Zero};
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
+    }
+    return;
+  }
+
+  const bool DynamicLow = !SkipLow && !AllOnesLow;
+  const bool DynamicHigh = !SkipHigh && !AllOnesHigh;
+  const bool UsePair = DynamicLow && DynamicHigh && !CTX->HostFeatures.SupportsSVE();
+
+  if (IsStore) {
+    RefPair Data {};
+    if (DataOp.IsGPR()) {
+      const uint32_t DataXMM = DataOp.Data.GPR.GPR - X86State::REG_XMM_0;
       if (!SkipLow) {
-        _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Data.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
+        Data.Low = AVX128_LoadXMMRegister(DataXMM, false);
       }
       if (!SkipHigh) {
-        _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Data.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+        Data.High = AVX128_LoadXMMRegister(DataXMM, true);
+      }
+    } else {
+      Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !SkipHigh);
+    }
+    if (UsePair) {
+      auto Address = MakeSegmentAddress(Op, Op->Dest, GetGPROpSize());
+      _VStoreVectorMaskedPair(OpSize::i128Bit, ElementSize, Mask.Low, Mask.High, Data.Low, Data.High, Address);
+    } else {
+      Ref Address {};
+      auto GetAddress = [&]() {
+        if (!Address) {
+          Address = MakeSegmentAddress(Op, Op->Dest, GetGPROpSize());
+        }
+        return Address;
+      };
+      if (AllOnesLow) {
+        AddressMode A = DecodeAddress(Op, Op->Dest, MemoryAccessType::DEFAULT, false);
+        _StoreMemFPRAutoTSO(OpSize::i128Bit, A, Data.Low, OpSize::i8Bit);
+      } else if (DynamicLow) {
+        _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Data.Low, GetAddress(), Invalid(), MemOffsetType::SXTX, 1);
+      }
+      if (AllOnesHigh) {
+        AddressMode A = DecodeAddress(Op, Op->Dest, MemoryAccessType::DEFAULT, false);
+        A.Offset += 16;
+        _StoreMemFPRAutoTSO(OpSize::i128Bit, A, Data.High, OpSize::i8Bit);
+      } else if (DynamicHigh) {
+        _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Data.High, GetAddress(), _InlineConstant(16), MemOffsetType::SXTX, 1);
       }
     }
   } else {
     RefPair Result {};
     if (UsePair) {
+      auto Address = MakeSegmentAddress(Op, DataOp, GetGPROpSize());
       Result = AllocatePair(RegClass::FPR, OpSize::i128Bit);
       _VLoadVectorMaskedPair(OpSize::i128Bit, ElementSize, Mask.Low, Mask.High, Address, Result.Low, Result.High);
     } else {
-      if (!SkipLow) {
-        Result.Low = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
+      Ref Address {};
+      auto GetAddress = [&]() {
+        if (!Address) {
+          Address = MakeSegmentAddress(Op, DataOp, GetGPROpSize());
+        }
+        return Address;
+      };
+      if (AllOnesLow) {
+        AddressMode A = DecodeAddress(Op, DataOp, MemoryAccessType::DEFAULT, true);
+        Result.Low = _LoadMemFPRAutoTSO(OpSize::i128Bit, A, OpSize::i8Bit);
+      } else if (DynamicLow) {
+        Result.Low = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, GetAddress(), Invalid(), MemOffsetType::SXTX, 1);
       }
-      if (!SkipHigh) {
-        Result.High = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+      if (AllOnesHigh) {
+        AddressMode A = DecodeAddress(Op, DataOp, MemoryAccessType::DEFAULT, true);
+        A.Offset += 16;
+        Result.High = _LoadMemFPRAutoTSO(OpSize::i128Bit, A, OpSize::i8Bit);
+      } else if (DynamicHigh) {
+        Result.High = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, GetAddress(), _InlineConstant(16), MemOffsetType::SXTX, 1);
       }
       // Materialize zero only after the last potentially faulting load.
       if (SkipLow) {
@@ -4839,13 +5115,49 @@ void OpDispatchBuilder::AVX128_VPERM2(OpcodeArgs) {
   const auto Selector = Op->Src[2].Literal();
   const bool LowActive = (Selector & 0b00001000) == 0;
   const bool HighActive = (Selector & 0b10000000) == 0;
-  const uint8_t LowSel = Selector & 0b11;
-  const uint8_t HighSel = (Selector >> 4) & 0b11;
+  uint8_t LowSel = Selector & 0b11;
+  uint8_t HighSel = (Selector >> 4) & 0b11;
+
+  auto HasSameHalves = [this](const X86Tables::DecodedOperand& Operand) -> bool {
+    if (!Operand.IsGPR()) {
+      return false;
+    }
+    const uint32_t XMM = Operand.Data.GPR.GPR - X86State::REG_XMM_0;
+    return HasSameCachedYMMHalves(RegCache, this, FPR0Index + XMM, AVXHigh0Index + XMM, XMM);
+  };
+  const bool Src1Same = HasSameHalves(Op->Src[0]);
+  const bool Src2Same = HasSameHalves(Op->Src[1]);
+  if (Src1Same) {
+    if (LowSel == 1) {
+      LowSel = 0;
+    }
+    if (HighSel == 1) {
+      HighSel = 0;
+    }
+  }
+  if (Src2Same) {
+    if (LowSel == 3) {
+      LowSel = 2;
+    }
+    if (HighSel == 3) {
+      HighSel = 2;
+    }
+  }
 
   const bool DestIsSrc1 = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   const bool DestIsSrc2 = Op->Dest.IsGPR() && Op->Src[1].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[1].Data.GPR.GPR;
-  const bool KeepLow = LowActive && ((LowSel == 0 && DestIsSrc1) || (LowSel == 2 && DestIsSrc2));
-  const bool KeepHigh = HighActive && ((HighSel == 1 && DestIsSrc1) || (HighSel == 3 && DestIsSrc2));
+  bool KeepLow = LowActive && ((LowSel == 0 && DestIsSrc1) || (LowSel == 2 && DestIsSrc2));
+  bool KeepHigh = HighActive && (((HighSel == 1 || (HighSel == 0 && Src1Same)) && DestIsSrc1) ||
+                                 ((HighSel == 3 || (HighSel == 2 && Src2Same)) && DestIsSrc2));
+  if (Op->Dest.IsGPR()) {
+    const uint32_t DestXMM = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
+    if (!LowActive && ((RegCache.VectorZeroValid >> DestXMM) & 1U) != 0) {
+      KeepLow = true;
+    }
+    if (!HighActive && ((RegCache.VectorZeroValid >> (16U + DestXMM)) & 1U) != 0 && (RegCache.Written & (1ULL << (AVXHigh0Index + DestXMM))) == 0) {
+      KeepHigh = true;
+    }
+  }
 
   const bool LowNeed = LowActive && !KeepLow;
   const bool HighNeed = HighActive && !KeepHigh;
