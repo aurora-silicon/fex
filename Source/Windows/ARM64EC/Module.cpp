@@ -37,6 +37,7 @@ $end_info$
 #include "Windows/Common/FEXUnixLib.h"
 #include "Windows/Common/SuspendAllThreads.h"
 #include "Windows/Common/MemoryNotifyLock.h"
+#include "Windows/Common/SharedMutex.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -63,6 +64,7 @@ $end_info$
 #include <cstring>
 #include <type_traits>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -212,12 +214,16 @@ struct FrontendThreadData {
   FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode ProtectNotifyMode {};
   FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode UnmapNotifyMode {};
   FEX::Windows::ARM64EC::PendingConsistentExceptionState PendingConsistentException {};
+  uint64_t CachedTeb {};
+  uint16_t CachedGsIdx {};
+  bool GsGdtInitialized {};
   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
     : ThreadHandle {std::move(ThreadHandle)} {}
 };
 
 namespace {
 fextl::unique_ptr<FEXCore::Context::Context> CTX;
+bool HostSupportsAVX {false};
 fextl::unique_ptr<FEX::DummyHandlers::DummySignalDelegator> SignalDelegator;
 fextl::unique_ptr<Exception::ECSyscallHandler> SyscallHandler;
 fextl::unique_ptr<FEX::Windows::StatAlloc> StatAllocHandler;
@@ -431,8 +437,10 @@ bool InitSyscalls() {
 
 bool AsciiIEquals(const char* A, const char* B);
 void RegisterKernelFastQPCAtImageMapLocked(uintptr_t Base, const char* ModuleName);
+void InvalidateChpeMetaCache(uint64_t Start, uint64_t Size);
 
 void HandleImageMap(uint64_t Address, bool MainImage = false) {
+  InvalidateChpeMetaCache(Address, FEXCore::Utils::FEX_PAGE_SIZE);
   fextl::string ModulePath = FEX::Windows::GetSectionFilePath(Address);
   fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
   InvalidationTracker->HandleImageMap(ModuleName, Address);
@@ -579,6 +587,12 @@ std::array<uint16_t, MAX_ARM64EC_FAST_LEAVES> FastLeafIatIndices {};
 std::atomic<size_t> FastLeafIatIndexCount {0};
 std::array<std::atomic<uint64_t>, 16> FastLeafIatPageBloom {};
 std::atomic<size_t> FastLeafIatEntryCount {0};
+// 1024-bit page bloom filter covering EVERY code/FFS/hop/IAT page of all live FastLeafEntries, plus
+// an exact count of currently inactive-but-revocable entries. Both are mutated and read exclusively
+// under ThreadCreationMutex so VirtualProtect / VirtualFree / FlushInstructionCache storms outside
+// fast-leaf pages skip scanning FastLeafEntries in O(1).
+std::array<uint64_t, 16> FastLeafAllPagesBloom {};
+size_t InactiveRevocableFastLeafCount {0};
 std::atomic<uint64_t> WineQpcArm64InfoPtr {0};
 constexpr size_t MAX_FAST_QPC_TARGETS = 4;
 std::array<std::atomic<uint64_t>, MAX_FAST_QPC_TARGETS> FastQPCNativeECAddrs {};
@@ -626,6 +640,82 @@ bool EntryHasTrackedIat(const FastLeafEntry& Entry) {
   return false;
 }
 
+bool IsEntryInactiveRevocableLocked(const FastLeafEntry& Entry) {
+  return !Entry.Unmapped.load(std::memory_order_relaxed) && !Entry.Active.load(std::memory_order_relaxed) && Entry.FFSAddr != 0 &&
+         Entry.CodeHashLen != 0 && !Entry.NativeRevoked.load(std::memory_order_relaxed);
+}
+
+void MarkFastLeafAllPages(std::array<uint64_t, 16>& Bloom, const FastLeafEntry& Entry) {
+  auto MarkRange = [&Bloom](uint64_t Addr, uint64_t Len) {
+    if (Addr == 0) {
+      return;
+    }
+    const PageInterval IV = PageIntervalFor(Addr, Len ? Len : 1);
+    if (IV.End == ~uint64_t {0}) {
+      Bloom.fill(~uint64_t {0});
+      return;
+    }
+    for (uint64_t Page = IV.Start; Page < IV.End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+      const uint32_t Bit = FastLeafIatBloomBit(Page);
+      Bloom[Bit >> 6] |= (1ULL << (Bit & 63U));
+    }
+  };
+
+  const uint32_t BodyLen = Entry.CodeHashLen ? Entry.CodeHashLen : 4U;
+  MarkRange(Entry.FFSAddr, FastLeafFFSLength);
+  if (Entry.HopCount == 0) {
+    MarkRange(Entry.NativeECAddr, BodyLen);
+    return;
+  }
+
+  const uint8_t ClampedHops =
+    Entry.HopCount > FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS ? static_cast<uint8_t>(FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS) : Entry.HopCount;
+  MarkRange(Entry.NativeECAddr, Entry.HopSiteBytes[0] ? Entry.HopSiteBytes[0] : 4U);
+  for (uint8_t h = 0; h < ClampedHops; ++h) {
+    MarkRange(Entry.IatSlotAddr[h], sizeof(uint64_t));
+    if (h + 1 < ClampedHops) {
+      MarkRange(Entry.HopTargetAddr[h], Entry.HopSiteBytes[h + 1] ? Entry.HopSiteBytes[h + 1] : 4U);
+    }
+  }
+  MarkRange(Entry.IcallHelperAddr, 28);
+  MarkRange(Entry.IcallCheckSlotAddr, sizeof(uint64_t));
+  MarkRange(Entry.TargetFfsAddr, FastLeafFFSLength);
+  const uint64_t ResolvedAddr = Entry.ResolvedNativeECAddr ? Entry.ResolvedNativeECAddr : Entry.NativeECAddr;
+  MarkRange(ResolvedAddr, BodyLen);
+}
+
+void RebuildFastLeafAllPagesBloomLocked() {
+  std::array<uint64_t, 16> NewBloom {};
+  const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+  for (size_t i = 0; i < Count; ++i) {
+    const auto& Entry = FastLeafEntries[i];
+    if (!Entry.Unmapped.load(std::memory_order_acquire)) {
+      MarkFastLeafAllPages(NewBloom, Entry);
+    }
+  }
+  FastLeafAllPagesBloom = NewBloom;
+}
+
+bool MayOverlapFastLeafAllPagesLocked(uint64_t Address, uint64_t Size) {
+  if (Size == 0) {
+    return false;
+  }
+  const PageInterval Range = PageIntervalFor(Address, Size);
+  if (Range.End <= Range.Start) {
+    return false;
+  }
+  if (Range.End == ~uint64_t {0} || (Range.End - Range.Start) > 64ULL * FEXCore::Utils::FEX_PAGE_SIZE) {
+    return true;
+  }
+  for (uint64_t Page = Range.Start; Page < Range.End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+    const uint32_t Bit = FastLeafIatBloomBit(Page);
+    if ((FastLeafAllPagesBloom[Bit >> 6] & (1ULL << (Bit & 63U))) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void PublishFastLeafEntryLocked(size_t Idx) {
   auto& Slot = FastLeafEntries[Idx];
   const size_t Bucket = FastLeafBucketIndex(Slot.NativeECAddr);
@@ -633,6 +723,7 @@ void PublishFastLeafEntryLocked(size_t Idx) {
   Slot.NativeRevoked.store(false, std::memory_order_relaxed);
   Slot.Unmapped.store(false, std::memory_order_relaxed);
   Slot.Active.store(true, std::memory_order_release);
+  MarkFastLeafAllPages(FastLeafAllPagesBloom, Slot);
   if (EntryHasTrackedIat(Slot)) {
     RecordFastLeafIatBloomLocked(Slot);
     const size_t IatIdx = FastLeafIatIndexCount.load(std::memory_order_relaxed);
@@ -841,41 +932,97 @@ bool MayOverlapFusedNonExecPages(uint64_t Address, uint64_t Size) {
   return false;
 }
 
-// Verifies via fault-safe guest reads that `SlotAddr` is the PE32+ CHPE
-// `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_ret` slot of the image at `ImageBase`.
-bool IsImageChpeDispatchRetSlot(uint64_t ImageBase, uint64_t SlotAddr) {
-  if (!ImageBase || SlotAddr < ImageBase || (SlotAddr & 7ULL) != 0) {
-    return false;
-  }
+struct ChpeImageMetaCacheEntry {
+  uint64_t ImageBase {};
   uint32_t DispatchRetRva {};
+  uint32_t DispatchICallRva {};
+  uint32_t DispatchICallCfgRva {};
+  bool Valid {false};
+  bool HasRet {false};
+  bool HasICall {false};
+};
+constexpr size_t CHPE_META_CACHE_SIZE = 128;
+static_assert((CHPE_META_CACHE_SIZE & (CHPE_META_CACHE_SIZE - 1)) == 0);
+// Strict leaf lock: never acquire any other lock or perform fault-safe guest reads while held.
+FEX::Windows::SharedMutex ChpeMetaCacheLock;
+std::array<ChpeImageMetaCacheEntry, CHPE_META_CACHE_SIZE> ChpeMetaCache {};
+std::atomic<uint64_t> ChpeMetaCacheEpoch {1};
+
+size_t ChpeMetaCacheSlot(uint64_t ImageBase) {
+  const uint64_t Mixed = (ImageBase >> 16) * 0x9E3779B97F4A7C15ULL;
+  return static_cast<size_t>(Mixed >> (64 - 7));
+}
+
+void InvalidateChpeMetaCache(uint64_t Start, uint64_t Size) {
+  std::unique_lock Lock(ChpeMetaCacheLock);
+  ChpeMetaCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
+  if (Size == 0) {
+    for (auto& Entry : ChpeMetaCache) {
+      Entry.Valid = false;
+    }
+    return;
+  }
+  const PageInterval Range = PageIntervalFor(Start, Size);
+  for (auto& Entry : ChpeMetaCache) {
+    if (Entry.Valid && Entry.ImageBase >= Range.Start && Entry.ImageBase < Range.End) {
+      Entry.Valid = false;
+    }
+  }
+}
+
+ChpeImageMetaCacheEntry LookupOrPopulateChpeImageMeta(uint64_t ImageBase) {
+  const size_t SlotIdx = ChpeMetaCacheSlot(ImageBase);
+  {
+    std::shared_lock Lock(ChpeMetaCacheLock);
+    const auto& Cached = ChpeMetaCache[SlotIdx];
+    if (Cached.Valid && Cached.ImageBase == ImageBase) {
+      return Cached;
+    }
+  }
+
+  const uint64_t StartEpoch = ChpeMetaCacheEpoch.load(std::memory_order_acquire);
   const auto ReadGuest = [](uint64_t Addr, void* Dst, size_t Len) -> bool {
     return Addr != 0 && Addr < (1ULL << 47) && Len <= (1ULL << 47) - Addr &&
            FEXCore::FaultSafeGuestRead::CopyGuestBytes(Dst, reinterpret_cast<const void*>(Addr), Len) == Len;
   };
-  if (!FEXCore::ParsePeImageChpeDispatchRetRva(ImageBase, ReadGuest, DispatchRetRva)) {
-    return false;
+  ChpeImageMetaCacheEntry Entry {};
+  Entry.ImageBase = ImageBase;
+  Entry.Valid = true;
+  Entry.HasRet = FEXCore::ParsePeImageChpeDispatchRetRva(ImageBase, ReadGuest, Entry.DispatchRetRva);
+  Entry.HasICall = FEXCore::ParsePeImageChpeDispatchICallRvas(ImageBase, ReadGuest, Entry.DispatchICallRva, Entry.DispatchICallCfgRva);
+
+  {
+    std::unique_lock Lock(ChpeMetaCacheLock);
+    if (ChpeMetaCacheEpoch.load(std::memory_order_acquire) == StartEpoch) {
+      ChpeMetaCache[SlotIdx] = Entry;
+    }
   }
-  return ImageBase + DispatchRetRva == SlotAddr;
+  return Entry;
 }
 
-// Verifies via fault-safe guest reads that `SlotAddr` is the PE32+ CHPE
-// `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_icall` or `__os_arm64x_dispatch_icall_cfg`
+// Verifies via cached PE32+ CHPE metadata (populated with fault-safe guest reads) that `SlotAddr`
+// is the `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_ret` slot of the image at `ImageBase`.
+bool IsImageChpeDispatchRetSlot(uint64_t ImageBase, uint64_t SlotAddr) {
+  if (!ImageBase || SlotAddr < ImageBase || (SlotAddr & 7ULL) != 0) {
+    return false;
+  }
+  const auto Meta = LookupOrPopulateChpeImageMeta(ImageBase);
+  return Meta.HasRet && ImageBase + Meta.DispatchRetRva == SlotAddr;
+}
+
+// Verifies via cached PE32+ CHPE metadata (populated with fault-safe guest reads) that `SlotAddr`
+// is the `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_icall` or `__os_arm64x_dispatch_icall_cfg`
 // slot of the image at `ImageBase`.
 bool IsImageChpeDispatchICallSlot(uint64_t ImageBase, uint64_t SlotAddr) {
   if (!ImageBase || SlotAddr < ImageBase || (SlotAddr & 7ULL) != 0) {
     return false;
   }
-  uint32_t DispatchICallRva {};
-  uint32_t DispatchICallCfgRva {};
-  const auto ReadGuest = [](uint64_t Addr, void* Dst, size_t Len) -> bool {
-    return Addr != 0 && Addr < (1ULL << 47) && Len <= (1ULL << 47) - Addr &&
-           FEXCore::FaultSafeGuestRead::CopyGuestBytes(Dst, reinterpret_cast<const void*>(Addr), Len) == Len;
-  };
-  if (!FEXCore::ParsePeImageChpeDispatchICallRvas(ImageBase, ReadGuest, DispatchICallRva, DispatchICallCfgRva)) {
+  const auto Meta = LookupOrPopulateChpeImageMeta(ImageBase);
+  if (!Meta.HasICall) {
     return false;
   }
-  return (DispatchICallRva != 0 && ImageBase + DispatchICallRva == SlotAddr) ||
-         (DispatchICallCfgRva != 0 && ImageBase + DispatchICallCfgRva == SlotAddr);
+  return (Meta.DispatchICallRva != 0 && ImageBase + Meta.DispatchICallRva == SlotAddr) ||
+         (Meta.DispatchICallCfgRva != 0 && ImageBase + Meta.DispatchICallCfgRva == SlotAddr);
 }
 
 // Reads ntdll's LIVE `__os_arm64x_dispatch_icall` / `__os_arm64x_dispatch_icall_cfg` pointers.
@@ -1143,6 +1290,7 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
     return;
   }
   const PageInterval Range = PageIntervalFor(Address, Size);
+  InvalidateChpeMetaCache(Range.End == ~uint64_t {0} ? 0 : Range.Start, Range.End == ~uint64_t {0} ? 0 : (Range.End - Range.Start));
 
   std::array<uint64_t, 4> NewNonExecBloom {};
   size_t NewNonExecCount = 0;
@@ -1162,6 +1310,11 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
   NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
 
   const size_t LeafCount = FastLeafCount.load(std::memory_order_acquire);
+  if (LeafCount == 0 || !MayOverlapFastLeafAllPagesLocked(Address, Size)) {
+    return;
+  }
+
+  bool AnyLeafUnmapped = false;
   bool AnyIatUnmapped = false;
   bool NeedFullCodeDrop = false;
   for (size_t i = 0; i < LeafCount; ++i) {
@@ -1175,10 +1328,15 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
                                           Entry.HopCount, Entry.HopTargetAddr, Entry.IatSlotAddr, Entry.HopSiteBytes, Address, Size,
                                           FEXCore::Utils::FEX_PAGE_SIZE, Entry.TargetFfsAddr, Entry.IcallHelperAddr, Entry.IcallCheckSlotAddr);
     if (Match.AnyHit()) {
+      const bool WasInactiveRevocable = IsEntryInactiveRevocableLocked(Entry);
       const bool HadIat = EntryHasTrackedIat(Entry);
       Entry.Active.store(false, std::memory_order_release);
       Entry.CodeHashLen = 0;
       Entry.Unmapped.store(true, std::memory_order_release);
+      AnyLeafUnmapped = true;
+      if (WasInactiveRevocable && InactiveRevocableFastLeafCount > 0) {
+        --InactiveRevocableFastLeafCount;
+      }
       if (HadIat) {
         FastLeafIatEntryCount.fetch_sub(1, std::memory_order_release);
         AnyIatUnmapped = true;
@@ -1197,6 +1355,9 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
         NeedFullCodeDrop = true;
       }
     }
+  }
+  if (AnyLeafUnmapped) {
+    RebuildFastLeafAllPagesBloomLocked();
   }
   if (AnyIatUnmapped) {
     std::array<uint64_t, 16> NewIatBloom {};
@@ -2591,7 +2752,7 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
 
 void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
   const size_t Count = FastLeafCount.load(std::memory_order_acquire);
-  if (Count == 0 || Size == 0) {
+  if (Count == 0 || Size == 0 || !MayOverlapFastLeafAllPagesLocked(Address, Size)) {
     return;
   }
 
@@ -2620,6 +2781,7 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
       continue;
     }
 
+    const bool WasInactiveRevocable = IsEntryInactiveRevocableLocked(Entry);
     if (WasActive) {
       Entry.Active.store(false, std::memory_order_release);
     }
@@ -2633,6 +2795,12 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
     // for inline TEB/TLS leaves), even if the entry was already inactive from an overlapping FFS revoke.
     if (NewNativeRevoke) {
       Entry.NativeRevoked.store(true, std::memory_order_release);
+    }
+    const bool NowInactiveRevocable = IsEntryInactiveRevocableLocked(Entry);
+    if (!WasInactiveRevocable && NowInactiveRevocable) {
+      ++InactiveRevocableFastLeafCount;
+    } else if (WasInactiveRevocable && !NowInactiveRevocable && InactiveRevocableFastLeafCount > 0) {
+      --InactiveRevocableFastLeafCount;
     }
     if (NewNativeRevoke || (WasActive && !UsesPerEntryFfsRevocation(Entry.Kind))) {
       RevokedFastLeafMask.fetch_or(1U << FEXCore::ToUnderlying(Entry.Kind), std::memory_order_release);
@@ -2750,6 +2918,9 @@ bool ReviveFastLeafEntryLocked(FastLeafEntry& Entry, bool Invalidate) {
     return false;
   }
   Entry.Active.store(true, std::memory_order_release);
+  if (InactiveRevocableFastLeafCount > 0) {
+    --InactiveRevocableFastLeafCount;
+  }
   bool KindRestored = UsesPerEntryFfsRevocation(Entry.Kind);
   if (!UsesPerEntryFfsRevocation(Entry.Kind)) {
     bool AllActive = true;
@@ -2787,7 +2958,7 @@ bool ReviveFastLeafEntryLocked(FastLeafEntry& Entry, bool Invalidate) {
 
 void ReviveArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
   const size_t Count = FastLeafCount.load(std::memory_order_acquire);
-  if (Count == 0 || Size == 0) {
+  if (Count == 0 || Size == 0 || InactiveRevocableFastLeafCount == 0 || !MayOverlapFastLeafAllPagesLocked(Address, Size)) {
     return;
   }
   uint32_t TouchedStubKindMask = 0;
@@ -2890,18 +3061,28 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
   }
 
   if ((Context.ContextFlags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
+    const uint16_t GsIdx = static_cast<uint16_t>(Context.SegGs & 0xffff);
     State.es_idx = Context.SegEs & 0xffff;
     State.cs_idx = Context.SegCs & 0xffff;
     State.ss_idx = Context.SegSs & 0xffff;
     State.ds_idx = Context.SegDs & 0xffff;
     State.fs_idx = Context.SegFs & 0xffff;
-    State.gs_idx = Context.SegGs & 0xffff;
+    State.gs_idx = GsIdx;
 
-    // The TEB is the only populated GDT entry by default
+    // The TEB is the only populated GDT entry by default; cache (TEB, GsIdx) per thread so
+    // repeated SyncThreadContext entries skip redundant GDT descriptor bit-packing writes.
     const auto TEB = reinterpret_cast<uint64_t>(NtCurrentTeb());
-    auto GDT = State.GetSegmentFromIndex(State, (Context.SegGs & 0xffff));
-    State.SetGDTBase(GDT, TEB);
-    State.SetGDTLimit(GDT, 0xF'FFFFU);
+    auto* FrontendData = GetFrontendThreadData(Thread);
+    if (!FrontendData || !FrontendData->GsGdtInitialized || FrontendData->CachedGsIdx != GsIdx || FrontendData->CachedTeb != TEB) {
+      auto GDT = State.GetSegmentFromIndex(State, GsIdx);
+      State.SetGDTBase(GDT, TEB);
+      State.SetGDTLimit(GDT, 0xF'FFFFU);
+      if (FrontendData) {
+        FrontendData->CachedTeb = TEB;
+        FrontendData->CachedGsIdx = GsIdx;
+        FrontendData->GsGdtInitialized = true;
+      }
+    }
     State.gs_cached = TEB;
     State.fs_cached = 0;
     State.es_cached = 0;
@@ -2993,11 +3174,12 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
   }
 }
 
-static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, ARM64_NT_CONTEXT& Context) {
+static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, ARM64_NT_CONTEXT& Context,
+                                   std::optional<uint64_t> CachedRestoredRIP = std::nullopt) {
   const auto& Config = SignalDelegator->GetConfig();
   auto& State = Thread->CurrentFrame->State;
 
-  State.rip = CTX->RestoreRIPFromHostPC(Thread, Context.Pc);
+  State.rip = CachedRestoredRIP ? *CachedRestoredRIP : CTX->RestoreRIPFromHostPC(Thread, Context.Pc);
   Context.Fpcr = CTX->RestoreFPCRFromHostPC(Thread, Context.Pc, Context.Fpcr);
 
   // Spill all SRA GPRs
@@ -3028,7 +3210,18 @@ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, A
 
 // Reconstructs an x64 context from the input thread's state, packed into a regular ARM64 context following the ARM64EC register mapping
 static void StoreStateToPackedECContext(FEXCore::Core::InternalThreadState* Thread, uint32_t FPCR, uint32_t FPSR, ARM64_NT_CONTEXT& ECContext) {
-  ECContext = {};
+  // Every byte in [0x000, offsetof(Bcr)) is overwritten below (including V[16..31] when HostSupportsAVX),
+  // so avoid zero-filling 792 bytes that are immediately overwritten on every exception/syscall.
+  static_assert(offsetof(ARM64_NT_CONTEXT, ContextFlags) == 0x000);
+  static_assert(offsetof(ARM64_NT_CONTEXT, Cpsr) == 0x004);
+  static_assert(offsetof(ARM64_NT_CONTEXT, X) == 0x008);
+  static_assert(offsetof(ARM64_NT_CONTEXT, Sp) == 0x100);
+  static_assert(offsetof(ARM64_NT_CONTEXT, Pc) == 0x108);
+  static_assert(offsetof(ARM64_NT_CONTEXT, V) == 0x110);
+  static_assert(offsetof(ARM64_NT_CONTEXT, Fpcr) == 0x310);
+  static_assert(offsetof(ARM64_NT_CONTEXT, Fpsr) == 0x314);
+  static_assert(offsetof(ARM64_NT_CONTEXT, Bcr) == 0x318);
+  static_assert(sizeof(ARM64_NT_CONTEXT) == 0x390);
 
   ECContext.ContextFlags = CONTEXT_ARM64_FULL;
 
@@ -3053,7 +3246,11 @@ static void StoreStateToPackedECContext(FEXCore::Core::InternalThreadState* Thre
 
   ECContext.Pc = State.rip;
 
-  CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(&ECContext.V[0]), reinterpret_cast<__uint128_t*>(&ECContext.V[16]));
+  CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(&ECContext.V[0]),
+                               HostSupportsAVX ? reinterpret_cast<__uint128_t*>(&ECContext.V[16]) : nullptr);
+  if (!HostSupportsAVX) {
+    memset(&ECContext.V[16], 0, sizeof(ECContext.V) / 2);
+  }
 
   ECContext.Lr = State.mm[0][0];
   ECContext.X6 = State.mm[1][0];
@@ -3090,6 +3287,8 @@ static void StoreStateToPackedECContext(FEXCore::Core::InternalThreadState* Thre
   ECContext.Fpsr = FPSR;
   Thread->CurrentFrame->AFPActive = 0;
 
+  memset(&ECContext.Bcr, 0, sizeof(ECContext) - offsetof(ARM64_NT_CONTEXT, Bcr));
+
   // TODO: These are super incorrect for debug registers.
   if constexpr (false) {
     // Debug registers
@@ -3102,25 +3301,20 @@ static void StoreStateToPackedECContext(FEXCore::Core::InternalThreadState* Thre
   }
 }
 
-static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& GuestContext) {
+static void RaiseExceptionFromState(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, uint32_t FPCR, uint32_t FPSR) {
+  auto& State = Thread->CurrentFrame->State;
   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
 
-  // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
-  // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
-  // TODO: Can extend wine to support this by mapping the remaining EFlags into reserved cpsr members.
-  if (Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC]) {
-    uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
-    EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
-    CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
-  }
+  const uint64_t GuestSp = State.gregs[FEXCore::X86State::REG_RSP];
+  uint64_t GuestPc = State.rip;
+  uint64_t GuestRax = State.gregs[FEXCore::X86State::REG_RAX];
+  uint64_t GuestRcx = State.gregs[FEXCore::X86State::REG_RCX];
 
   BOOL FirstChance = TRUE;
-  EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance);
-  if (GuestRec.ExceptionCode == EXCEPTION_SINGLE_STEP) {
-    GuestContext.Cpsr &= ~(1 << 21); // PSTATE.SS
-  } else if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
+  EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestPc, GuestRax, GuestRcx, FirstChance);
+  if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
     // INT3 will set RIP to the instruction following it, undo this (any edge cases with multibyte instructions that trigger breakpoints are bugs present in Windows also)
-    GuestContext.Pc -= 1;
+    GuestPc -= 1;
   }
 
   const auto CPUArea = GetCPUArea();
@@ -3128,19 +3322,42 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
   const uint32_t Doorbell = CPUArea.Area && CPUArea.Area->SuspendDoorbell ? *CPUArea.Area->SuspendDoorbell : 1U;
   const auto DirectCheck = FEX::Windows::ARM64EC::CheckDirectDispatchGuestException(
     FirstChance != FALSE, WineSyscallDispatcher != nullptr, KiUserExceptionDispatcher != 0,
-    Teb && Teb->Peb ? Teb->Peb->BeingDebugged != FALSE : true, Doorbell, GuestContext.Sp,
-    Teb ? reinterpret_cast<uint64_t>(Teb->Tib.StackLimit) : 0, Teb ? reinterpret_cast<uint64_t>(Teb->Tib.StackBase) : 0);
+    Teb && Teb->Peb ? Teb->Peb->BeingDebugged != FALSE : true, Doorbell, GuestSp, Teb ? reinterpret_cast<uint64_t>(Teb->Tib.StackLimit) : 0,
+    Teb ? reinterpret_cast<uint64_t>(Teb->Tib.StackBase) : 0);
+
+  auto PopulateGuestContext = [&](ARM64_NT_CONTEXT& GuestContext) {
+    // StoreStateToPackedECContext must run before clearing RFLAG_TF_RAW_LOC below so GuestContext.Cpsr
+    // reflects the pre-exception TF state, matching RaiseException's prior ordering.
+    StoreStateToPackedECContext(Thread, FPCR, FPSR, GuestContext);
+    GuestContext.Pc = GuestPc;
+    GuestContext.X8 = GuestRax;
+    GuestContext.X0 = GuestRcx;
+    if (GuestRec.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+      GuestContext.Cpsr &= ~(1U << 21); // PSTATE.SS
+    }
+
+    // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
+    // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
+    // TODO: Can extend wine to support this by mapping the remaining EFlags into reserved cpsr members.
+    if (State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC]) {
+      uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
+      EFlags &= ~(1U << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+      CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+    }
+  };
 
   if (DirectCheck.Allowed) {
+    // Write the packed ARM64EC context directly into the disjoint guest-stack exception frame,
+    // avoiding a 912-byte emulator-stack temporary and memcpy on every direct VEH dispatch.
     auto* Layout = reinterpret_cast<WineExcStackLayout*>(DirectCheck.TargetSp);
-    Layout->Context = GuestContext;
+    PopulateGuestContext(Layout->Context);
     FEX::Windows::ARM64EC::InitWineEmptyXState(
       Layout->ContextEx, static_cast<uint32_t>(sizeof(Layout->Context)),
       static_cast<int32_t>(offsetof(WineExcStackLayout, Redzone) - offsetof(WineExcStackLayout, ContextEx)));
     Layout->Rec = GuestRec;
     Layout->Align = 0;
-    Layout->Sp = GuestContext.Sp;
-    Layout->Pc = GuestContext.Pc;
+    Layout->Sp = GuestSp;
+    Layout->Pc = GuestPc;
     Layout->Redzone[0] = 0;
     Layout->Redzone[1] = 0;
 
@@ -3149,34 +3366,35 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
     // bypasses Wine's syscall-return FPCR/FPSR reload.
     uint64_t CurFPCR, CurFPSR;
     __asm volatile("mrs %[fpcr], fpcr; mrs %[fpsr], fpsr" : [fpcr] "=r"(CurFPCR), [fpsr] "=r"(CurFPSR));
-    if (CurFPCR != GuestContext.Fpcr) {
-      const uint64_t TargetFPCR = GuestContext.Fpcr;
+    if (CurFPCR != Layout->Context.Fpcr) {
+      const uint64_t TargetFPCR = Layout->Context.Fpcr;
       __asm volatile("msr fpcr, %[fpcr]" ::[fpcr] "r"(TargetFPCR));
     }
-    if (CurFPSR != GuestContext.Fpsr) {
-      const uint64_t TargetFPSR = GuestContext.Fpsr;
+    if (CurFPSR != Layout->Context.Fpsr) {
+      const uint64_t TargetFPSR = Layout->Context.Fpsr;
       __asm volatile("msr fpsr, %[fpsr]" ::[fpsr] "r"(TargetFPSR));
     }
 
     if (auto* FrontendData = GetFrontendThreadData(Thread)) {
-      FrontendData->PendingConsistentException.Arm(GuestContext.Pc, GuestContext.Sp, GuestRec.ExceptionCode);
+      FrontendData->PendingConsistentException.Arm(GuestPc, GuestSp, GuestRec.ExceptionCode);
     }
     JumpSetStack(KiUserExceptionDispatcher, DirectCheck.TargetSp);
   }
 
+  ARM64_NT_CONTEXT GuestContext;
+  PopulateGuestContext(GuestContext);
   NtRaiseExceptionNative(&GuestRec, &GuestContext, FirstChance);
 }
 
-static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& HostContext) {
+static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& HostContext,
+                                  std::optional<uint64_t> CachedRestoredRIP = std::nullopt) {
   LogMan::Msg::DFmt("Reconstructing context");
   if (!IsDispatcherAddress(HostContext.Pc)) {
-    ReconstructThreadState(Thread, HostContext);
+    ReconstructThreadState(Thread, HostContext, CachedRestoredRIP);
   }
-  ARM64_NT_CONTEXT GuestContext;
-  StoreStateToPackedECContext(Thread, HostContext.Fpcr, HostContext.Fpsr, GuestContext);
-  LogMan::Msg::DFmt("pc: {:X} rip: {:X}", HostContext.Pc, GuestContext.Pc);
+  LogMan::Msg::DFmt("pc: {:X} rip: {:X}", HostContext.Pc, Thread->CurrentFrame->State.rip);
 
-  RaiseException(Thread, Rec, GuestContext);
+  RaiseExceptionFromState(Thread, Rec, HostContext.Fpcr, HostContext.Fpsr);
 }
 
 static bool DropStaleNoExecBlock(FEXCore::Core::CpuStateFrame* Frame);
@@ -3196,8 +3414,6 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
   __asm volatile("mrs %[fpcr], fpcr" : [fpcr] "=r"(FPCR));
   __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
 
-  ARM64_NT_CONTEXT Context;
-  StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR), Context);
   EXCEPTION_RECORD Record = {};
 
   switch (Fault.Signal) {
@@ -3213,7 +3429,7 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
   default: ERROR_AND_DIE_FMT("Unknown fault signal"); break;
   }
 
-  RaiseException(Thread, Record, Context);
+  RaiseExceptionFromState(Thread, Record, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR));
   ERROR_AND_DIE_FMT("This should always noreturn");
 }
 
@@ -3231,8 +3447,10 @@ public:
     __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
 
     auto* Thread = GetCPUArea().ThreadState();
-    KiUserExceptionDispatcherStackLayout DispatchArgs {.Rec = {.ExceptionCode = STATUS_EMULATION_SYSCALL}};
+    KiUserExceptionDispatcherStackLayout DispatchArgs;
     StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR), DispatchArgs.Context);
+    memset(DispatchArgs.Pad, 0, sizeof(DispatchArgs) - offsetof(KiUserExceptionDispatcherStackLayout, Pad));
+    DispatchArgs.Rec.ExceptionCode = STATUS_EMULATION_SYSCALL;
     // PC is expected to hold the return address after the thunk, so skip over the INT 2E/SYSCALL instruction.
     DispatchArgs.Context.Pc += 2;
     JumpSetStack(KiUserExceptionDispatcher, reinterpret_cast<uintptr_t>(&DispatchArgs));
@@ -3970,6 +4188,7 @@ NTSTATUS ProcessInit() {
   {
     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec,
                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
+    HostSupportsAVX = HostFeatures.SupportsAVX();
     SupportsAPFLG = HostFeatures.SupportsAPFLG;
     AllowFastRetToEntry = !HostFeatures.SupportsSVE() && (!HostFeatures.SupportsAFP || HostFeatures.ProcessFeatures.LazyAFP);
     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
@@ -4115,6 +4334,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
     return *CachedIsJIT;
   };
+  std::optional<uint64_t> CachedRestoredRIP;
 
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
@@ -4136,11 +4356,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
 
     if (FastQPCNativeECAddrCount.load(std::memory_order_acquire) != 0 && CPUArea.Area->InSimulation != 0 && GetIsJIT()) {
-      const uint64_t RestoredRIP = CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc);
-      if (const uint64_t QpcNativeAddr = MatchFastQPCNativeECAddr(RestoredRIP);
-          QpcNativeAddr != 0 &&
-          FEXCore::TryReplayArm64ECInlineQPCFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->X9,
-                                                  RestoredRIP, QpcNativeAddr, true, true)) {
+      CachedRestoredRIP = CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc);
+      if (const uint64_t QpcNativeAddr = MatchFastQPCNativeECAddr(*CachedRestoredRIP);
+          QpcNativeAddr != 0 && FEXCore::TryReplayArm64ECInlineQPCFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc,
+                                                                        NativeContext->X9, *CachedRestoredRIP, QpcNativeAddr, true, true)) {
         return true;
       }
     }
@@ -4154,7 +4373,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
         if (GetIsJIT() && !CTX->IsCurrentBlockSingleInst(Thread, NativeContext->Pc) &&
             CTX->IsAddressInCurrentBlock(Thread, NativeContext->Pc, FaultBase, SMCPageSize)) {
           // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
-          Exception::ReconstructThreadState(Thread, *NativeContext);
+          Exception::ReconstructThreadState(Thread, *NativeContext, CachedRestoredRIP);
           FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
                             Thread->CurrentFrame->State.rip, FaultAddress);
@@ -4211,7 +4430,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
   }
 
   if (IsEmulatorStackAddress(CPUArea, reinterpret_cast<uint64_t>(__builtin_frame_address(0)))) {
-    Exception::RethrowGuestException(Thread, *Exception, *NativeContext);
+    Exception::RethrowGuestException(Thread, *Exception, *NativeContext, CachedRestoredRIP);
     LogMan::Msg::DFmt("Rethrowing onto guest stack: {:X}", NativeContext->Sp);
     return true;
   } else {

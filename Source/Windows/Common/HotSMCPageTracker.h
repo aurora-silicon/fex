@@ -57,42 +57,37 @@ public:
     PageBase &= FEXCore::Utils::FEX_PAGE_MASK;
     const size_t SetIdx = GetSetIndex(PageBase);
     const size_t SetBase = SetIdx * TABLE_WAYS;
-    const uint8_t SetCount = SetActiveCount[SetIdx];
+    uint8_t Mask = SetOccupiedMask[SetIdx];
 
-    // Fast path: empty set needs no 8-way scan.
-    if (SetCount == 0) {
+    // Fast path: empty set needs no way scan.
+    if (Mask == 0) {
       Table[SetBase].Set(PageBase, 1, NowTicks);
-      SetActiveCount[SetIdx] = 1;
+      SetOccupiedMask[SetIdx] = 1U;
       NonEmptySetsMask[SetIdx >> 6] |= (1ULL << (SetIdx & 63));
       ++ActiveEntries;
       return false;
     }
 
-    Entry* EmptySlot = nullptr;
     Entry* ExpiredSlot = nullptr;
     uint64_t OldestExpiredAge = 0;
-    const bool TrackExpired = SetCount == TABLE_WAYS;
+    const bool SetFull = Mask == 0xFFU;
 
-    for (size_t i = 0; i < TABLE_WAYS; ++i) {
-      auto& Slot = Table[SetBase + i];
-      const uint8_t SlotCount = Slot.Count();
-      if (SlotCount == 0) {
-        if (!EmptySlot) {
-          EmptySlot = &Slot;
-        }
-        continue;
-      }
-
+    // Scan only occupied ways via bitmask instead of inspecting empty ways on sparse sets.
+    for (uint32_t Occupied = Mask; Occupied != 0; Occupied &= Occupied - 1) {
+      const size_t Way = static_cast<size_t>(std::countr_zero(Occupied));
+      auto& Slot = Table[SetBase + Way];
       if (Slot.PageBase() == PageBase) {
         if ((NowTicks - Slot.WindowStartTicks) > WindowTicks) {
           Slot.Set(PageBase, 1, NowTicks);
           return false;
         }
 
-        if (static_cast<uint8_t>(SlotCount + 1) >= PROMOTION_THRESHOLD) {
+        if (static_cast<uint8_t>(Slot.Count() + 1) >= PROMOTION_THRESHOLD) {
           Slot = {};
           --ActiveEntries;
-          if (--SetActiveCount[SetIdx] == 0) {
+          Mask &= static_cast<uint8_t>(~(1U << Way));
+          SetOccupiedMask[SetIdx] = Mask;
+          if (Mask == 0) {
             NonEmptySetsMask[SetIdx >> 6] &= ~(1ULL << (SetIdx & 63));
           }
           return true;
@@ -101,7 +96,7 @@ public:
         return false;
       }
 
-      if (TrackExpired) {
+      if (SetFull) {
         const uint64_t Age = NowTicks - Slot.WindowStartTicks;
         if (Age > WindowTicks && (!ExpiredSlot || Age > OldestExpiredAge)) {
           ExpiredSlot = &Slot;
@@ -110,11 +105,19 @@ public:
       }
     }
 
-    // Prefer an empty slot, then an expired slot, then the lowest-count slot starting
-    // from a pseudo-random rotating cursor so colliding cyclic working sets (>TABLE_WAYS pages)
-    // and hot pairs behind cold pages both converge to promotion without FIFO livelocking
-    // even when PROMOTION_THRESHOLD == 2 (where every tracked slot has Count() == 1).
-    Entry* Target = EmptySlot ? EmptySlot : ExpiredSlot;
+    // Prefer a free way (O(1) via trailing zeros of inverted mask), then an expired slot, then
+    // the lowest-count slot starting from a pseudo-random rotating cursor so colliding cyclic
+    // working sets (>TABLE_WAYS pages) and hot pairs behind cold pages both converge to
+    // promotion without FIFO livelocking even when PROMOTION_THRESHOLD == 2.
+    if (!SetFull) {
+      const size_t FreeWay = static_cast<size_t>(std::countr_zero(static_cast<uint32_t>(static_cast<uint8_t>(~Mask))));
+      Table[SetBase + FreeWay].Set(PageBase, 1, NowTicks);
+      SetOccupiedMask[SetIdx] = static_cast<uint8_t>(Mask | (1U << FreeWay));
+      ++ActiveEntries;
+      return false;
+    }
+
+    Entry* Target = ExpiredSlot;
     if (!Target) {
       const size_t StartWay = (EvictCursor >> 29) & (TABLE_WAYS - 1);
       EvictCursor = EvictCursor * 1664525U + 1013904223U;
@@ -129,12 +132,6 @@ public:
             break;
           }
         }
-      }
-    }
-    if (Target->Count() == 0) {
-      ++ActiveEntries;
-      if (SetActiveCount[SetIdx]++ == 0) {
-        NonEmptySetsMask[SetIdx >> 6] |= (1ULL << (SetIdx & 63));
       }
     }
     Target->Set(PageBase, 1, NowTicks);
@@ -156,16 +153,20 @@ public:
             continue;
           }
           const size_t SetIdx = GetSetIndex(Page);
-          if ((NonEmptySetsMask[SetIdx >> 6] & (1ULL << (SetIdx & 63))) == 0) {
+          uint8_t Mask = SetOccupiedMask[SetIdx];
+          if (Mask == 0) {
             continue;
           }
           const size_t SetBase = SetIdx * TABLE_WAYS;
-          for (size_t Way = 0; Way < TABLE_WAYS; ++Way) {
+          for (uint32_t Occupied = Mask; Occupied != 0; Occupied &= Occupied - 1) {
+            const size_t Way = static_cast<size_t>(std::countr_zero(Occupied));
             auto& Slot = Table[SetBase + Way];
-            if (Slot.Count() != 0 && Slot.PageBase() == Page) {
+            if (Slot.PageBase() == Page) {
               Slot = {};
               --ActiveEntries;
-              if (--SetActiveCount[SetIdx] == 0) {
+              Mask &= static_cast<uint8_t>(~(1U << Way));
+              SetOccupiedMask[SetIdx] = Mask;
+              if (Mask == 0) {
                 NonEmptySetsMask[SetIdx >> 6] &= ~(1ULL << (SetIdx & 63));
               }
               break;
@@ -175,7 +176,7 @@ public:
         return;
       }
     }
-    // Only scan sets that currently hold at least one tracked entry instead of walking all 128 KiB.
+    // Only scan sets and occupied ways that currently hold entries instead of walking all 128 KiB.
     for (size_t WordIdx = 0; WordIdx < MASK_WORDS && ActiveEntries != 0; ++WordIdx) {
       uint64_t Bits = NonEmptySetsMask[WordIdx];
       while (Bits != 0 && ActiveEntries != 0) {
@@ -183,19 +184,22 @@ public:
         Bits &= Bits - 1;
         const size_t SetIdx = (WordIdx << 6) | Bit;
         const size_t SetBase = SetIdx * TABLE_WAYS;
-        uint8_t Remaining = SetActiveCount[SetIdx];
-        for (size_t Way = 0; Way < TABLE_WAYS && Remaining != 0; ++Way) {
+        uint8_t Mask = SetOccupiedMask[SetIdx];
+        uint8_t NewMask = Mask;
+        for (uint32_t Occupied = Mask; Occupied != 0; Occupied &= Occupied - 1) {
+          const size_t Way = static_cast<size_t>(std::countr_zero(Occupied));
           auto& Slot = Table[SetBase + Way];
-          if (Slot.Count() != 0) {
-            --Remaining;
-            const uint64_t Page = Slot.PageBase();
-            if (Page >= Base && Page < End) {
-              Slot = {};
-              --ActiveEntries;
-              if (--SetActiveCount[SetIdx] == 0) {
-                NonEmptySetsMask[WordIdx] &= ~(1ULL << Bit);
-              }
-            }
+          const uint64_t Page = Slot.PageBase();
+          if (Page >= Base && Page < End) {
+            Slot = {};
+            --ActiveEntries;
+            NewMask &= static_cast<uint8_t>(~(1U << Way));
+          }
+        }
+        if (NewMask != Mask) {
+          SetOccupiedMask[SetIdx] = NewMask;
+          if (NewMask == 0) {
+            NonEmptySetsMask[WordIdx] &= ~(1ULL << Bit);
           }
         }
       }
@@ -217,10 +221,10 @@ public:
         Bits &= Bits - 1;
         const size_t SetIdx = (WordIdx << 6) | Bit;
         const size_t SetBase = SetIdx * TABLE_WAYS;
-        for (size_t Way = 0; Way < TABLE_WAYS; ++Way) {
-          Table[SetBase + Way] = {};
+        for (uint32_t Occupied = SetOccupiedMask[SetIdx]; Occupied != 0; Occupied &= Occupied - 1) {
+          Table[SetBase + static_cast<size_t>(std::countr_zero(Occupied))] = {};
         }
-        SetActiveCount[SetIdx] = 0;
+        SetOccupiedMask[SetIdx] = 0;
       }
     }
     ActiveEntries = 0;
@@ -239,7 +243,8 @@ private:
 
   std::array<Entry, TABLE_ENTRIES> Table {};
   std::array<uint64_t, MASK_WORDS> NonEmptySetsMask {};
-  std::array<uint8_t, TABLE_SETS> SetActiveCount {};
+  // Per-set 8-bit occupied-way bitmask (bit w set iff Table[set * 8 + w] is active).
+  std::array<uint8_t, TABLE_SETS> SetOccupiedMask {};
   uint32_t ActiveEntries {};
   uint32_t EvictCursor {};
 };
