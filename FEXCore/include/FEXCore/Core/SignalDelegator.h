@@ -48,7 +48,18 @@ constexpr bool IsAllowedDirectLeafWriteReg(uint32_t Reg, bool Reg31IsXZR) {
 }
 
 constexpr bool VerifyArm64ECPureLeafNonBranchInsn(uint32_t Insn) {
-  // Reject any FP / SIMD / SVE encoding immediately.
+  // Allow FPCR-independent scalar FP-to-GPR bit moves from Win64 volatile argument
+  // registers (s0..s5 / d0..d5) into an allowed scratch GPR (e.g. CRT _fdclass/_dclass,
+  // _fdsign/_dsign, _finitef/_finite, _isnanf/_isnan). These read raw IEEE-754 bits without
+  // modifying any vector register or depending on FPCR (AH/NEP/DN/FZ/RMode).
+  if ((Insn & 0xFFFFFC00U) == 0x1E260000U || // fmov Wd, Sn
+      (Insn & 0xFFFFFC00U) == 0x9E660000U) { // fmov Xd, Dn
+    const uint32_t Vn = (Insn >> 5U) & 0x1FU;
+    const uint32_t Rd = Insn & 0x1FU;
+    return Vn <= 5U && IsAllowedDirectLeafWriteReg(Rd, true);
+  }
+
+  // Reject any other FP / SIMD / SVE encoding immediately.
   const uint32_t Op0 = (Insn >> 25U) & 0xFU;
   if ((Op0 & 0x7U) == 0x7U || Op0 == 0x2U) {
     return false;
@@ -1764,6 +1775,12 @@ struct Arm64ECFastLeafAddresses {
   uint64_t FastLeafGetCurrentThread {};
   uint64_t FastLeafGetCurrentProcess {};
   uint64_t FastLeafGetProcessHeap {};
+  uint64_t FastLeafMemMove {};
+  uint64_t FastLeafMemMoveFaultStart {};
+  uint64_t FastLeafMemMoveFaultEnd {};
+  uint64_t FastLeafMemSet {};
+  uint64_t FastLeafMemSetFaultStart {};
+  uint64_t FastLeafMemSetFaultEnd {};
   uint64_t LeafFallbackEC {};
   uint64_t LeafSavedArgsFaultFallbackEC {};
   uint64_t DirectLeafFallbackEC {};
@@ -1782,7 +1799,9 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
   if (Pc == Addrs.FastLeafQPCFaultPC || Pc == Addrs.FastLeafEnterCSFaultPC || Pc == Addrs.FastLeafLeaveCSFaultPC ||
       Pc == Addrs.FastLeafLeaveCSWriteFaultPC || Pc == Addrs.FastLeafLeaveCSRecWriteFaultPC || Pc == Addrs.FastLeafAcquireSRWExFaultPC ||
       Pc == Addrs.FastLeafAcquireSRWShFaultPC || Pc == Addrs.FastLeafAcquireSRWShCasFaultPC || Pc == Addrs.FastLeafReleaseSRWShFaultPC ||
-      Pc == Addrs.FastLeafReleaseSRWShCasFaultPC || Pc == Addrs.FastLeafReleaseSRWExFaultPC) {
+      Pc == Addrs.FastLeafReleaseSRWShCasFaultPC || Pc == Addrs.FastLeafReleaseSRWExFaultPC ||
+      (Pc >= Addrs.FastLeafMemMoveFaultStart && Pc < Addrs.FastLeafMemMoveFaultEnd) ||
+      (Pc >= Addrs.FastLeafMemSetFaultStart && Pc < Addrs.FastLeafMemSetFaultEnd)) {
     Pc = Addrs.LeafFallbackEC;
     return true;
   }

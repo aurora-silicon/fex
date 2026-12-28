@@ -351,6 +351,20 @@ DEF_OP(ExitFunction) {
         case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread: PtrOffset = FastGetCurrentThreadOffset; break;
         case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess: PtrOffset = FastGetCurrentProcessOffset; break;
         case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: PtrOffset = FastGetProcessHeapOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove: {
+          constexpr size_t FastMemMoveOffset =
+            offsetof(FEXCore::Core::InternalThreadState, FastLeafMemMove) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          static_assert(FastMemMoveOffset % 8 == 0 && FastMemMoveOffset <= 32760, "FastLeafMemMove offset must fit scaled ldr immediate");
+          PtrOffset = FastMemMoveOffset;
+          break;
+        }
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet: {
+          constexpr size_t FastMemSetOffset =
+            offsetof(FEXCore::Core::InternalThreadState, FastLeafMemSet) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          static_assert(FastMemSetOffset % 8 == 0 && FastMemSetOffset <= 32760, "FastLeafMemSet offset must fit scaled ldr immediate");
+          PtrOffset = FastMemSetOffset;
+          break;
+        }
         default:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
           break;

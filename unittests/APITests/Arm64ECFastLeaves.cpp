@@ -307,6 +307,82 @@ struct FastLeafSimHarness {
     bool UsedCNTVCT {};
   };
 
+  RunResult Run3Args(uint64_t EntryPC, uint64_t Arg0, uint64_t Arg1, uint64_t Arg2, uint64_t TargetEC, bool CallRetMatch = true,
+                     bool* PreservedXMM = nullptr) {
+    Frame.ExitFunctionEC = ExitFunctionECSentinelPC;
+    Frame.DispatcherLoopTop = DispatcherLoopTopSentinelPC;
+    Frame.StateRIP = 0;
+
+    GuestStack.fill(0);
+    CallRetStack.fill(0);
+    const uint64_t InitialX23 = reinterpret_cast<uint64_t>(&GuestStack[16]);
+    GuestStack[16] = GuestReturnRIP;
+
+    const uint64_t InitialX17 = reinterpret_cast<uint64_t>(&CallRetStack[16]);
+    CallRetStack[16] = CallRetMatch ? GuestReturnRIP : (GuestReturnRIP + 0x100);
+    CallRetStack[17] = HostReturnSentinelPC;
+    Frame.CallRetSP = InitialX17;
+
+    vixl::aarch64::Decoder Decoder;
+    FastLeafSimulator Sim(&Decoder);
+
+    Sim.WriteXRegister(0, Arg0);
+    Sim.WriteXRegister(1, Arg1);
+    Sim.WriteXRegister(2, Arg2);
+    Sim.WriteXRegister(8, 0xCAFEBABEULL);
+    Sim.WriteXRegister(9, TargetEC);
+    Sim.WriteXRegister(17, InitialX17);
+    Sim.WriteXRegister(18, reinterpret_cast<uint64_t>(&TEB));
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(23, InitialX23);
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+
+    for (unsigned i = 0; i < 16; ++i) {
+      const uint64_t Words[2] = {
+        0x1111'0000'0000'0000ULL | (uint64_t(i) << 32) | 0xA5A5U,
+        0x2222'0000'0000'0000ULL | (uint64_t(i) << 32) | 0x5A5AU,
+      };
+      vixl::aarch64::Simulator::qreg_t Q {};
+      std::memcpy(Q.val, Words, sizeof(Q.val));
+      Sim.WriteQRegister(i, Q);
+    }
+
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPC));
+
+    if (PreservedXMM) {
+      bool AllOk = true;
+      for (unsigned i = 0; i < 16; ++i) {
+        const uint64_t Words[2] = {
+          0x1111'0000'0000'0000ULL | (uint64_t(i) << 32) | 0xA5A5U,
+          0x2222'0000'0000'0000ULL | (uint64_t(i) << 32) | 0x5A5AU,
+        };
+        const auto Q = Sim.ReadQRegister(i);
+        if (std::memcmp(Q.val, Words, sizeof(Q.val)) != 0) {
+          AllOk = false;
+        }
+      }
+      *PreservedXMM = AllOk;
+    }
+
+    return {
+      .Kind = static_cast<Outcome>(Sim.ReadXRegister(20)),
+      .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
+      .X1 = static_cast<uint64_t>(Sim.ReadXRegister(1)),
+      .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
+      .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
+      .X10 = static_cast<uint64_t>(Sim.ReadXRegister(10)),
+      .X17 = static_cast<uint64_t>(Sim.ReadXRegister(17)),
+      .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
+      .X30 = static_cast<uint64_t>(Sim.ReadXRegister(30)),
+      .SP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)),
+      .InitialX23 = InitialX23,
+      .InitialX17 = InitialX17,
+      .UsedCNTVCTSS = Sim.UsedCNTVCTSS,
+      .UsedCNTVCT = Sim.UsedCNTVCT,
+    };
+  }
+
   RunResult Run(uint64_t EntryPC, uint64_t Arg0, uint64_t TargetEC, bool CallRetMatch = true, uint64_t SimCNTVCT = 0,
                 std::function<bool(FastLeafSimulator&, uint64_t, uint32_t)> Hook = {}, uint64_t Arg1 = 0, uint64_t Arg2 = 0, uint64_t Arg3 = 0) {
     Frame.ExitFunctionEC = ExitFunctionECSentinelPC;
@@ -1521,6 +1597,8 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     uint64_t FastLeafGetCurrentThread {};
     uint64_t FastLeafGetCurrentProcess {};
     uint64_t FastLeafGetProcessHeap {};
+    uint64_t FastLeafMemMove {};
+    uint64_t FastLeafMemSet {};
   };
 
   uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -1551,10 +1629,12 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     .FastLeafGetCurrentThread = offsetof(TrampMockFrame, FastLeafGetCurrentThread),
     .FastLeafGetCurrentProcess = offsetof(TrampMockFrame, FastLeafGetCurrentProcess),
     .FastLeafGetProcessHeap = offsetof(TrampMockFrame, FastLeafGetProcessHeap),
+    .FastLeafMemMove = offsetof(TrampMockFrame, FastLeafMemMove),
+    .FastLeafMemSet = offsetof(TrampMockFrame, FastLeafMemSet),
   };
   const size_t IslandSize = FEXCore::CPU::EmitArm64ECTrampolineIsland(Emit, Offsets);
   REQUIRE(IslandSize == FEXCore::CPU::Arm64ECTrampolineLayout::TotalAlignedSize);
-  REQUIRE(IslandSize == 272);
+  REQUIRE(IslandSize == 304);
   REQUIRE((IslandSize & 15U) == 0);
 
   auto EmitSentinel = [&](uint32_t Tag) -> uint64_t {
@@ -1587,6 +1667,8 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
   Frame.FastLeafGetCurrentThread = EmitSentinel(20);
   Frame.FastLeafGetCurrentProcess = EmitSentinel(21);
   Frame.FastLeafGetProcessHeap = EmitSentinel(22);
+  Frame.FastLeafMemMove = EmitSentinel(23);
+  Frame.FastLeafMemSet = EmitSentinel(24);
 
   using Kind = FEXCore::HLE::Arm64ECFastLeafKind;
   struct Case {
@@ -1618,6 +1700,8 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     {Kind::FastGetCurrentThread, 20, false},
     {Kind::FastGetCurrentProcess, 21, false},
     {Kind::FastGetProcessHeap, 22, false},
+    {Kind::FastMemMove, 23, false},
+    {Kind::FastMemSet, 24, false},
   };
 
   const uint64_t GuestSP = 0x0000'0000'5555'1000ULL;
@@ -3508,6 +3592,206 @@ TEST_CASE("Arm64ECFastLeaves - Semantic verifiers for Win32 TEB/TLS inline leave
     CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(BadHeapOff, std::size(BadHeapOff)) == 0);
     CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(BadHeap32, std::size(BadHeap32)) == 0);
   }
+}
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("Arm64ECFastLeaves - FastLeafMemMove and FastLeafMemSet sizes, overlaps, guards, and fault replay") {
+  FastLeafSimHarness Env;
+
+  uint8_t* Pages = static_cast<uint8_t*>(mmap(nullptr, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Pages != MAP_FAILED);
+  uint8_t* PageA = Pages;
+  uint8_t* PageB = Pages + 4096;
+
+  const size_t Lengths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 95, 96, 97, 128, 255, 512, 4096};
+
+  SECTION("FastLeafMemMove disjoint copies across all size tiers preserve XMM0..15 and guards") {
+    for (size_t Len : Lengths) {
+      std::memset(PageA, 0xCC, 4096);
+      std::memset(PageB, 0x33, 4096);
+      const size_t Off = (Len <= 4080) ? 7 : 0;
+      for (size_t i = 0; i < Len; ++i) {
+        PageA[Off + i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+      }
+      bool PreservedXMM = false;
+      const auto Dst = reinterpret_cast<uint64_t>(PageB + Off);
+      const auto Src = reinterpret_cast<uint64_t>(PageA + Off);
+      const auto Res = Env.Run3Args(Env.Addrs.FastLeafMemMove, Dst, Src, Len, Env.TargetECAddr, true, &PreservedXMM);
+      REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == Dst);
+      CHECK(Res.X0 == Dst);
+      CHECK(PreservedXMM);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+      for (size_t i = 0; i < Off; ++i) {
+        REQUIRE(PageB[i] == 0x33);
+      }
+      for (size_t i = 0; i < Len; ++i) {
+        REQUIRE(PageB[Off + i] == PageA[Off + i]);
+      }
+      for (size_t i = Off + Len; i < 4096; ++i) {
+        REQUIRE(PageB[i] == 0x33);
+      }
+    }
+  }
+
+  SECTION("FastLeafMemMove overlapping forward, backward, and self copies match std::memmove") {
+    const int Deltas[] = {-33, -32, -31, -16, -7, -1, 0, 1, 7, 16, 31, 32, 33};
+    const size_t OverlapLens[] = {1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 97, 160, 512};
+    std::array<uint8_t, 4096> Ref {};
+    for (size_t Len : OverlapLens) {
+      for (int Delta : Deltas) {
+        for (size_t i = 0; i < 4096; ++i) {
+          PageA[i] = static_cast<uint8_t>((i * 53 + 7) & 0xFF);
+          Ref[i] = PageA[i];
+        }
+        const size_t SrcOff = 128;
+        const size_t DstOff = static_cast<size_t>(static_cast<int>(SrcOff) + Delta);
+        std::memmove(Ref.data() + DstOff, Ref.data() + SrcOff, Len);
+
+        const auto Dst = reinterpret_cast<uint64_t>(PageA + DstOff);
+        const auto Src = reinterpret_cast<uint64_t>(PageA + SrcOff);
+        const auto Res = Env.Run3Args(Env.Addrs.FastLeafMemMove, Dst, Src, Len, Env.TargetECAddr);
+        REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+        CHECK(Res.X8 == Dst);
+        REQUIRE(std::memcmp(PageA, Ref.data(), 4096) == 0);
+      }
+    }
+  }
+
+  SECTION("FastLeafMemSet fills all size tiers with low byte and preserves XMM0..15") {
+    for (size_t Len : Lengths) {
+      std::memset(PageB, 0x55, 4096);
+      const size_t Off = (Len <= 4080) ? 5 : 0;
+      const uint64_t FillArg = 0x1234'56EFULL;
+      bool PreservedXMM = false;
+      const auto Dst = reinterpret_cast<uint64_t>(PageB + Off);
+      const auto Res = Env.Run3Args(Env.Addrs.FastLeafMemSet, Dst, FillArg, Len, Env.TargetECAddr, true, &PreservedXMM);
+      REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == Dst);
+      CHECK(Res.X0 == Dst);
+      CHECK(PreservedXMM);
+      for (size_t i = 0; i < Off; ++i) {
+        REQUIRE(PageB[i] == 0x55);
+      }
+      for (size_t i = 0; i < Len; ++i) {
+        REQUIRE(PageB[Off + i] == 0xEF);
+      }
+      for (size_t i = Off + Len; i < 4096; ++i) {
+        REQUIRE(PageB[i] == 0x55);
+      }
+    }
+  }
+
+  SECTION("Cross-4K-page, >4096B, SuspendDoorbell, and CallRetStack-miss guards fall back cleanly") {
+    CHECK(Env.Run3Args(Env.Addrs.FastLeafMemMove, reinterpret_cast<uint64_t>(PageB), reinterpret_cast<uint64_t>(PageA), 4097,
+                       Env.TargetECAddr)
+            .Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.Run3Args(Env.Addrs.FastLeafMemSet, reinterpret_cast<uint64_t>(PageB), 0xAA, 4097, Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+
+    std::memset(PageA, 0x11, 4096);
+    std::memset(PageB, 0x22, 4096);
+    CHECK(Env.Run3Args(Env.Addrs.FastLeafMemMove, reinterpret_cast<uint64_t>(PageB + 4090), reinterpret_cast<uint64_t>(PageA), 16,
+                       Env.TargetECAddr)
+            .Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(PageB[4090] == 0x22);
+    CHECK(Env.Run3Args(Env.Addrs.FastLeafMemMove, reinterpret_cast<uint64_t>(PageB), reinterpret_cast<uint64_t>(PageA + 4090), 16,
+                       Env.TargetECAddr)
+            .Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(PageB[0] == 0x22);
+    CHECK(Env.Run3Args(Env.Addrs.FastLeafMemSet, reinterpret_cast<uint64_t>(PageB + 4090), 0x99, 16, Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(PageB[4090] == 0x22);
+
+    Env.Frame.SuspendDoorbell = 1;
+    CHECK(Env.Run3Args(Env.Addrs.FastLeafMemMove, reinterpret_cast<uint64_t>(PageB), reinterpret_cast<uint64_t>(PageA), 0, Env.TargetECAddr)
+            .Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.Run3Args(Env.Addrs.FastLeafMemSet, reinterpret_cast<uint64_t>(PageB), 0, 0, Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    Env.Frame.SuspendDoorbell = 0;
+
+    const auto Miss = Env.Run3Args(Env.Addrs.FastLeafMemSet, reinterpret_cast<uint64_t>(PageB), 0x77, 16, Env.TargetECAddr, false);
+    CHECK(Miss.Kind == FastLeafSimHarness::Outcome::DispatcherLoopTop);
+    CHECK(Env.Frame.StateRIP == FastLeafSimHarness::GuestReturnRIP);
+    CHECK(Miss.X8 == reinterpret_cast<uint64_t>(PageB));
+  }
+
+  SECTION("SEH fault replay covers FastLeafMemMove and FastLeafMemSet fault ranges") {
+    REQUIRE(Env.Addrs.FastLeafMemMoveFaultStart != 0);
+    REQUIRE(Env.Addrs.FastLeafMemMoveFaultEnd > Env.Addrs.FastLeafMemMoveFaultStart);
+    REQUIRE(Env.Addrs.FastLeafMemSetFaultStart != 0);
+    REQUIRE(Env.Addrs.FastLeafMemSetFaultEnd > Env.Addrs.FastLeafMemSetFaultStart);
+
+    for (uint64_t Probe : {Env.Addrs.FastLeafMemMoveFaultStart, Env.Addrs.FastLeafMemMoveFaultEnd - 4, Env.Addrs.FastLeafMemSetFaultStart,
+                           Env.Addrs.FastLeafMemSetFaultEnd - 4}) {
+      uint64_t Pc = Probe;
+      uint64_t X0 = 0, X9 = Env.TargetECAddr, X17 = 0x1000;
+      CHECK(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, Pc, 0, X0, X9, X17, 0, 0, 0, true,
+                                                   [](uint64_t, uint64_t) { return false; }));
+      CHECK(Pc == Env.Addrs.LeafFallbackEC);
+    }
+
+    for (uint64_t Probe : {Env.Addrs.FastLeafMemMoveFaultEnd, Env.Addrs.FastLeafMemSetFaultEnd}) {
+      uint64_t Pc = Probe;
+      uint64_t X0 = 0, X9 = Env.TargetECAddr, X17 = 0x1000;
+      CHECK_FALSE(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, Pc, 0, X0, X9, X17, 0, 0, 0, true,
+                                                         [](uint64_t, uint64_t) { return false; }));
+    }
+  }
+
+  munmap(Pages, 3 * 4096);
+}
+#endif
+
+TEST_CASE("Arm64ECFastLeaves - VerifyArm64ECPureLeaf accepts FPCR-independent scalar fmov from s0..s5/d0..d5") {
+  static constexpr uint32_t FdclassInsns[] = {
+    0x1E260008U, // fmov w8, s0
+    0x5280002BU, // mov  w11, #1
+    0x529FFFEAU, // mov  w10, #0xffff
+    0x7200591FU, // tst  w8, #0x7fffff
+    0x53177909U, // ubfx w9, w8, #23, #8
+    0x1A8B056BU, // cinc w11, w11, ne
+    0x7200791FU, // tst  w8, #0x7fffffff
+    0x12800028U, // mov  w8, #-2
+    0x1A8803E8U, // csel w8, wzr, w8, eq
+    0x7100013FU, // cmp  w9, #0
+    0x1A881148U, // csel w8, w10, w8, ne
+    0x7103FD3FU, // cmp  w9, #0xff
+    0x1A880160U, // csel w0, w11, w8, eq
+    0xD65F03C0U, // ret
+  };
+  CHECK(FEXCore::VerifyArm64ECPureLeaf(FdclassInsns, std::size(FdclassInsns)) == sizeof(FdclassInsns));
+
+  static constexpr uint32_t DclassInsns[] = {
+    0x9E660008U, // fmov x8, d0
+    0x5280002BU, // mov  w11, #1
+    0x529FFFEAU, // mov  w10, #0xffff
+    0xF240CD1FU, // tst  x8, #0xfffffffffffff
+    0xD374F909U, // ubfx x9, x8, #52, #11
+    0x1A8B056BU, // cinc w11, w11, ne
+    0xF240F91FU, // tst  x8, #0x7fffffffffffffff
+    0x12800028U, // mov  w8, #-2
+    0x1A8803E8U, // csel w8, wzr, w8, eq
+    0x7100013FU, // cmp  w9, #0
+    0x1A881148U, // csel w8, w10, w8, ne
+    0x711FFD3FU, // cmp  w9, #0x7ff
+    0x1A880160U, // csel w0, w11, w8, eq
+    0xD65F03C0U, // ret
+  };
+  CHECK(FEXCore::VerifyArm64ECPureLeaf(DclassInsns, std::size(DclassInsns)) == sizeof(DclassInsns));
+
+  static constexpr uint32_t BadS6[] = {0x1E2600C8U, 0xD65F03C0U}; // fmov w8, s6; ret
+  static constexpr uint32_t BadD6[] = {0x9E6600C8U, 0xD65F03C0U}; // fmov x8, d6; ret
+  CHECK(FEXCore::VerifyArm64ECPureLeaf(BadS6, std::size(BadS6)) == 0);
+  CHECK(FEXCore::VerifyArm64ECPureLeaf(BadD6, std::size(BadD6)) == 0);
+
+  static constexpr uint32_t BadDst[] = {0x1E260010U, 0xD65F03C0U};  // fmov w16, s0; ret
+  static constexpr uint32_t BadToFp[] = {0x1E270100U, 0xD65F03C0U}; // fmov s0, w8; ret
+  static constexpr uint32_t BadFadd[] = {0x1E212800U, 0xD65F03C0U}; // fadd s0, s0, s1; ret
+  CHECK(FEXCore::VerifyArm64ECPureLeaf(BadDst, std::size(BadDst)) == 0);
+  CHECK(FEXCore::VerifyArm64ECPureLeaf(BadToFp, std::size(BadToFp)) == 0);
+  CHECK(FEXCore::VerifyArm64ECPureLeaf(BadFadd, std::size(BadFadd)) == 0);
 }
 
 TEST_CASE("Arm64ECFastLeaves - VerifyWineTlsSetValueBody accepts valid Wine/llvm-mingw bodies and rejects mutations") {

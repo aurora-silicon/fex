@@ -1958,7 +1958,11 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
   }
 
   // Reject IAT hop scratch registers that clobber live argument registers for this leaf kind.
-  if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue) {
+  if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove || Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet) {
+    if ((Chain.ClobberedRegMask & ((1U << 0) | (1U << 1) | (1U << 2))) != 0) {
+      return false;
+    }
+  } else if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue) {
     if ((Chain.ClobberedRegMask & ((1U << 0) | (1U << 1))) != 0) {
       return false;
     }
@@ -2186,6 +2190,11 @@ void InitArm64ECFastLeaves(HMODULE NtDll) {
     RegisterNtDllFastLeaf(NtDll, Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg);
   }
 
+  // Standard ISO C / Win64 ABI memory operations (single-4K-page fast leaves).
+  RegisterNtDllFastLeaf(NtDll, "memcpy", FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove);
+  RegisterNtDllFastLeaf(NtDll, "memmove", FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove);
+  RegisterNtDllFastLeaf(NtDll, "memset", FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet);
+
   LogMan::Msg::IFmt("FEX: Registered {} ARM64EC fast-leaf ntdll exports (qpc_info={})", FastLeafCount.load(std::memory_order_relaxed),
                     WineQpcArm64InfoPtr.load(std::memory_order_relaxed) != 0);
 }
@@ -2345,12 +2354,30 @@ constexpr const char* KernelDirect1ArgLeafExports[] = {
   "QueryUnbiasedInterruptTime", "QueryInterruptTime",
 };
 
+// Standard ISO C / Win64 ABI CRT memory operations (x0=dst, x1=src/c, x2=len -> x8=dst).
+constexpr const char* CrtMemMoveLeafExports[] = {
+  "memcpy", "memmove",
+};
+constexpr const char* CrtMemSetLeafExports[] = {
+  "memset",
+};
+
+// Bit-inspecting CRT float/double classification leaves (fmov Wd, Sn / Xd, Dn + pure integer).
+// Each body is verified by VerifyArm64ECPureLeaf at registration time.
+constexpr const char* CrtDirect0ArgLeafExports[] = {
+  "_fdclass", "_dclass", "_ldclass", "_o__fdclass", "_o__dclass", "_o__ldclass",
+  "_fdsign", "_dsign", "_ldsign", "_o__fdsign", "_o__dsign", "_o__ldsign",
+  "_finite", "_finitef", "_o__finite", "_o__finitef",
+  "_isnan", "_isnanf", "_o__isnan", "_o__isnanf",
+};
+
 struct KernelLeafModule {
   std::atomic<uint64_t> Base {};
   std::atomic<uint64_t> End {};
   std::atomic<bool> Done {};
 };
-std::array<KernelLeafModule, 2> KernelLeafModules {};
+// 0=kernelbase.dll, 1=kernel32.dll, 2=ucrtbase.dll, 3=msvcrt.dll, 4=vcruntime140.dll
+std::array<KernelLeafModule, 5> KernelLeafModules {};
 
 bool AsciiIEquals(const char* A, const char* B) {
   for (;; ++A, ++B) {
@@ -2462,16 +2489,17 @@ enum class KernelLeafRegistration { NotKernel, Registered, AlreadyDone, Deferred
 // it exclusively. The holders' spans are short (one syscall), so retry for up to ~1 ms; if still
 // busy, report Deferred so the block stays out of the DiskCache and a later compile registers.
 KernelLeafRegistration TryRegisterKernelDirectLeaves(uint64_t NativeECAddress) {
-  const bool AllDone = KernelLeafModules[0].Done.load(std::memory_order_acquire) && KernelLeafModules[1].Done.load(std::memory_order_acquire);
-  if (AllDone) {
-    return KernelLeafRegistration::NotKernel;
-  }
+  bool AllDone = true;
   for (const auto& Module : KernelLeafModules) {
+    const bool Done = Module.Done.load(std::memory_order_acquire);
+    AllDone = AllDone && Done;
     const auto Base = Module.Base.load(std::memory_order_acquire);
-    if (Base && NativeECAddress >= Base && NativeECAddress < Module.End.load(std::memory_order_acquire) &&
-        Module.Done.load(std::memory_order_acquire)) {
+    if (Base && NativeECAddress >= Base && NativeECAddress < Module.End.load(std::memory_order_acquire) && Done) {
       return KernelLeafRegistration::AlreadyDone;
     }
+  }
+  if (AllDone) {
+    return KernelLeafRegistration::NotKernel;
   }
 
   MEMORY_BASIC_INFORMATION Info {};
@@ -2489,10 +2517,22 @@ KernelLeafRegistration TryRegisterKernelDirectLeaves(uint64_t NativeECAddress) {
   }
   const char* ModuleName = reinterpret_cast<const char*>(Base + Exports->Name);
   size_t Slot {};
+  bool IsKernelModule = false;
+  bool IsCrtFloatModule = false;
   if (AsciiIEquals(ModuleName, "kernelbase.dll")) {
     Slot = 0;
+    IsKernelModule = true;
   } else if (AsciiIEquals(ModuleName, "kernel32.dll")) {
     Slot = 1;
+    IsKernelModule = true;
+  } else if (AsciiIEquals(ModuleName, "ucrtbase.dll")) {
+    Slot = 2;
+    IsCrtFloatModule = true;
+  } else if (AsciiIEquals(ModuleName, "msvcrt.dll")) {
+    Slot = 3;
+    IsCrtFloatModule = true;
+  } else if (AsciiIEquals(ModuleName, "vcruntime140.dll")) {
+    Slot = 4;
   } else {
     return KernelLeafRegistration::NotKernel;
   }
@@ -2531,31 +2571,51 @@ KernelLeafRegistration TryRegisterKernelDirectLeaves(uint64_t NativeECAddress) {
   };
 
   size_t Registered = 0;
-  for (const auto& Spec : KernelInlineTEBLeafExports) {
-    if (RegisterKernelExport(Spec.Name, Spec.Kind) || RegisterKernelExport(Spec.Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg)) {
+  if (IsKernelModule) {
+    for (const auto& Spec : KernelInlineTEBLeafExports) {
+      if (RegisterKernelExport(Spec.Name, Spec.Kind) || RegisterKernelExport(Spec.Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg)) {
+        ++Registered;
+      }
+    }
+    for (const char* Name : KernelDirect0ArgLeafExports) {
+      if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg)) {
+        ++Registered;
+      }
+    }
+    for (const char* Name : KernelDirect1ArgLeafExports) {
+      if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg)) {
+        ++Registered;
+      }
+    }
+    if (RegisterKernelExport("TlsSetValue", FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue)) {
       ++Registered;
     }
-  }
-  for (const char* Name : KernelDirect0ArgLeafExports) {
-    if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg)) {
+    const uint32_t FastQPCBit = 1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC);
+    if (WineQpcArm64InfoPtr.load(std::memory_order_acquire) != 0 && (RevokedFastLeafMask.load(std::memory_order_acquire) & FastQPCBit) == 0 &&
+        RegisterKernelExport("QueryPerformanceCounter", FEXCore::HLE::Arm64ECFastLeafKind::FastQPC)) {
       ++Registered;
     }
-  }
-  for (const char* Name : KernelDirect1ArgLeafExports) {
-    if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg)) {
-      ++Registered;
+  } else {
+    for (const char* Name : CrtMemMoveLeafExports) {
+      if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove)) {
+        ++Registered;
+      }
     }
-  }
-  if (RegisterKernelExport("TlsSetValue", FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue)) {
-    ++Registered;
-  }
-  const uint32_t FastQPCBit = 1U << FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::FastQPC);
-  if (WineQpcArm64InfoPtr.load(std::memory_order_acquire) != 0 && (RevokedFastLeafMask.load(std::memory_order_acquire) & FastQPCBit) == 0 &&
-      RegisterKernelExport("QueryPerformanceCounter", FEXCore::HLE::Arm64ECFastLeafKind::FastQPC)) {
-    ++Registered;
+    for (const char* Name : CrtMemSetLeafExports) {
+      if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet)) {
+        ++Registered;
+      }
+    }
+    if (IsCrtFloatModule) {
+      for (const char* Name : CrtDirect0ArgLeafExports) {
+        if (RegisterKernelExport(Name, FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg)) {
+          ++Registered;
+        }
+      }
+    }
   }
   Module.Done.store(true, std::memory_order_release);
-  LogMan::Msg::IFmt("FEX: Registered {} ARM64EC direct leaves in {}", Registered, ModuleName);
+  LogMan::Msg::IFmt("FEX: Registered {} ARM64EC fast leaves in {}", Registered, ModuleName);
   return KernelLeafRegistration::Registered;
 }
 
@@ -2721,6 +2781,10 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
       const bool RevokedDirectWriteX1 = IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1);
       Frame->Thread->FastLeafTlsSetValue =
         IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue) ? Addrs.LeafFallbackEC : Addrs.FastLeafTlsSetValue;
+      Frame->Thread->FastLeafMemMove =
+        IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove) ? Addrs.LeafFallbackEC : Addrs.FastLeafMemMove;
+      Frame->Thread->FastLeafMemSet =
+        IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet) ? Addrs.LeafFallbackEC : Addrs.FastLeafMemSet;
       const uint64_t DirectFallback = Addrs.DirectLeafFallbackEC ? Addrs.DirectLeafFallbackEC : Addrs.LeafFallbackEC;
       Frame->Thread->DirectCallECLeaf0ArgDirect = RevokedDirect0 ? DirectFallback : Addrs.DirectCallECLeaf0ArgDirect;
       Frame->Thread->DirectCallECLeaf1ArgDirect = RevokedDirect1 ? DirectFallback : Addrs.DirectCallECLeaf1ArgDirect;

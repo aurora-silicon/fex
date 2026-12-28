@@ -89,6 +89,8 @@ struct Arm64ECTrampolineIslandOffsets {
   size_t FastLeafGetCurrentThread {};
   size_t FastLeafGetCurrentProcess {};
   size_t FastLeafGetProcessHeap {};
+  size_t FastLeafMemMove {};
+  size_t FastLeafMemSet {};
 };
 
 struct Arm64ECTrampolineLayout {
@@ -117,7 +119,9 @@ struct Arm64ECTrampolineLayout {
   static constexpr size_t FastGetCurrentThreadOffset = FastSetLastErrorOffset + LeafTrampolineSize;
   static constexpr size_t FastGetCurrentProcessOffset = FastGetCurrentThreadOffset + LeafTrampolineSize;
   static constexpr size_t FastGetProcessHeapOffset = FastGetCurrentProcessOffset + LeafTrampolineSize;
-  static constexpr size_t RawSize = FastGetProcessHeapOffset + LeafTrampolineSize;
+  static constexpr size_t FastMemMoveOffset = FastGetProcessHeapOffset + LeafTrampolineSize;
+  static constexpr size_t FastMemSetOffset = FastMemMoveOffset + LeafTrampolineSize;
+  static constexpr size_t RawSize = FastMemSetOffset + LeafTrampolineSize;
   static constexpr size_t TotalAlignedSize = (RawSize + 15U) & ~size_t {15U};
 
   static constexpr size_t OffsetOf(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
@@ -143,6 +147,8 @@ struct Arm64ECTrampolineLayout {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread: return FastGetCurrentThreadOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess: return FastGetCurrentProcessOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: return FastGetProcessHeapOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove: return FastMemMoveOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet: return FastMemSetOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::None:
     case FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable:
     default: return ExitTrampolineOffset;
@@ -197,6 +203,8 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   EmitLeafTramp(Offsets.FastLeafGetCurrentThread);
   EmitLeafTramp(Offsets.FastLeafGetCurrentProcess);
   EmitLeafTramp(Offsets.FastLeafGetProcessHeap);
+  EmitLeafTramp(Offsets.FastLeafMemMove);
+  EmitLeafTramp(Offsets.FastLeafMemSet);
 
   while ((Emit.GetCursorAddress<uintptr_t>() - Base) < Arm64ECTrampolineLayout::TotalAlignedSize) {
     Emit.nop();
@@ -524,7 +532,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   // ---------------------------------------------------------------------------
   // FastLeaf_EnterCS / FastLeaf_LeaveCS / Wine SRWLock stubs (requires FEAT_LSE `casal` / `ldaddal`)
   // Kept byte-for-byte in their exact pre-existing Dispatcher order and alignment; compact
-  // pure-ARM64 TEB/TLS stubs are appended after FastLeafReleaseSRWEx below.
+  // pure-ARM64 TEB/TLS and CRT memory stubs are appended after FastLeafReleaseSRWEx below.
   // ---------------------------------------------------------------------------
   const auto EmitCallRetReturn = [&]() {
     Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
@@ -811,6 +819,245 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldr(XReg::x8, XReg::x10, 0x30);
   EmitCallRetReturn();
 
+  // ---------------------------------------------------------------------------
+  // FastLeaf_MemMove (memcpy / memmove: x0=dst, x1=src, x2=len -> x8=dst)
+  // Overlap-safe single-4K-page NEON/GPR fast leaf staying in InSimulation == 1.
+  // Uses only non-SRA scratch registers (x10..x14, q16..q19), preserving all guest
+  // GPRs (x0..x5, x8 until return, x9, x17, x23) and all 16 guest XMM regs (v0..v15).
+  // Every path reads src before writing any byte to dst, and single-4K-page guards on
+  // both dst and src guarantee any fault happens with zero bytes modified so
+  // TryReplayArm64ECFastLeafFault can replay cleanly to LeafFallbackEC.
+  // ---------------------------------------------------------------------------
+  {
+    ForwardLabel l_MmDone;
+    ForwardLabel l_MmSmall;
+    ForwardLabel l_MmLt16;
+    ForwardLabel l_MmLt8;
+    ForwardLabel l_MmLt4;
+    ForwardLabel l_MmLt2;
+    ForwardLabel l_MmBackward;
+    BackwardLabel l_MmFwdLoop;
+    ForwardLabel l_MmFwdTail;
+    BackwardLabel l_MmBwdLoop;
+    ForwardLabel l_MmBwdTail;
+
+    AlignCode16();
+    Addrs.FastLeafMemMove = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    (void)Emit.cbz(Size::i64Bit, Reg::r2, &l_MmDone);
+    Emit.cmp(Size::i64Bit, Reg::r2, 4096);
+    (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+    Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r10, Reg::r2);
+    Emit.cmp(Size::i64Bit, Reg::r10, 0x1000);
+    (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+    Emit.and_(Size::i64Bit, Reg::r10, Reg::r1, 0xfff);
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r10, Reg::r2);
+    Emit.cmp(Size::i64Bit, Reg::r10, 0x1000);
+    (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+
+    Addrs.FastLeafMemMoveFaultStart = Emit.GetCursorAddress<uint64_t>();
+    Emit.cmp(Size::i64Bit, Reg::r2, 32);
+    (void)Emit.b(Condition::CC_LO, &l_MmSmall);
+
+    // len in [32, 4096]: preload head 32B (q16,q17) and tail 32B (q18,q19) before any store.
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 32);
+    Emit.add(Size::i64Bit, Reg::r11, Reg::r1, Reg::r10);
+    Emit.ldp<IndexType::OFFSET>(QReg::q16, QReg::q17, Reg::r1, 0);
+    Emit.ldp<IndexType::OFFSET>(QReg::q18, QReg::q19, Reg::r11, 0);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+
+    // Overlap check: dst == src -> done (src already probed); (dst - src) < len -> backward.
+    Emit.subs(Size::i64Bit, Reg::r13, Reg::r0, Reg::r1);
+    (void)Emit.b(Condition::CC_EQ, &l_MmDone);
+    Emit.cmp(Size::i64Bit, Reg::r13, Reg::r2);
+    (void)Emit.b(Condition::CC_LO, &l_MmBackward);
+
+    // Forward copy (dst < src or disjoint):
+    Emit.stp<IndexType::OFFSET>(QReg::q16, QReg::q17, Reg::r0, 0);
+    Emit.cmp(Size::i64Bit, Reg::r10, 32);
+    (void)Emit.b(Condition::CC_LS, &l_MmFwdTail);
+    Emit.add(Size::i64Bit, Reg::r13, Reg::r1, 32);
+    Emit.add(Size::i64Bit, Reg::r14, Reg::r0, 32);
+    (void)Emit.Bind(&l_MmFwdLoop);
+    Emit.ldp<IndexType::POST>(QReg::q16, QReg::q17, Reg::r13, 32);
+    Emit.stp<IndexType::POST>(QReg::q16, QReg::q17, Reg::r14, 32);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r10, 32);
+    Emit.cmp(Size::i64Bit, Reg::r10, 32);
+    (void)Emit.b(Condition::CC_HI, &l_MmFwdLoop);
+    (void)Emit.Bind(&l_MmFwdTail);
+    Emit.stp<IndexType::OFFSET>(QReg::q18, QReg::q19, Reg::r12, 0);
+    (void)Emit.b(&l_MmDone);
+
+    // Backward copy (src < dst < src + len):
+    (void)Emit.Bind(&l_MmBackward);
+    Emit.stp<IndexType::OFFSET>(QReg::q18, QReg::q19, Reg::r12, 0);
+    Emit.cmp(Size::i64Bit, Reg::r10, 32);
+    (void)Emit.b(Condition::CC_LS, &l_MmBwdTail);
+    (void)Emit.Bind(&l_MmBwdLoop);
+    Emit.ldp<IndexType::PRE>(QReg::q18, QReg::q19, Reg::r11, -32);
+    Emit.stp<IndexType::PRE>(QReg::q18, QReg::q19, Reg::r12, -32);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r10, 32);
+    Emit.cmp(Size::i64Bit, Reg::r10, 32);
+    (void)Emit.b(Condition::CC_HI, &l_MmBwdLoop);
+    (void)Emit.Bind(&l_MmBwdTail);
+    Emit.stp<IndexType::OFFSET>(QReg::q16, QReg::q17, Reg::r0, 0);
+    (void)Emit.b(&l_MmDone);
+
+    // Small copies [1, 31]: load all source bytes before any store.
+    (void)Emit.Bind(&l_MmSmall);
+    Emit.cmp(Size::i64Bit, Reg::r2, 16);
+    (void)Emit.b(Condition::CC_LO, &l_MmLt16);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 16);
+    Emit.add(Size::i64Bit, Reg::r11, Reg::r1, Reg::r10);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.ldr(QReg::q16, Reg::r1, 0);
+    Emit.ldr(QReg::q17, Reg::r11, 0);
+    Emit.str(QReg::q16, Reg::r0, 0);
+    Emit.str(QReg::q17, Reg::r12, 0);
+    (void)Emit.b(&l_MmDone);
+
+    (void)Emit.Bind(&l_MmLt16);
+    Emit.cmp(Size::i64Bit, Reg::r2, 8);
+    (void)Emit.b(Condition::CC_LO, &l_MmLt8);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 8);
+    Emit.add(Size::i64Bit, Reg::r11, Reg::r1, Reg::r10);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.ldr(XReg::x13, Reg::r1, 0);
+    Emit.ldr(XReg::x14, Reg::r11, 0);
+    Emit.str(XReg::x13, Reg::r0, 0);
+    Emit.str(XReg::x14, Reg::r12, 0);
+    (void)Emit.b(&l_MmDone);
+
+    (void)Emit.Bind(&l_MmLt8);
+    Emit.cmp(Size::i64Bit, Reg::r2, 4);
+    (void)Emit.b(Condition::CC_LO, &l_MmLt4);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 4);
+    Emit.add(Size::i64Bit, Reg::r11, Reg::r1, Reg::r10);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.ldr(WReg::w13, Reg::r1, 0);
+    Emit.ldr(WReg::w14, Reg::r11, 0);
+    Emit.str(WReg::w13, Reg::r0, 0);
+    Emit.str(WReg::w14, Reg::r12, 0);
+    (void)Emit.b(&l_MmDone);
+
+    (void)Emit.Bind(&l_MmLt4);
+    Emit.cmp(Size::i64Bit, Reg::r2, 2);
+    (void)Emit.b(Condition::CC_LO, &l_MmLt2);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 1);
+    Emit.add(Size::i64Bit, Reg::r11, Reg::r1, Reg::r10);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.ldrh(WReg::w13, Reg::r1, 0);
+    Emit.ldrb(WReg::w14, Reg::r11, 0);
+    Emit.strh(WReg::w13, Reg::r0, 0);
+    Emit.strb(WReg::w14, Reg::r12, 0);
+    (void)Emit.b(&l_MmDone);
+
+    (void)Emit.Bind(&l_MmLt2);
+    Emit.ldrb(WReg::w13, Reg::r1, 0);
+    Emit.strb(WReg::w13, Reg::r0, 0);
+
+    Addrs.FastLeafMemMoveFaultEnd = Emit.GetCursorAddress<uint64_t>();
+    (void)Emit.Bind(&l_MmDone);
+    Emit.mov(XReg::x8, XReg::x0);
+    EmitCallRetReturn();
+  }
+
+  // ---------------------------------------------------------------------------
+  // FastLeaf_MemSet (memset: x0=dst, w1=c, x2=len -> x8=dst)
+  // Single-4K-page NEON/GPR fast leaf staying in InSimulation == 1.
+  // Uses only non-SRA scratch registers (x10..x13, q16), preserving all guest
+  // GPRs (x0..x5, x8 until return, x9, x17, x23) and all 16 guest XMM regs (v0..v15).
+  // ---------------------------------------------------------------------------
+  {
+    ForwardLabel l_MsDone;
+    ForwardLabel l_MsSmall;
+    ForwardLabel l_MsLt16;
+    ForwardLabel l_MsLt8;
+    ForwardLabel l_MsLt4;
+    ForwardLabel l_MsLt2;
+    BackwardLabel l_MsLoop;
+    ForwardLabel l_MsTail;
+
+    AlignCode16();
+    Addrs.FastLeafMemSet = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    (void)Emit.cbz(Size::i64Bit, Reg::r2, &l_MsDone);
+    Emit.cmp(Size::i64Bit, Reg::r2, 4096);
+    (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+    Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r10, Reg::r2);
+    Emit.cmp(Size::i64Bit, Reg::r10, 0x1000);
+    (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+
+    Emit.dup(SubRegSize::i8Bit, QReg::q16, Reg::r1);
+
+    Addrs.FastLeafMemSetFaultStart = Emit.GetCursorAddress<uint64_t>();
+    Emit.cmp(Size::i64Bit, Reg::r2, 32);
+    (void)Emit.b(Condition::CC_LO, &l_MsSmall);
+
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 32);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.mov(XReg::x11, XReg::x0);
+    Emit.mov(XReg::x13, XReg::x2);
+    Emit.cmp(Size::i64Bit, Reg::r13, 32);
+    (void)Emit.b(Condition::CC_LS, &l_MsTail);
+    (void)Emit.Bind(&l_MsLoop);
+    Emit.stp<IndexType::POST>(QReg::q16, QReg::q16, Reg::r11, 32);
+    Emit.sub(Size::i64Bit, Reg::r13, Reg::r13, 32);
+    Emit.cmp(Size::i64Bit, Reg::r13, 32);
+    (void)Emit.b(Condition::CC_HI, &l_MsLoop);
+    (void)Emit.Bind(&l_MsTail);
+    Emit.stp<IndexType::OFFSET>(QReg::q16, QReg::q16, Reg::r12, 0);
+    (void)Emit.b(&l_MsDone);
+
+    (void)Emit.Bind(&l_MsSmall);
+    Emit.cmp(Size::i64Bit, Reg::r2, 16);
+    (void)Emit.b(Condition::CC_LO, &l_MsLt16);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 16);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.str(QReg::q16, Reg::r0, 0);
+    Emit.str(QReg::q16, Reg::r12, 0);
+    (void)Emit.b(&l_MsDone);
+
+    (void)Emit.Bind(&l_MsLt16);
+    Emit.cmp(Size::i64Bit, Reg::r2, 8);
+    (void)Emit.b(Condition::CC_LO, &l_MsLt8);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 8);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.str(DReg::d16, Reg::r0, 0);
+    Emit.str(DReg::d16, Reg::r12, 0);
+    (void)Emit.b(&l_MsDone);
+
+    (void)Emit.Bind(&l_MsLt8);
+    Emit.cmp(Size::i64Bit, Reg::r2, 4);
+    (void)Emit.b(Condition::CC_LO, &l_MsLt4);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 4);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.str(SReg::s16, Reg::r0, 0);
+    Emit.str(SReg::s16, Reg::r12, 0);
+    (void)Emit.b(&l_MsDone);
+
+    (void)Emit.Bind(&l_MsLt4);
+    Emit.cmp(Size::i64Bit, Reg::r2, 2);
+    (void)Emit.b(Condition::CC_LO, &l_MsLt2);
+    Emit.sub(Size::i64Bit, Reg::r10, Reg::r2, 1);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r0, Reg::r10);
+    Emit.sturh(VReg::v16, Reg::r0, 0);
+    Emit.strb(WReg::w1, Reg::r12, 0);
+    (void)Emit.b(&l_MsDone);
+
+    (void)Emit.Bind(&l_MsLt2);
+    Emit.strb(WReg::w1, Reg::r0, 0);
+
+    Addrs.FastLeafMemSetFaultEnd = Emit.GetCursorAddress<uint64_t>();
+    (void)Emit.Bind(&l_MsDone);
+    Emit.mov(XReg::x8, XReg::x0);
+    EmitCallRetReturn();
+  }
+
   return Addrs;
 }
 
@@ -989,6 +1236,8 @@ struct Arm64ECIndirectTrampolineOffsets {
   size_t FastLeafGetCurrentThread {};
   size_t FastLeafGetCurrentProcess {};
   size_t FastLeafGetProcessHeap {};
+  size_t FastLeafMemMove {};
+  size_t FastLeafMemSet {};
 
   constexpr size_t OffsetOfFastLeaf(FEXCore::HLE::Arm64ECFastLeafKind Kind) const {
     switch (Kind) {
@@ -1013,6 +1262,8 @@ struct Arm64ECIndirectTrampolineOffsets {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread: return FastLeafGetCurrentThread;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess: return FastLeafGetCurrentProcess;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: return FastLeafGetProcessHeap;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove: return FastLeafMemMove;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet: return FastLeafMemSet;
     default: return 0;
     }
   }
