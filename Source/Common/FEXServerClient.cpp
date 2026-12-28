@@ -150,7 +150,7 @@ fextl::string GetServerSocketName() {
   return ServerSocketPath;
 }
 
-fextl::string GetServerSocketPath(bool ForceTmp) {
+fextl::string GetServerSocketPath(bool ForceTmp, [[maybe_unused]] std::string_view SteamTmp) {
   fextl::string name {};
   fextl::string Folder {};
 #ifndef FEX_STEAM_SUPPORT
@@ -177,7 +177,7 @@ fextl::string GetServerSocketPath(bool ForceTmp) {
       return {};
     }
 
-    Folder = fextl::fmt::format("/tmp/fex-{}", ::geteuid());
+    Folder = fextl::fmt::format("{}/fex-{}", SteamTmp, ::geteuid());
     if (!FHU::Filesystem::CreatePrivateDirectory(Folder)) {
       LogMan::Msg::EFmt("'{}' can't be used for the FEXServer socket: it must be a folder of this user with mode 0700", Folder);
       return {};
@@ -197,11 +197,11 @@ fextl::string GetServerSocketPath(bool ForceTmp) {
   }
 }
 
-fextl::string GetUsableServerSocketPath() {
+fextl::string GetUsableServerSocketPath(std::string_view SteamTmp) {
   auto Path = GetServerSocketPath(false);
   if (Path.size() > sizeof(sockaddr_un::sun_path) - 1) {
     LogMan::Msg::EFmt("Socket path '{}' too large for Unix domain sockets. Moving to tmp", Path);
-    Path = GetServerSocketPath(true);
+    Path = GetServerSocketPath(true, SteamTmp);
     if (Path.size() > sizeof(sockaddr_un::sun_path) - 1) {
       LogMan::Msg::EFmt("Socket path '{}' is too large as well", Path);
       return {};

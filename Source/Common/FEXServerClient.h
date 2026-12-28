@@ -64,13 +64,17 @@ fextl::string GetServerRootFSLockFile();
 fextl::string GetTempFolder();
 fextl::string GetServerMountFolder();
 fextl::string GetServerSocketName();
-fextl::string GetServerSocketPath(bool ForceTmp);
+/**
+ * @param ForceTmp Get the fallback for a path that doesn't fit in sun_path
+ * @param SteamTmp The folder where the Steam build creates its private folder for the fallback. Only tests change it
+ */
+fextl::string GetServerSocketPath(bool ForceTmp, std::string_view SteamTmp = "/tmp");
 /**
  * @brief Picks the socket path that FEXServer and its clients use
  *
  * @return GetServerSocketPath(false) if it fits in sun_path, else GetServerSocketPath(true). Empty if that one can't be used
  */
-fextl::string GetUsableServerSocketPath();
+fextl::string GetUsableServerSocketPath(std::string_view SteamTmp = "/tmp");
 void UnlinkServerSocketPath();
 int GetServerFD();
 
