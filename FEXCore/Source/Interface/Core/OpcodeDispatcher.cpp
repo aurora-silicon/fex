@@ -1396,9 +1396,13 @@ void OpDispatchBuilder::TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
   // TEST is an instruction that does an AND between the sources
   // Result isn't stored in result, only writes to flags
   Ref Src = LoadSourceGPR(Op, Op->Src[SrcIndex], Op->Flags, {.AllowUpperGarbage = true});
+  const bool SameGPR = !DestRAX && Op->Dest.IsGPR() && Op->Src[SrcIndex].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[SrcIndex].Data.GPR.GPR &&
+                       Op->Dest.Data.GPR.HighBits == Op->Src[SrcIndex].Data.GPR.HighBits;
   Ref Dest {};
   if (DestRAX) {
     Dest = LoadGPRRegister(X86State::REG_RAX, OpSizeFromSrc(Op), 0, true);
+  } else if (SameGPR) {
+    Dest = Src;
   } else {
     Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   }
@@ -2501,7 +2505,7 @@ void OpDispatchBuilder::BLSIBMIOp(OpcodeArgs) {
   auto Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
 
   if (!CTX->HostFeatures.SupportsFlagM) {
-    // SUBS(0, Src) computes -Src and sets host Z = (Src == 0).
+    // SUBS(0, Src) computes -Src and sets host Z = (Src == 0) and host C = (Src == 0).
     // When Src != 0 (NEQ), CCMN Result, #0 sets exact SF, ZF=0, C=0 (inverted x86 CF=1), V=0.
     // When Src == 0 (EQ), force NZCV = 0x6 (N=0, Z=1, C=1 -> inverted x86 CF=0, V=0).
     HandleNZCVWrite();
@@ -2933,6 +2937,24 @@ void OpDispatchBuilder::RCROp1Bit(OpcodeArgs) {
   const auto Size = GetSrcBitSize(Op);
   auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
   Ref Res;
+
+  if (CTX->HostFeatures.SupportsFlagM && Size == 64) {
+    // Combine NewCF = Dest[0] (bit 0) and NewOF = Dest[63] ^ CF (bit 63) so a single
+    // RMIF #63 writes bit 0 -> C (non-inverted) and bit 63 -> V while preserving N/Z/P/A.
+    Ref CV = _XorShift(OpSize::i64Bit, Dest, CF, ShiftType::LSL, 63);
+    DropFloatCompareFlags();
+    if (NZCVDirty && CachedNZCV) {
+      _StoreNZCV(CachedNZCV);
+    }
+    CachedNZCV = nullptr;
+    NZCVDirty = false;
+    _RmifNZCV(CV, 63, 0b0011 /* nzCV */);
+    CFInverted = false;
+
+    Res = _Extr(OpSize::i64Bit, CF, Dest, 1);
+    StoreResultGPR(Op, Res);
+    return;
+  }
 
   if (!CTX->HostFeatures.SupportsFlagM && (Size == 32 || Size == 64)) {
     // Combine !NewCF = Dest[0] ^ 1 (bit 0) and NewOF = Dest[Size-1] ^ CF (bit Size-1)

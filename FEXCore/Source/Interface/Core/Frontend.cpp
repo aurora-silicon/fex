@@ -1785,15 +1785,15 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x6A: // PUSH imm
       case 0x84:
       case 0x85: // TEST
-      case 0x90: // NOP
       case 0xA8:
       case 0xA9: // TEST AL/EAX/RAX, imm
       case 0xF5: // CMC
       case 0xF8: // CLC
       case 0xF9: // STC
         return true;
-      default:
-        return false;
+      case 0x90: // NOP (REX.B 0x90 is XCHG r8, rax)
+        return (Inst.Flags & X86Tables::DecodeFlags::FLAG_REX_XGPR_B) == 0;
+      default: return false;
       }
     }
     if (InTable(Info, X86Tables::PrimaryInstGroupOps)) {
@@ -1853,6 +1853,15 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       }
       if (Inst.OPRaw == 0xC9) {
         return Reg == FEXCore::X86State::REG_RSP || Reg == FEXCore::X86State::REG_RBP;
+      }
+      if (Inst.OPRaw == 0x86 || Inst.OPRaw == 0x87) {
+        // XCHG r, r writes both Dest and Src[0].
+        return (Inst.Dest.IsGPR() && !Inst.Dest.Data.GPR.HighBits && Inst.Dest.Data.GPR.GPR == Reg) ||
+               (Inst.Src[0].IsGPR() && !Inst.Src[0].Data.GPR.HighBits && Inst.Src[0].Data.GPR.GPR == Reg);
+      }
+      if ((Inst.OPRaw >= 0x91 && Inst.OPRaw <= 0x97) || (Inst.OPRaw == 0x90 && (Inst.Flags & X86Tables::DecodeFlags::FLAG_REX_XGPR_B) != 0)) {
+        // XCHG rAX, reg writes both RAX and Dest.
+        return Reg == FEXCore::X86State::REG_RAX || (Inst.Dest.IsGPR() && !Inst.Dest.Data.GPR.HighBits && Inst.Dest.Data.GPR.GPR == Reg);
       }
     }
     if (VEXTable && InTable(Info, *VEXTable) && Inst.OP == VexOp(2, 0b11, 0xF6)) {
@@ -2088,6 +2097,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x85:          // TEST r/m, r
       case 0x88 ... 0x8B: // MOV GPR/mem-load/mem-store (explicitly excludes 0x8C/0x8E segment moves)
       case 0x8D:          // LEA
+      case 0x90 ... 0x97: // NOP (0x90) / XCHG rAX, reg (InstModifiesRSP rejects xchg rsp, rax)
       case 0x98:          // CBW/CWDE/CDQE
       case 0x99:          // CWD/CDQ/CQO
       case 0xA8:          // TEST AL, imm8
@@ -2098,10 +2108,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0xF8:          // CLC
       case 0xF9:          // STC
         return true;
-      case 0x90: // NOP (exclude REX.B XCHG r8, rax)
-        return (Inst.Flags & X86Tables::DecodeFlags::FLAG_REX_XGPR_B) == 0;
-      default:
-        return false;
+      case 0x86: // XCHG r8, r8 (reg-reg only; memory XCHG has implicit LOCK)
+      case 0x87: // XCHG r, r (reg-reg only; memory XCHG has implicit LOCK)
+        return Inst.Dest.IsGPR() && Inst.Src[0].IsGPR();
+      default: return false;
       }
     }
 
@@ -3929,20 +3939,28 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
     if (Inst.Flags & (DecodeFlags::FLAG_SEGMENTS | DecodeFlags::FLAG_ADDRESS_SIZE | DecodeFlags::FLAG_LOCK)) {
       return false;
     }
-    if (!Inst.Src[0].IsSIB()) {
-      return false;
+    if (Inst.Src[0].IsSIB()) {
+      const auto& SIB = Inst.Src[0].Data.SIB;
+      if (SIB.Index == FEXCore::X86State::REG_INVALID || SIB.Index > FEXCore::X86State::REG_R15 || SIB.Scale != RequiredScale) {
+        return false;
+      }
+      if (SIB.Base != FEXCore::X86State::REG_INVALID && SIB.Base > FEXCore::X86State::REG_R15) {
+        return false;
+      }
+      OutBase = SIB.Base;
+      OutIndex = SIB.Index;
+      OutDisp = SIB.Offset;
+      return true;
     }
-    const auto& SIB = Inst.Src[0].Data.SIB;
-    if (SIB.Index == FEXCore::X86State::REG_INVALID || SIB.Index > FEXCore::X86State::REG_R15 || SIB.Scale != RequiredScale) {
-      return false;
+    if (RequiredScale == 1 && Inst.Src[0].IsGPRIndirect() && !Inst.Src[0].Data.GPRIndirect.PatchableDisp &&
+        !Inst.Src[0].Data.GPRIndirect.LiveSMCDispWidth && Inst.Src[0].Data.GPRIndirect.GPR <= FEXCore::X86State::REG_R15 &&
+        Inst.Src[0].Data.GPRIndirect.Displacement != 0) {
+      OutBase = FEXCore::X86State::REG_INVALID;
+      OutIndex = Inst.Src[0].Data.GPRIndirect.GPR;
+      OutDisp = static_cast<int32_t>(Inst.Src[0].Data.GPRIndirect.Displacement);
+      return true;
     }
-    if (SIB.Base != FEXCore::X86State::REG_INVALID && SIB.Base > FEXCore::X86State::REG_R15) {
-      return false;
-    }
-    OutBase = SIB.Base;
-    OutIndex = SIB.Index;
-    OutDisp = SIB.Offset;
-    return true;
+    return false;
   };
 
   if (JmpInst.Src[0].IsSIB()) {
@@ -4023,29 +4041,52 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
           continue;
         }
 
-        auto TryMatch32BitTableLoad = [&](uint8_t ExpectedDst, uint8_t OtherReg, bool OtherClobbered) -> bool {
+        auto TryMatchOffsetTableLoad = [&](uint8_t ExpectedDst, uint8_t OtherReg, bool OtherClobbered) -> bool {
           if (OtherClobbered || !IsSimpleGPR(Inst.Dest) || Inst.Dest.Data.GPR.GPR != ExpectedDst) {
             return false;
           }
-          const bool Signed32 = IsMOVSXD(Inst) && GetDstBytes(Inst) == 8;
-          const bool Unsigned32 = IsBaseOp(Inst, 0x8B) && GetDstBytes(Inst) == 4;
-          if (!Signed32 && !Unsigned32) {
+          const uint32_t DstBytes = GetDstBytes(Inst);
+          bool Signed = false;
+          uint32_t ElemSize = 0;
+          if (IsMOVSXD(Inst) && DstBytes == 8) {
+            Signed = true;
+            ElemSize = 4;
+          } else if (IsBaseOp(Inst, 0x8B) && DstBytes == 4) {
+            Signed = false;
+            ElemSize = 4;
+          } else if (IsSecondOp(Inst, 0xBF) && DstBytes == PtrBytes) {
+            // MOVSX r32/r64, m16 (signed offset must sign-extend to full pointer width)
+            Signed = true;
+            ElemSize = 2;
+          } else if (IsSecondOp(Inst, 0xB7) && DstBytes >= 4) {
+            // MOVZX r32/r64, m16
+            Signed = false;
+            ElemSize = 2;
+          } else if (IsSecondOp(Inst, 0xBE) && DstBytes == PtrBytes) {
+            // MOVSX r32/r64, m8 (signed offset must sign-extend to full pointer width)
+            Signed = true;
+            ElemSize = 1;
+          } else if (IsSecondOp(Inst, 0xB6) && DstBytes >= 4) {
+            // MOVZX r32/r64, m8
+            Signed = false;
+            ElemSize = 1;
+          } else {
             return false;
           }
-          if (!MatchTableLoadSIB(Inst, 4, TableBaseReg, IndexReg, TableDisp)) {
+          if (!MatchTableLoadSIB(Inst, ElemSize, TableBaseReg, IndexReg, TableDisp)) {
             return false;
           }
           LoadIdx = i;
           AddBaseReg = OtherReg;
-          IsSignedOffset = Signed32;
-          EntrySize = 4;
+          IsSignedOffset = Signed;
+          EntrySize = ElemSize;
           return true;
         };
 
-        if (WritesA && TryMatch32BitTableLoad(TrackA, TrackB, BClobbered)) {
+        if (WritesA && TryMatchOffsetTableLoad(TrackA, TrackB, BClobbered)) {
           break;
         }
-        if (WritesB && TryMatch32BitTableLoad(TrackB, TrackA, AClobbered)) {
+        if (WritesB && TryMatchOffsetTableLoad(TrackB, TrackA, AClobbered)) {
           break;
         }
 
@@ -4237,7 +4278,13 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
   bool TableBaseIsRIPRel = false;
   if (TableBaseReg != FEXCore::X86State::REG_INVALID) {
     if (!ResolveConstantBase(TableBaseReg, LoadIdx, TableBaseVal, TableBaseDefinedInBlock, TableBaseIsRIPRel, TableBaseDefPC)) {
-      return false;
+      if (EntrySize == 1 && IndexReg != FEXCore::X86State::REG_INVALID &&
+          ResolveConstantBase(IndexReg, LoadIdx, TableBaseVal, TableBaseDefinedInBlock, TableBaseIsRIPRel, TableBaseDefPC)) {
+        // Scale-1 `[idx + base]` SIB has symmetric Base and Index; swap when Index holds the constant base.
+        std::swap(TableBaseReg, IndexReg);
+      } else {
+        return false;
+      }
     }
   }
 
@@ -4326,6 +4373,32 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
     return false;
   };
 
+  auto TryMatchTestPowerOf2Bound = [&](const X86Tables::DecodedInst& Inst, uint8_t Reg) -> uint16_t {
+    uint64_t TestImm = 0;
+    uint32_t DstBytes = 0;
+    if ((Inst.OPRaw == 0xF6 || Inst.OPRaw == 0xF7) && InTable(Inst.TableInfo, X86Tables::PrimaryInstGroupOps) &&
+        X86Tables::ModRMDecoded {.Hex = Inst.ModRM}.reg <= 1 && IsSimpleGPR(Inst.Dest) && Inst.Dest.Data.GPR.GPR == Reg &&
+        (Inst.Src[1].IsLiteral() || Inst.Src[1].IsLiteralPatchable())) {
+      TestImm = Inst.Src[1].Literal();
+      DstBytes = GetDstBytes(Inst);
+    } else if ((IsBaseOp(Inst, 0xA8) || IsBaseOp(Inst, 0xA9)) && Reg == FEXCore::X86State::REG_RAX &&
+               (Inst.Src[0].IsLiteral() || Inst.Src[0].IsLiteralPatchable())) {
+      TestImm = Inst.Src[0].Literal();
+      DstBytes = GetDstBytes(Inst);
+    } else {
+      return 0;
+    }
+    if (DstBytes == 0) {
+      return 0;
+    }
+    const uint64_t WidthMask = DstBytes == 8 ? ~0ULL : ((1ULL << (DstBytes * 8U)) - 1ULL);
+    const uint64_t LowMask = (~TestImm) & WidthMask;
+    if (LowMask >= MIN_SWITCH_JUMP_TABLE_CASES - 1 && LowMask <= MAX_SWITCH_JUMP_TABLE_CASES - 1 && (((LowMask + 1) & LowMask) == 0)) {
+      return static_cast<uint16_t>(LowMask + 1);
+    }
+    return 0;
+  };
+
   // Scan current block backward from LoadIdx for `and` mask or index register aliases.
   bool IdxClobbered = false;
   for (size_t i = LoadIdx; i-- > 0;) {
@@ -4358,6 +4431,7 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
       const auto& BranchInst = Pred->DecodedInstructions[Pred->NumInstructions - 1];
       bool HasUnsignedBoundsBranch = false;
       bool IsInclusive = false;
+      bool HasTestZeroBoundsBranch = false;
       if (Fallthrough) {
         if (IsBaseOp(BranchInst, 0x77) || IsSecondOp(BranchInst, 0x87)) {
           // JA / JNBE default -> in-range is idx <= N (Count = N + 1).
@@ -4367,6 +4441,9 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
           // JAE / JNB default -> in-range is idx < N (Count = N).
           HasUnsignedBoundsBranch = true;
           IsInclusive = false;
+        } else if (IsBaseOp(BranchInst, 0x75) || IsSecondOp(BranchInst, 0x85)) {
+          // JNZ default after `test idx, ~(Pow2 - 1)` -> in-range is idx < Pow2.
+          HasTestZeroBoundsBranch = true;
         }
       } else {
         if (IsBaseOp(BranchInst, 0x76) || IsSecondOp(BranchInst, 0x86)) {
@@ -4377,22 +4454,32 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
           // JB switch_block -> in-range is idx < N (Count = N).
           HasUnsignedBoundsBranch = true;
           IsInclusive = false;
+        } else if (IsBaseOp(BranchInst, 0x74) || IsSecondOp(BranchInst, 0x84)) {
+          // JZ switch_block after `test idx, ~(Pow2 - 1)` -> in-range is idx < Pow2.
+          HasTestZeroBoundsBranch = true;
         }
       }
 
-      if (HasUnsignedBoundsBranch) {
+      if (HasUnsignedBoundsBranch || HasTestZeroBoundsBranch) {
         uint8_t PredIdx = TrackedIdx;
         for (size_t i = Pred->NumInstructions - 1; i-- > 0;) {
           const auto& Inst = Pred->DecodedInstructions[i];
-          uint64_t CmpImm = 0;
-          if (TryMatchCmpImm(Inst, PredIdx, CmpImm)) {
-            if (CmpImm <= MAX_SWITCH_JUMP_TABLE_CASES) {
-              const uint64_t Candidate = IsInclusive ? (CmpImm + 1) : CmpImm;
-              if (Candidate >= MIN_SWITCH_JUMP_TABLE_CASES && Candidate <= MAX_SWITCH_JUMP_TABLE_CASES) {
-                Count = static_cast<uint16_t>(Candidate);
+          if (HasUnsignedBoundsBranch) {
+            uint64_t CmpImm = 0;
+            if (TryMatchCmpImm(Inst, PredIdx, CmpImm)) {
+              if (CmpImm <= MAX_SWITCH_JUMP_TABLE_CASES) {
+                const uint64_t Candidate = IsInclusive ? (CmpImm + 1) : CmpImm;
+                if (Candidate >= MIN_SWITCH_JUMP_TABLE_CASES && Candidate <= MAX_SWITCH_JUMP_TABLE_CASES) {
+                  Count = static_cast<uint16_t>(Candidate);
+                }
               }
+              break;
             }
-            break;
+          } else {
+            if (const uint16_t TestCount = TryMatchTestPowerOf2Bound(Inst, PredIdx)) {
+              Count = TestCount;
+              break;
+            }
           }
           if (!IsNoFlagClobber(Inst)) {
             break;
@@ -4542,9 +4629,19 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
         TargetRIP = Addr32;
       }
     } else {
-      uint32_t RawOff = 0;
-      std::memcpy(&RawOff, &RawTable[i * 4], 4);
-      const int64_t Delta = IsSignedOffset ? static_cast<int64_t>(static_cast<int32_t>(RawOff)) : static_cast<int64_t>(RawOff);
+      int64_t Delta = 0;
+      if (EntrySize == 4) {
+        uint32_t RawOff = 0;
+        std::memcpy(&RawOff, &RawTable[i * 4], 4);
+        Delta = IsSignedOffset ? static_cast<int64_t>(static_cast<int32_t>(RawOff)) : static_cast<int64_t>(RawOff);
+      } else if (EntrySize == 2) {
+        uint16_t RawOff = 0;
+        std::memcpy(&RawOff, &RawTable[i * 2], 2);
+        Delta = IsSignedOffset ? static_cast<int64_t>(static_cast<int16_t>(RawOff)) : static_cast<int64_t>(RawOff);
+      } else {
+        const uint8_t RawOff = RawTable[i];
+        Delta = IsSignedOffset ? static_cast<int64_t>(static_cast<int8_t>(RawOff)) : static_cast<int64_t>(RawOff);
+      }
       TargetRIP = AddBaseVal + AddDisp + Delta;
       if (!Is64Bit) {
         TargetRIP &= 0xFFFFFFFFULL;

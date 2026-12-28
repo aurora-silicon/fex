@@ -922,19 +922,19 @@ constexpr auto OpKinds = [] {
 
   // Selects, absolute differences and three-way operations end in an or/xor. A select also has a VAND, but never without one of these.
   Are({OP_VOR, OP_VXOR}, KIND_VECTOR_LOGIC);
-  Want({OP_VUQSUB, OP_VANDN, OP_VNOT, OP_VXOR}, KIND_VECTOR_LOGIC);
+  Want({OP_VUQSUB, OP_VANDN, OP_VNOT, OP_VXOR, OP_VSHLI, OP_VUSHRI}, KIND_VECTOR_LOGIC);
   // An xor with a value that is equal to itself is an inversion.
-  Are({OP_VXOR}, KIND_VECTOR_XOR);
+  Are({OP_VXOR, OP_VANDN}, KIND_VECTOR_XOR);
   Want({OP_VCMPEQ}, KIND_VECTOR_XOR);
-  // Inverted operands.
-  Are({OP_VAND, OP_VBSL, OP_VNOT}, KIND_VECTOR_NOT_USER);
-  Want({OP_VNOT}, KIND_VECTOR_NOT_USER);
+  // Inverted operands and negated zero-compares.
+  Are({OP_VAND, OP_VBSL, OP_VNOT, OP_VANDN}, KIND_VECTOR_NOT_USER);
+  Want({OP_VNOT, OP_VCMPEQZ}, KIND_VECTOR_NOT_USER);
   // Multiplies by one element.
   Are({OP_VFMUL, OP_VFMLA, OP_VFNMLA, OP_VFMLS, OP_VFNMLS, OP_VMUL}, KIND_VECTOR_MULTIPLY);
   Want({OP_VDUPELEMENT}, KIND_VECTOR_MULTIPLY);
-  // Integer multiply-add. PMADDWD has a VSMULL2.
+  // Integer multiply-add and zero-operand vector add/sub folds. PMADDWD has a VSMULL2.
   Are({OP_VADD, OP_VSUB}, KIND_VECTOR_ADD_SUB);
-  Want({OP_VMUL, OP_VMULELEMENT, OP_VSMULL2}, KIND_VECTOR_ADD_SUB);
+  Want({OP_VMUL, OP_VMULELEMENT, OP_VSMULL2, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}, KIND_VECTOR_ADD_SUB);
   // Compares with zero.
   Are({OP_VCMPEQ, OP_VCMPGT}, KIND_VECTOR_COMPARE);
   Want({OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}, KIND_VECTOR_COMPARE);
@@ -4142,6 +4142,7 @@ void DeadFlagCalculationEliminination::SimplifySingleHalfVectorTests(IREmitter* 
         VTestPD,
       };
       PackKind Kind = PackKind::None;
+      bool IsCanonicalPTestOrVTestPS = false;
       Ref NonZeroNode = nullptr;
       Ref ReducedNode = nullptr;
       Ref PairNode = nullptr;
@@ -4184,6 +4185,7 @@ void DeadFlagCalculationEliminination::SimplifySingleHalfVectorTests(IREmitter* 
               const auto* PairMax = PairOp->C<IROp_VUMaxP>();
               if (PairMax->VectorLower != PairMax->VectorUpper) {
                 Kind = PackKind::VTestPS;
+                IsCanonicalPTestOrVTestPS = true;
                 ReducedNode = VecNode;
                 PairNode = Pair;
                 LowHalf = CurrentIR.GetNode(PairMax->VectorLower);
@@ -4224,6 +4226,8 @@ void DeadFlagCalculationEliminination::SimplifySingleHalfVectorTests(IREmitter* 
       uint32_t TotalMatchedUses = 0;
       bool UsesLow = false;
       bool UsesHigh = false;
+      bool MatchedPTestLow = false;
+      bool MatchedVTestLow = false;
       bool HasUnmatched = false;
 
       const uint32_t ExpectedLowBit = (Kind == PackKind::PTest) ? 0U : 31U;
@@ -4253,6 +4257,14 @@ void DeadFlagCalculationEliminination::SimplifySingleHalfVectorTests(IREmitter* 
                   TryGetInlineConst(CJ->Cmp2, Bit)) {
                 if (Bit == ExpectedLowBit) {
                   UsesLow = true;
+                  if (IsCanonicalPTestOrVTestPS) {
+                    MatchedVTestLow = true;
+                  }
+                  Users[UserCount++] = {UNode, MatchedUse::UseKind::CondJumpBit};
+                  Matched = true;
+                } else if (IsCanonicalPTestOrVTestPS && Bit == 0) {
+                  UsesLow = true;
+                  MatchedPTestLow = true;
                   Users[UserCount++] = {UNode, MatchedUse::UseKind::CondJumpBit};
                   Matched = true;
                 } else if (Bit == 63) {
@@ -4267,6 +4279,19 @@ void DeadFlagCalculationEliminination::SimplifySingleHalfVectorTests(IREmitter* 
               const bool Arg1IsBoth = UOp->Args[1] == CurWrap && TryGetInlineConst(UOp->Args[0], MaskVal) && MaskVal == ExpectedLowMask;
               if (Arg0IsBoth || Arg1IsBoth) {
                 UsesLow = true;
+                if (IsCanonicalPTestOrVTestPS) {
+                  MatchedVTestLow = true;
+                }
+                Users[UserCount++] = {UNode, MatchedUse::UseKind::TestNZ};
+                Matched = true;
+              }
+            } else if (IsCanonicalPTestOrVTestPS && UOp->Op == OP_TESTNZ && UOp->Size == OpSize::i32Bit) {
+              uint64_t MaskVal {};
+              const bool Arg0IsBoth = UOp->Args[0] == CurWrap && TryGetInlineConst(UOp->Args[1], MaskVal) && MaskVal == 1ULL;
+              const bool Arg1IsBoth = UOp->Args[1] == CurWrap && TryGetInlineConst(UOp->Args[0], MaskVal) && MaskVal == 1ULL;
+              if (Arg0IsBoth || Arg1IsBoth) {
+                UsesLow = true;
+                MatchedPTestLow = true;
                 Users[UserCount++] = {UNode, MatchedUse::UseKind::TestNZ};
                 Matched = true;
               }
@@ -4296,9 +4321,14 @@ void DeadFlagCalculationEliminination::SimplifySingleHalfVectorTests(IREmitter* 
         W = UNode->Header.Next;
       }
 
-      if (HasUnmatched || TotalMatchedUses != CodeNode->GetUses() || TotalMatchedUses == 0 || (UsesLow == UsesHigh)) {
+      if (HasUnmatched || (MatchedPTestLow && MatchedVTestLow) || TotalMatchedUses != CodeNode->GetUses() || TotalMatchedUses == 0 ||
+          (UsesLow == UsesHigh)) {
         CurWrap = NextWrap;
         continue;
+      }
+
+      if (MatchedPTestLow) {
+        Kind = PackKind::PTest;
       }
 
       Ref LiveHalf = UsesLow ? LowHalf : HighHalf;
@@ -5401,7 +5431,9 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     bool HasCandidate = false;
     bool HasMultiply = false;
     bool HasIntAddSub = false;
+    bool HasAnyIntAddSub = false;
     bool HasNotConsumer = false;
+    bool HasVAndnConsumer = false;
     bool HasZeroCmpConsumer = false;
     bool HasDup0Consumer = false;
     bool HasScalarUnaryForDup = false;
@@ -5446,7 +5478,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
 
       if (OpCode == OP_VOR || OpCode == OP_VXOR || (HasMultiply && OpCode == OP_VDUPELEMENT) ||
           (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT || OpCode == OP_VSMULL2)) ||
-          (HasNotConsumer && OpCode == OP_VNOT) || (HasZeroCmpConsumer && IsZeroVectorProducer(IROp)) ||
+          (HasAnyIntAddSub && IsZeroVectorProducer(IROp)) || (HasNotConsumer && (OpCode == OP_VNOT || OpCode == OP_VCMPEQZ)) ||
+          (HasVAndnConsumer && OpCode == OP_VCMPEQ) || (HasZeroCmpConsumer && IsZeroVectorProducer(IROp)) ||
           (HasScalarUnaryForDup && OpCode == OP_VDUPELEMENT) || (HasExtractConsumer && OpCode == OP_VINSELEMENT)) {
         HasCandidate = true;
       }
@@ -5463,7 +5496,11 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VFNMLA || OpCode == OP_VFMLS || OpCode == OP_VFNMLS || OpCode == OP_VMUL;
       HasIntAddSub |= (OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
                       (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit);
-      HasNotConsumer |= OpCode == OP_VAND || OpCode == OP_VOR || OpCode == OP_VBSL || OpCode == OP_VNOT;
+      HasAnyIntAddSub |= (OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
+                         (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit ||
+                          IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit);
+      HasNotConsumer |= OpCode == OP_VAND || OpCode == OP_VOR || OpCode == OP_VBSL || OpCode == OP_VNOT || OpCode == OP_VANDN;
+      HasVAndnConsumer |= OpCode == OP_VANDN && IROp->Size == OpSize::i128Bit;
       HasZeroCmpConsumer |= (OpCode == OP_VCMPEQ || OpCode == OP_VCMPGT) && IROp->Size == OpSize::i128Bit;
 
       if (OpCode == OP_STOREREGISTER) {
@@ -5706,6 +5743,26 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
             Out = {.OpNode = ValNode, .Op = ValOp, .LoadNode = Node, .StoreNode = StoreNode};
             return true;
           }
+        }
+      }
+      return false;
+    };
+
+    auto MatchLocalAllOnes = [&](OrderedNodeWrapper Wrap, OpSize Size, MatchedInner& EqM, bool& SingleUseEq) -> bool {
+      if (MatchLocalSingleUse(Wrap, OP_VCMPEQ, Size, EqM) && SameVal(EqM.Op->Args[0], EqM.Op->Args[1])) {
+        SingleUseEq = true;
+        return true;
+      }
+      if (Wrap.IsInvalid() || Wrap.IsImmediate()) {
+        return false;
+      }
+      Ref Canon = LookupCanon(CurrentIR.GetNode(Wrap));
+      const uint32_t CID = CurrentIR.GetID(Canon).Value;
+      if (CID < VecScratch.Stamp.size() && VecScratch.Stamp[CID] == Gen && !IsRemoved(Canon)) {
+        IROp_Header* CH = CurrentIR.GetOp<IROp_Header>(Canon);
+        if (CH->Op == OP_VCMPEQ && CH->Size == Size && SameVal(CH->Args[0], CH->Args[1])) {
+          SingleUseEq = false;
+          return true;
         }
       }
       return false;
@@ -6120,7 +6177,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
 
       if (OpCode == OP_VUQSUB || OpCode == OP_VSMULH || OpCode == OP_VUMULH || OpCode == OP_VUMULL || OpCode == OP_VSMULL ||
           OpCode == OP_VSMULL2 || OpCode == OP_VADDP || OpCode == OP_VUNZIP || OpCode == OP_VTRN2 || OpCode == OP_VINSELEMENT ||
-          OpCode == OP_VTBL1 || OpCode == OP_VUSHRI || OpCode == OP_VSSHRI || OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+          OpCode == OP_VTBL1 || OpCode == OP_VSHLI || OpCode == OP_VUSHRI || OpCode == OP_VSSHRI || OpCode == OP_VCMPEQZ ||
+          OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
         MarkLocal(CodeNode);
         It = Next;
         continue;
@@ -6186,7 +6244,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         continue;
       }
 
-      if (IsZeroVectorProducer(IROp) || OpCode == OP_VANDN || OpCode == OP_VDUPELEMENT || OpCode == OP_VMULELEMENT) {
+      if (IsZeroVectorProducer(IROp) || OpCode == OP_VDUPELEMENT || OpCode == OP_VMULELEMENT) {
         MarkLocal(CodeNode);
         It = Next;
         continue;
@@ -6233,6 +6291,9 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           } else if (ZeroM.LoadNode) {
             TryRemoveDead(ZeroM.LoadNode);
           }
+          if (OpCode == OP_VCMPEQ) {
+            MarkLocal(Replacement);
+          }
           It = Next;
           continue;
         }
@@ -6244,12 +6305,99 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         MatchedInner InnerNot {};
         if (MatchLocalSingleUse(IROp->Args[0], OP_VNOT, IROp->Size, InnerNot)) {
           Ref Orig = CurrentIR.GetNode(InnerNot.Op->Args[0]);
-          if (CurrentIR.GetOp<IROp_Header>(Orig)->Size == IROp->Size) {
+          if (CurrentIR.GetOp<IROp_Header>(Orig)->Size == IROp->Size && !IsClobberedFPRSRAInput(Orig, InnerNot.StoreNode)) {
             IREmit->ReplaceUsesWithAfter(CodeNode, Orig, CurrentIR.at(CodeNode));
             RemoveOnce(CodeNode);
             RemoveInner(InnerNot);
             It = Next;
             continue;
+          }
+        }
+        // VNot(VCMPEQZ(X)) -> VCMPTST(X, X) (1-insn cmtst vs cmeq #0 + mvn)
+        if (IROp->Size == OpSize::i128Bit) {
+          MatchedInner CmpEqZM {};
+          if (MatchLocalSingleUse(IROp->Args[0], OP_VCMPEQZ, OpSize::i128Bit, CmpEqZM)) {
+            const OpSize ElemSize = CmpEqZM.Op->ElementSize;
+            if (ElemSize == OpSize::i8Bit || ElemSize == OpSize::i16Bit || ElemSize == OpSize::i32Bit || ElemSize == OpSize::i64Bit) {
+              Ref Orig = CurrentIR.GetNode(CmpEqZM.Op->Args[0]);
+              if (!IsClobberedFPRSRAInput(Orig, CmpEqZM.StoreNode)) {
+                IREmit->SetWriteCursorBefore(CodeNode);
+                Ref NewNode = IREmit->_VCMPTST(OpSize::i128Bit, ElemSize, Orig, Orig);
+                IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+                RemoveOnce(CodeNode);
+                RemoveInner(CmpEqZM);
+                It = Next;
+                continue;
+              }
+            }
+          }
+        }
+        MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_VANDN) {
+        const OpSize Size = IROp->Size;
+        if (Size == OpSize::i64Bit || Size == OpSize::i128Bit || Size == OpSize::i256Bit) {
+          // VAndn(X, VNot(Y)) = X & ~(~Y) = X & Y -> VAnd(X, Y)
+          MatchedInner NotM {};
+          if (!SameVal(IROp->Args[0], IROp->Args[1]) && MatchLocalSingleUse(IROp->Args[1], OP_VNOT, Size, NotM)) {
+            Ref Orig = CurrentIR.GetNode(NotM.Op->Args[0]);
+            if (!IsClobberedFPRSRAInput(Orig, NotM.StoreNode)) {
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref NewNode = IREmit->_VAnd(Size, CurrentIR.GetNode(IROp->Args[0]), Orig);
+              IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+              RemoveOnce(CodeNode);
+              RemoveInner(NotM);
+              MarkLocal(NewNode);
+              It = Next;
+              continue;
+            }
+          }
+        }
+        if (Size == OpSize::i128Bit) {
+          // VAndn(VCMPEQ(Z, Z), Y) = ~0 & ~Y = ~Y -> VNot(Y) (or VCMPTST(X, X))
+          MatchedInner EqM {};
+          bool SingleUseEq = false;
+          if (!SameVal(IROp->Args[0], IROp->Args[1]) && MatchLocalAllOnes(IROp->Args[0], Size, EqM, SingleUseEq)) {
+            const OrderedNodeWrapper OnesWrap = IROp->Args[0];
+            MatchedInner CmpEqZM {};
+            if (MatchLocalSingleUse(IROp->Args[1], OP_VCMPEQZ, Size, CmpEqZM)) {
+              const OpSize ElemSize = CmpEqZM.Op->ElementSize;
+              Ref Orig = CurrentIR.GetNode(CmpEqZM.Op->Args[0]);
+              if ((ElemSize == OpSize::i8Bit || ElemSize == OpSize::i16Bit || ElemSize == OpSize::i32Bit || ElemSize == OpSize::i64Bit) &&
+                  !IsClobberedFPRSRAInput(Orig, CmpEqZM.StoreNode)) {
+                const OrderedNodeWrapper EqArg0 = SingleUseEq ? EqM.Op->Args[0] : OrderedNodeWrapper {};
+                const OrderedNodeWrapper EqArg1 = SingleUseEq ? EqM.Op->Args[1] : OrderedNodeWrapper {};
+                IREmit->SetWriteCursorBefore(CodeNode);
+                Ref NewNode = IREmit->_VCMPTST(Size, ElemSize, Orig, Orig);
+                IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+                RemoveOnce(CodeNode);
+                RemoveInner(CmpEqZM);
+                if (SingleUseEq) {
+                  RemoveInner(EqM);
+                  RemoveDeadLoads(EqArg0, EqArg1);
+                } else {
+                  RemoveDeadLoads(OnesWrap, OnesWrap);
+                }
+                It = Next;
+                continue;
+              }
+            }
+            if (SingleUseEq) {
+              const OrderedNodeWrapper EqArg0 = EqM.Op->Args[0];
+              const OrderedNodeWrapper EqArg1 = EqM.Op->Args[1];
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref NewNode = IREmit->_VNot(Size, CurrentIR.GetNode(IROp->Args[1]));
+              IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+              RemoveOnce(CodeNode);
+              RemoveInner(EqM);
+              RemoveDeadLoads(EqArg0, EqArg1);
+              MarkLocal(NewNode);
+              It = Next;
+              continue;
+            }
           }
         }
         MarkLocal(CodeNode);
@@ -6355,6 +6503,67 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         MarkLocal(CodeNode);
         It = Next;
         continue;
+      }
+
+      // Cross-register 128-bit vector add/sub zero & self identities:
+      //   VSub(X, X) -> 0, VSub(X, 0) -> X, VAdd(X, 0) / VAdd(0, X) -> X, VSub(0, X) -> VNeg(X).
+      if ((OpCode == OP_VADD || OpCode == OP_VSUB) && IROp->Size == OpSize::i128Bit &&
+          (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit ||
+           IROp->ElementSize == OpSize::i64Bit)) {
+        if (OpCode == OP_VSUB && SameVal(IROp->Args[0], IROp->Args[1])) {
+          const OrderedNodeWrapper A0 = IROp->Args[0];
+          const OrderedNodeWrapper A1 = IROp->Args[1];
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref ZeroVec = IREmit->_VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0);
+          IREmit->ReplaceUsesWithAfter(CodeNode, ZeroVec, CurrentIR.at(CodeNode));
+          RemoveOnce(CodeNode);
+          RemoveDeadLoads(A0, A1);
+          MarkLocal(ZeroVec);
+          It = Next;
+          continue;
+        }
+        MatchedInner ZeroM {};
+        bool ZeroSingleUse = false;
+        if (MatchLocalZeroVector(IROp->Args[1], OpSize::i128Bit, ZeroM, ZeroSingleUse)) {
+          Ref Keep = CurrentIR.GetNode(IROp->Args[0]);
+          if (CurrentIR.GetOp<IROp_Header>(Keep)->Size == OpSize::i128Bit) {
+            IREmit->ReplaceUsesWithAfter(CodeNode, Keep, CurrentIR.at(CodeNode));
+            RemoveOnce(CodeNode);
+            if (ZeroSingleUse) {
+              RemoveInner(ZeroM);
+            } else if (ZeroM.LoadNode) {
+              TryRemoveDead(ZeroM.LoadNode);
+            }
+            It = Next;
+            continue;
+          }
+        } else if (MatchLocalZeroVector(IROp->Args[0], OpSize::i128Bit, ZeroM, ZeroSingleUse)) {
+          Ref Other = CurrentIR.GetNode(IROp->Args[1]);
+          if (OpCode == OP_VADD && CurrentIR.GetOp<IROp_Header>(Other)->Size == OpSize::i128Bit) {
+            IREmit->ReplaceUsesWithAfter(CodeNode, Other, CurrentIR.at(CodeNode));
+            RemoveOnce(CodeNode);
+            if (ZeroSingleUse) {
+              RemoveInner(ZeroM);
+            } else if (ZeroM.LoadNode) {
+              TryRemoveDead(ZeroM.LoadNode);
+            }
+            It = Next;
+            continue;
+          }
+          if (OpCode == OP_VSUB) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Ref Neg = IREmit->_VNeg(OpSize::i128Bit, IROp->ElementSize, Other);
+            IREmit->ReplaceUsesWithAfter(CodeNode, Neg, CurrentIR.at(CodeNode));
+            RemoveOnce(CodeNode);
+            if (ZeroSingleUse) {
+              RemoveInner(ZeroM);
+            } else if (ZeroM.LoadNode) {
+              TryRemoveDead(ZeroM.LoadNode);
+            }
+            It = Next;
+            continue;
+          }
+        }
       }
 
       // PMADDWD is SMULL and SMULL2, and an ADDP that joins neighboring products. Filters and transforms then add several such results.
@@ -6548,6 +6757,46 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           It = Next;
           continue;
         }
+
+        // Pattern 0b (128-bit): Half-element rotate/swap -> VRev32 (i16 in i32) / VRev64 (i32 in i64)
+        //   VOr/VXor(VShlI(X, HalfBits), VUShrI(X, HalfBits)) -> rev32/rev64 (3 insns -> 1 insn)
+        auto TryFoldHalfSwap = [&](const IROp_Header* ShlOp, const IROp_Header* ShrOp) -> bool {
+          if (ShlOp->Op != OP_VSHLI || ShrOp->Op != OP_VUSHRI || ShlOp->Size != Size || ShrOp->Size != Size ||
+              ShlOp->ElementSize != ShrOp->ElementSize || !SameVal(ShlOp->Args[0], ShrOp->Args[0]) ||
+              !(DiesWithReader(Node0) || DiesWithReader(Node1))) {
+            return false;
+          }
+          const OpSize ElemSize = ShlOp->ElementSize;
+          const uint8_t ShlAmt = ShlOp->C<IROp_VShlI>()->BitShift;
+          const uint8_t ShrAmt = ShrOp->C<IROp_VUShrI>()->BitShift;
+          if (!((ElemSize == OpSize::i32Bit && ShlAmt == 16 && ShrAmt == 16) || (ElemSize == OpSize::i64Bit && ShlAmt == 32 && ShrAmt == 32))) {
+            return false;
+          }
+          Ref Vector = LookupCanon(CurrentIR.GetNode(ShlOp->Args[0]));
+          const auto GetDyingStore = [&](Ref N) -> Ref {
+            if (!DiesWithReader(N)) {
+              return nullptr;
+            }
+            const uint32_t NID = CurrentIR.GetID(N).Value;
+            return NID < VecScratch.Stamp.size() && VecScratch.Stamp[NID] == Gen ? VecScratch.LoadStore[NID] : nullptr;
+          };
+          Ref DyingStore0 = GetDyingStore(Node0);
+          Ref DyingStore1 = GetDyingStore(Node1);
+          const bool InputSafe =
+            !IsClobberedFPRSRAInput(Vector, DyingStore0) || (DyingStore1 != nullptr && !IsClobberedFPRSRAInput(Vector, DyingStore1));
+          if (!InputSafe) {
+            return false;
+          }
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref RevNode = (ElemSize == OpSize::i32Bit) ? Ref(IREmit->_VRev32(OpSize::i128Bit, OpSize::i16Bit, Vector)) :
+                                                       Ref(IREmit->_VRev64(OpSize::i128Bit, OpSize::i32Bit, Vector));
+          ReplaceJoin(CodeNode, RevNode, Node0, Node1);
+          return true;
+        };
+        if (TryFoldHalfSwap(Sub0, Sub1) || TryFoldHalfSwap(Sub1, Sub0)) {
+          It = Next;
+          continue;
+        }
       }
 
       // Pattern 1 (all ARM64): VOr/VXor(VAnd(A, M), VAndn(B, M)) -> VBSL(M, A, B)
@@ -6693,28 +6942,59 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         Folded = TryFoldOrNot(Arg0, Arg1) || TryFoldOrNot(Arg1, Arg0);
       }
 
-      // Pattern 2c (AdvSIMD 128-bit): VXor(A, VCMPEQ(X, X)) -> VNot(A) (mvn)
+      // Pattern 2c (AdvSIMD 128-bit): VXor(A, VCMPEQ(X, X)) -> VNot(A) / VCMPTST / cancel VNot
       if (!Folded && OpCode == OP_VXOR && Size == OpSize::i128Bit) {
         auto TryFoldXorAllOnes = [&](OrderedNodeWrapper OnesWrap, OrderedNodeWrapper OtherWrap) -> bool {
           MatchedInner EqM {};
-          if (SameVal(OnesWrap, OtherWrap) || !MatchLocalSingleUse(OnesWrap, OP_VCMPEQ, Size, EqM) ||
-              !SameVal(EqM.Op->Args[0], EqM.Op->Args[1])) {
+          bool SingleUseEq = false;
+          if (SameVal(OnesWrap, OtherWrap) || !MatchLocalAllOnes(OnesWrap, Size, EqM, SingleUseEq)) {
+            return false;
+          }
+          MatchedInner InnerNot {};
+          if (MatchLocalSingleUse(OtherWrap, OP_VNOT, Size, InnerNot)) {
+            Ref Orig = CurrentIR.GetNode(InnerNot.Op->Args[0]);
+            if (CurrentIR.GetOp<IROp_Header>(Orig)->Size == Size && !IsClobberedFPRSRAInput(Orig, InnerNot.StoreNode)) {
+              const OrderedNodeWrapper EqArg0 = SingleUseEq ? EqM.Op->Args[0] : OrderedNodeWrapper {};
+              const OrderedNodeWrapper EqArg1 = SingleUseEq ? EqM.Op->Args[1] : OrderedNodeWrapper {};
+              IREmit->ReplaceUsesWithAfter(CodeNode, Orig, CurrentIR.at(CodeNode));
+              RemoveOnce(CodeNode);
+              RemoveInner(InnerNot);
+              if (SingleUseEq) {
+                RemoveInner(EqM);
+                RemoveDeadLoads(EqArg0, EqArg1);
+              } else {
+                RemoveDeadLoads(OnesWrap, OnesWrap);
+              }
+              return true;
+            }
+          }
+          MatchedInner CmpEqZM {};
+          if (MatchLocalSingleUse(OtherWrap, OP_VCMPEQZ, Size, CmpEqZM)) {
+            const OpSize ElemSize = CmpEqZM.Op->ElementSize;
+            Ref Orig = CurrentIR.GetNode(CmpEqZM.Op->Args[0]);
+            if ((ElemSize == OpSize::i8Bit || ElemSize == OpSize::i16Bit || ElemSize == OpSize::i32Bit || ElemSize == OpSize::i64Bit) &&
+                !IsClobberedFPRSRAInput(Orig, CmpEqZM.StoreNode)) {
+              const OrderedNodeWrapper EqArg0 = SingleUseEq ? EqM.Op->Args[0] : OrderedNodeWrapper {};
+              const OrderedNodeWrapper EqArg1 = SingleUseEq ? EqM.Op->Args[1] : OrderedNodeWrapper {};
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref NewNode = IREmit->_VCMPTST(Size, ElemSize, Orig, Orig);
+              IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+              RemoveOnce(CodeNode);
+              RemoveInner(CmpEqZM);
+              if (SingleUseEq) {
+                RemoveInner(EqM);
+                RemoveDeadLoads(EqArg0, EqArg1);
+              } else {
+                RemoveDeadLoads(OnesWrap, OnesWrap);
+              }
+              return true;
+            }
+          }
+          if (!SingleUseEq) {
             return false;
           }
           const OrderedNodeWrapper EqArg0 = EqM.Op->Args[0];
           const OrderedNodeWrapper EqArg1 = EqM.Op->Args[1];
-          MatchedInner InnerNot {};
-          if (MatchLocalSingleUse(OtherWrap, OP_VNOT, Size, InnerNot)) {
-            Ref Orig = CurrentIR.GetNode(InnerNot.Op->Args[0]);
-            if (CurrentIR.GetOp<IROp_Header>(Orig)->Size == Size) {
-              IREmit->ReplaceUsesWithAfter(CodeNode, Orig, CurrentIR.at(CodeNode));
-              RemoveOnce(CodeNode);
-              RemoveInner(EqM);
-              RemoveInner(InnerNot);
-              RemoveDeadLoads(EqArg0, EqArg1);
-              return true;
-            }
-          }
           IREmit->SetWriteCursorBefore(CodeNode);
           Ref NewNode = IREmit->_VNot(Size, CurrentIR.GetNode(OtherWrap));
           IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
@@ -7083,8 +7363,11 @@ std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitt
     if (Imm == 1 && Bits == 32 && Src->GetUses() == 1 && SrcH->Op == OP_VEXTRACTTOGPR && SrcH->Size == OpSize::i64Bit) {
       const auto* Ext = SrcH->C<IROp_VExtractToGPR>();
       const auto* Cmp = IR.GetOp<IROp_Header>(Ext->Vector);
-      if (Ext->Index == 0 && Cmp->Op == OP_VCMPTST && Cmp->ElementSize == OpSize::i32Bit && Cmp->Args[0] == Cmp->Args[1] &&
-          IR.GetOp<IROp_Header>(Cmp->Args[0])->Op == OP_VUMAXP) {
+      const bool IsPackedPTest = (Cmp->Op == OP_VCMPTST && Cmp->ElementSize == OpSize::i32Bit && Cmp->Args[0] == Cmp->Args[1] &&
+                                  IR.GetOp<IROp_Header>(Cmp->Args[0])->Op == OP_VUMAXP) ||
+                                 (Cmp->Op == OP_VUMAXP && Cmp->ElementSize == OpSize::i32Bit && Cmp->Args[0] == Cmp->Args[1] &&
+                                  IR.GetOp<IROp_Header>(Cmp->Args[0])->Op == OP_VUMAXP);
+      if (Ext->Index == 0 && IsPackedPTest) {
         return std::nullopt;
       }
     }
@@ -7471,6 +7754,126 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       const uint32_t PreFlagsRead = FlagsRead;
       uint32_t LiveFlags = PreFlagsRead;
+
+      // Dead-OF narrow FlagM INC/DEC sign-extension elimination:
+      // OP_SETSMALLNZV(i8/i16, Add/Sub(i32, Sbfe(Bits, 0, RawDest), Src2)) only needs
+      // sign-extension of RawDest to compute V = Res[Bits] ^ Res[Bits-1]. When V is dead
+      // and every user of Result only observes bits [Bits-1:0], bypass the Sbfe (sxtb/sxth).
+      if constexpr (!kDryRun) {
+        if (!Eliminated && IROp->Op == OP_SETSMALLNZV && (PreFlagsRead & FLAG_V) == 0 &&
+            (IROp->Size == OpSize::i8Bit || IROp->Size == OpSize::i16Bit) && IsGPRWrapLocal(IROp->Args[0])) {
+          const uint32_t Bits = IR::OpSizeAsBits(IROp->Size);
+          const OrderedNodeWrapper ResWrap = IROp->Args[0];
+          Ref ResNode = CurrentIR.GetNode(ResWrap);
+          const auto* ResH = CurrentIR.GetOp<IROp_Header>(ResNode);
+          if ((ResH->Op == OP_ADD || ResH->Op == OP_SUB) && ResH->Size == OpSize::i32Bit && IsGPRWrapLocal(ResH->Args[0])) {
+            const OrderedNodeWrapper SbfeWrap = ResH->Args[0];
+            Ref SbfeNode = CurrentIR.GetNode(SbfeWrap);
+            const auto* SbfeH = CurrentIR.GetOp<IROp_Header>(SbfeNode);
+            if (SbfeH->Op == OP_SBFE && SbfeH->Size == OpSize::i32Bit) {
+              const auto* Sbfe = SbfeH->C<IR::IROp_Sbfe>();
+              if (Sbfe->Width == Bits && Sbfe->lsb == 0 && IsGPRWrapLocal(Sbfe->Src)) {
+                Ref RawDestNode = CurrentIR.GetNode(Sbfe->Src);
+                int RawGPR = -1;
+                const auto* RawH = CurrentIR.GetOp<IROp_Header>(RawDestNode);
+                if (RawH->Op == OP_LOADREGISTER) {
+                  const auto* LoadOp = RawH->C<IR::IROp_LoadRegister>();
+                  if ((LoadOp->Class == RegClass::GPR || LoadOp->Class == RegClass::GPRFixed) && LoadOp->Reg < 32) {
+                    RawGPR = LoadOp->Reg;
+                  }
+                }
+
+                uint32_t MatchedResUses = 0;
+                uint32_t MatchedSbfeUses = 0;
+                bool AllSafe = true;
+                bool RawClobbered = false;
+                std::array<Ref, 4> StoreAFUsers {};
+                uint32_t StoreAFCount = 0;
+
+                for (OrderedNodeWrapper W = SbfeNode->Header.Next; !W.IsInvalid();) {
+                  Ref UNode = CurrentIR.GetNode(W);
+                  const auto* UOp = CurrentIR.GetOp<IROp_Header>(UNode);
+                  if (UOp->Op == OP_ENDBLOCK) {
+                    break;
+                  }
+
+                  if (RawGPR >= 0 && UOp->Op == OP_STOREREGISTER) {
+                    const auto Phys = PhysicalRegister(UNode);
+                    if ((Phys.AsRegClass() == RegClass::GPR || Phys.AsRegClass() == RegClass::GPRFixed) && Phys.Reg == RawGPR) {
+                      RawClobbered = true;
+                    }
+                  }
+
+                  const uint8_t NumArgs = IR::GetArgs(UOp->Op);
+                  uint32_t ResRefs = 0;
+                  uint32_t SbfeRefs = 0;
+                  for (uint8_t i = 0; i < NumArgs; ++i) {
+                    if (UOp->Args[i] == ResWrap) {
+                      ++ResRefs;
+                    }
+                    if (UOp->Args[i] == SbfeWrap) {
+                      ++SbfeRefs;
+                    }
+                  }
+
+                  if (SbfeRefs > 0) {
+                    if (RawClobbered) {
+                      AllSafe = false;
+                      break;
+                    }
+                    if (UNode == ResNode && SbfeRefs == 1 && UOp->Args[0] == SbfeWrap) {
+                      MatchedSbfeUses += 1;
+                    } else if (UOp->Op == OP_STOREAF && SbfeRefs == 1 && UOp->Args[0] == SbfeWrap && StoreAFCount < StoreAFUsers.size()) {
+                      StoreAFUsers[StoreAFCount++] = UNode;
+                      MatchedSbfeUses += 1;
+                    } else {
+                      AllSafe = false;
+                      break;
+                    }
+                  }
+
+                  if (ResRefs > 0) {
+                    bool SafeResUser = false;
+                    if (ResRefs == 1) {
+                      if (UNode == CodeNode) {
+                        SafeResUser = true;
+                      } else if (UOp->Op == OP_STOREPF || UOp->Op == OP_PARITY) {
+                        SafeResUser = UOp->Args[0] == ResWrap;
+                      } else if (UOp->Op == OP_BFI) {
+                        const auto* Bfi = UOp->C<IR::IROp_Bfi>();
+                        SafeResUser = Bfi->Src == ResWrap && Bfi->Dest != ResWrap && Bfi->Width <= Bits;
+                      } else if (UOp->Op == OP_BFXIL) {
+                        const auto* Bfxil = UOp->C<IR::IROp_Bfxil>();
+                        SafeResUser = Bfxil->Src == ResWrap && Bfxil->Dest != ResWrap && (Bfxil->lsb + Bfxil->Width) <= Bits;
+                      } else if (UOp->Op == OP_BFE) {
+                        const auto* Bfe = UOp->C<IR::IROp_Bfe>();
+                        SafeResUser = Bfe->Src == ResWrap && (Bfe->lsb + Bfe->Width) <= Bits;
+                      } else if (UOp->Op == OP_STOREMEM || UOp->Op == OP_STOREMEMTSO) {
+                        SafeResUser = UOp->Args[0] == ResWrap && UOp->Size <= IROp->Size;
+                      }
+                    }
+                    if (!SafeResUser) {
+                      AllSafe = false;
+                      break;
+                    }
+                    MatchedResUses += ResRefs;
+                  }
+                  W = UNode->Header.Next;
+                }
+
+                if (AllSafe && MatchedResUses == ResNode->GetUses() && MatchedSbfeUses == SbfeNode->GetUses()) {
+                  IREmit->ReplaceNodeArgument(ResNode, 0, RawDestNode);
+                  for (uint32_t i = 0; i < StoreAFCount; ++i) {
+                    IREmit->ReplaceNodeArgument(StoreAFUsers[i], 0, RawDestNode);
+                  }
+                  IREmit->Remove(SbfeNode);
+                }
+              }
+            }
+          }
+        }
+      }
+
       if (!Eliminated && !Info.Trivial()) {
         if ((FlagsRead & Info.Write()) == 0) {
           if constexpr (kAPFLG && !kDryRun) {
@@ -7766,6 +8169,56 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
               if (NeededMask != Rmif->Mask && NeededMask != 0) {
                 Rmif->Mask = NeededMask;
                 Info = Classify<kAPFLG>(IROp);
+              }
+              // Dead-bit XorShift peeling on RMIF: if every bit selected by Rmif->Mask
+              // lies strictly below ShiftAmount of an LSL XorShift(Base, Val, LSL, ShiftAmount),
+              // the XOR cannot affect any live flag bit (e.g., dead-OF 64-bit RCR by 1).
+              if (Rmif->Mask != 0 && IsGPRWrapLocal(Rmif->Src)) {
+                Ref RmifSrcNode = CurrentIR.GetNode(Rmif->Src);
+                const auto* XSHeader = CurrentIR.GetOp<IROp_Header>(RmifSrcNode);
+                if (XSHeader->Op == OP_XORSHIFT && XSHeader->Size == OpSize::i64Bit) {
+                  const auto* XS = XSHeader->C<IR::IROp_XorShift>();
+                  if (XS->Shift == ShiftType::LSL && XS->ShiftAmount > 0 && IsGPRWrapLocal(XS->Src1)) {
+                    bool AllBelowShift = true;
+                    for (uint32_t b = 0; b < 4; ++b) {
+                      if ((Rmif->Mask & (1U << b)) != 0 && (((Rmif->Rotate + b) & 63U) >= XS->ShiftAmount)) {
+                        AllBelowShift = false;
+                        break;
+                      }
+                    }
+                    if (AllBelowShift) {
+                      Ref BaseNode = CurrentIR.GetNode(XS->Src1);
+                      bool BaseSafe = true;
+                      const auto* BaseH = CurrentIR.GetOp<IROp_Header>(BaseNode);
+                      if (BaseH->Op == OP_LOADREGISTER) {
+                        const auto* LoadOp = BaseH->C<IR::IROp_LoadRegister>();
+                        if ((LoadOp->Class == RegClass::GPR || LoadOp->Class == RegClass::GPRFixed) && LoadOp->Reg < 32) {
+                          for (OrderedNodeWrapper W = RmifSrcNode->Header.Next; !W.IsInvalid();) {
+                            Ref WNode = CurrentIR.GetNode(W);
+                            if (WNode == CodeNode) {
+                              break;
+                            }
+                            const auto* WH = CurrentIR.GetOp<IROp_Header>(WNode);
+                            if (WH->Op == OP_STOREREGISTER) {
+                              const auto Phys = PhysicalRegister(WNode);
+                              if ((Phys.AsRegClass() == RegClass::GPR || Phys.AsRegClass() == RegClass::GPRFixed) && Phys.Reg == LoadOp->Reg) {
+                                BaseSafe = false;
+                                break;
+                              }
+                            }
+                            W = WNode->Header.Next;
+                          }
+                        }
+                      }
+                      if (BaseSafe) {
+                        IREmit->ReplaceNodeArgument(CodeNode, 0, BaseNode);
+                        if (RmifSrcNode->GetUses() == 0) {
+                          IREmit->Remove(RmifSrcNode);
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
             if (SrcIsLoadNZCV && NeededMask != 0) {
@@ -8434,6 +8887,159 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
               }
             }
           };
+
+          // BMI1 (BLSI / BLSR / BLSMSK) partial live-flag folding:
+          // - BLSI: SubWithFlags(0, Src) + And(Src, Neg) + CondAddNZCV(Res, 0, NEQ, 0x6)
+          //   * N & V dead -> delete CondAddNZCV (`negs` already gives exact Z and inverted C).
+          //   * C dead     -> Sub(0, Src) + AndWithFlags(Src, Neg) (`neg + ands`).
+          // - BLSR: SubWithFlags(Src, 1) + And(Sub, Src) + CondSubNZCV(Res, 0, UGE, 0x4)
+          //   * Only C live -> delete CondSubNZCV (`subs #1` already gives exact inverted C).
+          //   * C dead      -> Sub(Src, 1) + AndWithFlags(Sub, Src) (`sub #1 + ands`).
+          // - BLSMSK: SubWithFlags(Src, 1) + Xor(Sub, Src) + CondSubNZCV(Res, 0, UGE, 0x8)
+          //   * Only C live -> delete CondSubNZCV (`subs #1` already gives exact inverted C).
+          //   * C dead      -> Sub(Src, 1) + SubNZCV(Res, 0) (breaks flag chain, enables cbz/tbz).
+          if (!Eliminated && (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV) &&
+              (!kAPFLG || (PreFlagsRead & (FLAG_P | FLAG_A)) == 0) && (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
+            const bool IsCondAdd = IROp->Op == OP_CONDADDNZCV;
+            const CondClass Cond = IsCondAdd ? IROp->C<IR::IROp_CondAddNZCV>()->Cond : IROp->C<IR::IROp_CondSubNZCV>()->Cond;
+            const uint8_t FalseNZCV = IsCondAdd ? IROp->C<IR::IROp_CondAddNZCV>()->FalseNZCV : IROp->C<IR::IROp_CondSubNZCV>()->FalseNZCV;
+            const OrderedNodeWrapper Src1Wrap = IROp->Args[0];
+            uint64_t C2 {};
+            if (IsGPRWrapLocal(Src1Wrap) && TryInlineOrConstLocal(IROp->Args[1], C2) && C2 == 0) {
+              Ref ResNode = CurrentIR.GetNode(Src1Wrap);
+              auto* ResH = CurrentIR.GetOp<IROp_Header>(ResNode);
+              const bool IsBLSI = IsCondAdd && Cond == CondClass::NEQ && FalseNZCV == 0x6 && ResH->Op == OP_AND;
+              const bool IsBLSR = !IsCondAdd && Cond == CondClass::UGE && FalseNZCV == 0x4 && ResH->Op == OP_AND;
+              const bool IsBLSMSK = !IsCondAdd && Cond == CondClass::UGE && FalseNZCV == 0x8 && ResH->Op == OP_XOR;
+              if ((IsBLSI || IsBLSR || IsBLSMSK) && ResH->Size == IROp->Size && IsGPRWrapLocal(ResH->Args[0]) && IsGPRWrapLocal(ResH->Args[1])) {
+                Ref SubNode = nullptr;
+                IROp_Header* SubH = nullptr;
+                for (unsigned ArgIdx = 0; ArgIdx < 2; ++ArgIdx) {
+                  Ref CandNode = CurrentIR.GetNode(ResH->Args[ArgIdx]);
+                  auto* CandH = CurrentIR.GetOp<IROp_Header>(CandNode);
+                  const OrderedNodeWrapper OtherWrap = ResH->Args[1 - ArgIdx];
+                  if (CandH->Op == OP_SUBWITHFLAGS && CandH->Size == IROp->Size) {
+                    uint64_t SubC {};
+                    if (IsBLSI && TryInlineOrConstLocal(CandH->Args[0], SubC) && SubC == 0 && CandH->Args[1] == OtherWrap) {
+                      SubNode = CandNode;
+                      SubH = CandH;
+                      break;
+                    }
+                    if ((IsBLSR || IsBLSMSK) && CandH->Args[0] == OtherWrap && TryInlineOrConstLocal(CandH->Args[1], SubC) && SubC == 1) {
+                      SubNode = CandNode;
+                      SubH = CandH;
+                      break;
+                    }
+                  }
+                }
+
+                if (SubNode) {
+                  constexpr uint32_t HostFlags = FLAG_NZCV | (kAPFLG ? (FLAG_P | FLAG_A) : 0U);
+                  bool SeenRes = false;
+                  bool SeenSub = false;
+                  auto Walk = CodeNode->Header.Previous;
+                  for (uint32_t Steps = 0; Steps < 10 && !Walk.IsInvalid(); ++Steps) {
+                    Ref WNode = CurrentIR.GetNode(Walk);
+                    if (WNode == SubNode) {
+                      SeenSub = SeenRes;
+                      break;
+                    }
+                    if (WNode == ResNode) {
+                      SeenRes = true;
+                      Walk = WNode->Header.Previous;
+                      continue;
+                    }
+                    auto* WH = CurrentIR.GetOp<IROp_Header>(WNode);
+                    if (WH->Op == OP_BEGINBLOCK || IR::CanFault_[WH->Op] || IR::ImplicitFlagClobber(WH->Op)) {
+                      break;
+                    }
+                    const FlagInfo WInfo = Classify<kAPFLG>(WH);
+                    if (((WInfo.Read() | WInfo.Write()) & HostFlags) != 0) {
+                      break;
+                    }
+                    Walk = WNode->Header.Previous;
+                  }
+
+                  if (SeenSub) {
+                    if ((IsBLSI && ((PreFlagsRead & FLAG_NZCV) == FLAG_Z || (PreFlagsRead & FLAG_NZCV) == FLAG_C)) ||
+                        ((IsBLSR || IsBLSMSK) && (PreFlagsRead & FLAG_NZCV) == FLAG_C)) {
+                      RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                      Eliminated = true;
+                    } else if ((PreFlagsRead & FLAG_C) == 0) {
+                      SubH->Op = OP_SUB;
+                      if (IsBLSI || IsBLSR) {
+                        ResH->Op = OP_ANDWITHFLAGS;
+                        RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                        Eliminated = true;
+                      } else {
+                        IREmit->SetWriteCursorBefore(CodeNode);
+                        Ref Zero = IREmit->_InlineConstant(0);
+                        IREmit->_SubNZCV(IROp->Size, ResNode, Zero);
+                        RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                        Eliminated = true;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Dead-CF And/Andn + SubNZCV/AddNZCV(Res, 0) fusion:
+          // When CF (and APFLG AF) is dead, fuse `And/Andn` + `cmp/cmn Res, #0` into
+          // `AndWithFlags`/`AndnWithFlags` (`ands`/`bics`), saving 1 instruction on all ARM64 CPUs.
+          // If Res has no remaining GPR uses (e.g., dead PF), the backward walk automatically
+          // downgrades `AndWithFlags` to `TestNZ` (`tst`).
+          if (!Eliminated && (IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV) && (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit) &&
+              (PreFlagsRead & FLAG_C) == 0 && (!kAPFLG || (PreFlagsRead & FLAG_A) == 0) && IsGPRWrapLocal(IROp->Args[0])) {
+            uint64_t C2 {};
+            if (TryInlineOrConstLocal(IROp->Args[1], C2) && C2 == 0) {
+              Ref ResNode = CurrentIR.GetNode(IROp->Args[0]);
+              auto* ResH = CurrentIR.GetOp<IROp_Header>(ResNode);
+              const bool IsAnd = ResH->Op == OP_AND && ResH->Size == IROp->Size && IsGPRWrapLocal(ResH->Args[0]) &&
+                                 (IsGPRWrapLocal(ResH->Args[1]) || CurrentIR.GetOp<IROp_Header>(ResH->Args[1])->Op == OP_INLINECONSTANT);
+              const bool IsAndn =
+                ResH->Op == OP_ANDN && ResH->Size == IROp->Size && IsGPRWrapLocal(ResH->Args[0]) && IsGPRWrapLocal(ResH->Args[1]);
+              bool PreserveForPartialBfi = false;
+              if (IsAnd && ResNode->GetUses() == 1) {
+                uint64_t MaskVal {};
+                const bool Arg0Const = TryInlineOrConstLocal(ResH->Args[0], MaskVal);
+                const bool Arg1Const = TryInlineOrConstLocal(ResH->Args[1], MaskVal);
+                if (Arg0Const != Arg1Const) {
+                  const OrderedNodeWrapper OtherWrap = Arg1Const ? ResH->Args[0] : ResH->Args[1];
+                  if (IsGPRWrapLocal(OtherWrap) && CurrentIR.GetOp<IROp_Header>(OtherWrap)->Op == OP_LSHR) {
+                    PreserveForPartialBfi = true;
+                  }
+                }
+              }
+              if ((IsAnd || IsAndn) && !PreserveForPartialBfi) {
+                constexpr uint32_t HostFlags = FLAG_NZCV | (kAPFLG ? (FLAG_P | FLAG_A) : 0U);
+                bool ReachedRes = false;
+                auto Walk = CodeNode->Header.Previous;
+                for (uint32_t Steps = 0; Steps < 16 && !Walk.IsInvalid(); ++Steps) {
+                  Ref WNode = CurrentIR.GetNode(Walk);
+                  if (WNode == ResNode) {
+                    ReachedRes = true;
+                    break;
+                  }
+                  auto* WH = CurrentIR.GetOp<IROp_Header>(WNode);
+                  if (WH->Op == OP_BEGINBLOCK || IR::CanFault_[WH->Op] || IR::ImplicitFlagClobber(WH->Op)) {
+                    break;
+                  }
+                  const FlagInfo WInfo = Classify<kAPFLG>(WH);
+                  if (((WInfo.Read() | WInfo.Write()) & HostFlags) != 0) {
+                    break;
+                  }
+                  Walk = WNode->Header.Previous;
+                }
+                if (ReachedRes) {
+                  ResH->Op = IsAnd ? OP_ANDWITHFLAGS : OP_ANDNWITHFLAGS;
+                  RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                  Eliminated = true;
+                }
+              }
+            }
+          }
 
           // TZCNT/LZCNT partial live-flag optimizations:
           // SubNZCV(Res, Bits) + CondSubNZCV(Res, 0, NEQ, 0) sets Z=(Res==0), C=(Res!=Bits), N=0, V=0.

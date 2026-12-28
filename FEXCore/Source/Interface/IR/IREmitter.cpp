@@ -284,9 +284,27 @@ bool IREmitter::IsGuaranteedZeroExtended32(const IROp_Header* Op) const {
   }
   case OP_BFE: return Op->C<IROp_Bfe>()->Width <= 32;
   case OP_LOADMEM:
+    return (Op->C<IROp_LoadMem>()->Class == RegClass::GPR || Op->C<IROp_LoadMem>()->Class == RegClass::GPRFixed) &&
+           Op->Size >= OpSize::i8Bit && Op->Size <= OpSize::i32Bit;
   case OP_LOADMEMTSO:
+    return (Op->C<IROp_LoadMemTSO>()->Class == RegClass::GPR || Op->C<IROp_LoadMemTSO>()->Class == RegClass::GPRFixed) &&
+           Op->Size >= OpSize::i8Bit && Op->Size <= OpSize::i32Bit;
   case OP_LOADCONTEXT:
-  case OP_LOADCONTEXTINDEXED: return Op->Size >= OpSize::i8Bit && Op->Size <= OpSize::i32Bit;
+    return (Op->C<IROp_LoadContext>()->Class == RegClass::GPR || Op->C<IROp_LoadContext>()->Class == RegClass::GPRFixed) &&
+           Op->Size >= OpSize::i8Bit && Op->Size <= OpSize::i32Bit;
+  case OP_LOADCONTEXTINDEXED:
+    return (Op->C<IROp_LoadContextIndexed>()->Class == RegClass::GPR || Op->C<IROp_LoadContextIndexed>()->Class == RegClass::GPRFixed) &&
+           Op->Size >= OpSize::i8Bit && Op->Size <= OpSize::i32Bit;
+  case OP_VEXTRACTTOGPR:
+  case OP_CAS:
+  case OP_ATOMICSWAP:
+  case OP_ATOMICFETCHADD:
+  case OP_ATOMICFETCHSUB:
+  case OP_ATOMICFETCHAND:
+  case OP_ATOMICFETCHCLR:
+  case OP_ATOMICFETCHOR:
+  case OP_ATOMICFETCHXOR: return Op->Size >= OpSize::i8Bit && Op->Size <= OpSize::i32Bit;
+  case OP_PARITY:
   case OP_POPCOUNT:
   case OP_FINDLSB:
   case OP_FINDMSB:
@@ -360,6 +378,10 @@ bool IREmitter::CanReturnExisting(OpSize Size, Ref Node) const {
   default: break;
   }
   if (Op->Size != Size) {
+    if ((Size == OpSize::i32Bit || Size == OpSize::i64Bit) && Op->Size < Size &&
+        (Op->Size < OpSize::i32Bit || Op->Op == OP_VEXTRACTTOGPR || Op->Op == OP_PARITY) && IsGuaranteedZeroExtended32(Op)) {
+      return true;
+    }
     return false;
   }
   if (Size == OpSize::i32Bit) {
@@ -390,12 +412,22 @@ uint8_t IREmitter::GetKnownBitWidth(Ref Node) const {
   case OP_LOADMEMTSO:
   case OP_LOADCONTEXT:
   case OP_LOADCONTEXTINDEXED:
+  case OP_VEXTRACTTOGPR:
+  case OP_CAS:
+  case OP_ATOMICSWAP:
+  case OP_ATOMICFETCHADD:
+  case OP_ATOMICFETCHSUB:
+  case OP_ATOMICFETCHAND:
+  case OP_ATOMICFETCHCLR:
+  case OP_ATOMICFETCHOR:
+  case OP_ATOMICFETCHXOR:
     switch (Op->Size) {
     case OpSize::i8Bit: return 8;
     case OpSize::i16Bit: return 16;
     case OpSize::i32Bit: return 32;
     default: return 64;
     }
+  case OP_PARITY: return Op->C<IROp_Parity>()->Mask ? 1 : 32;
   case OP_POPCOUNT:
     switch (Op->Size) {
     case OpSize::i8Bit: return 4;
@@ -601,7 +633,47 @@ IREmitter::IRPair<IROp_Or> IREmitter::_Or(FEXCore::IR::OpSize Size, OrderedNode*
   return IREmitterBase::_Or(Size, Src1, Src2);
 }
 
+namespace {
+  uint64_t ApplyScalarShift(OpSize Size, uint64_t Val, ShiftType Shift, uint8_t Amount) {
+    const uint64_t Mask = Size == OpSize::i32Bit ? 0xFFFF'FFFFULL : ~0ULL;
+    const uint8_t Bits = Size == OpSize::i32Bit ? 32U : 64U;
+    const uint8_t Amt = Amount & (Bits - 1U);
+    switch (Shift) {
+    case ShiftType::LSL: return ((Val & Mask) << Amt) & Mask;
+    case ShiftType::LSR: return (Val & Mask) >> Amt;
+    case ShiftType::ASR:
+      return Size == OpSize::i32Bit ? static_cast<uint32_t>(static_cast<int32_t>(Val) >> Amt) :
+                                      static_cast<uint64_t>(static_cast<int64_t>(Val) >> Amt);
+    case ShiftType::ROR:
+      return Size == OpSize::i32Bit ? static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(Val), Amt)) : std::rotr(Val, Amt);
+    default: return Val & Mask;
+    }
+  }
+} // namespace
+
 IREmitter::IRPair<IROp_Orlshl> IREmitter::_Orlshl(OpSize Size, Ref Src1, Ref Src2, uint8_t BitShift) {
+  if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
+    const uint64_t Mask = ScalarSizeMask(Size);
+    const uint8_t Bits = ScalarSizeBits(Size);
+    const uint8_t Shift = BitShift & (Bits - 1U);
+    uint64_t C1 {}, C2 {};
+    const bool HasC1 = TryGetConstNoPad(Src1, C1);
+    const bool HasC2 = TryGetConstNoPad(Src2, C2);
+
+    if (HasC1 && HasC2) {
+      return WrapFolded<IROp_Orlshl>(EmitFoldedConstant(((C1 & Mask) | (((C2 & Mask) << Shift) & Mask)) & Mask));
+    }
+    if (HasC1 && (C1 & Mask) == Mask) {
+      return WrapFolded<IROp_Orlshl>(EmitFoldedConstant(Mask));
+    }
+    if (HasC2 && (((C2 & Mask) << Shift) & Mask) == 0 && CanReturnExisting(Size, Src1)) {
+      return WrapFolded<IROp_Orlshl>(Src1);
+    }
+    if (Shift == 0) {
+      return WrapFolded<IROp_Orlshl>(_Or(Size, Src1, Src2).Node);
+    }
+  }
+
   // Packing adjacent sign bits (e.g. ZF and SF for PCMPxSTRx without FlagM)
   // normally costs two shifts and two shifted ORs. Extract the top two bits
   // of the high source and replace the low one with the other sign bit.
@@ -631,6 +703,191 @@ IREmitter::IRPair<IROp_Orlshl> IREmitter::_Orlshl(OpSize Size, Ref Src1, Ref Src
   Ref TopTwo = _Lshr(Size, HighSource, _InlineConstant(Sign - 1));
   Ref Pair = _Bfxil(Size, 1, Sign, TopTwo, LowSource);
   return IREmitterBase::_Orlshl(Size, UnwrapNode(First->Args[0]), Pair, BitShift - 1);
+}
+
+IREmitter::IRPair<IROp_Orlshr> IREmitter::_Orlshr(OpSize Size, Ref Src1, Ref Src2, uint8_t BitShift) {
+  if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
+    const uint64_t Mask = ScalarSizeMask(Size);
+    const uint8_t Bits = ScalarSizeBits(Size);
+    const uint8_t Shift = BitShift & (Bits - 1U);
+    uint64_t C1 {}, C2 {};
+    const bool HasC1 = TryGetConstNoPad(Src1, C1);
+    const bool HasC2 = TryGetConstNoPad(Src2, C2);
+
+    if (HasC2 && Size == OpSize::i32Bit && IsValueInlineConstant(WrapNode(Src2)) && (C2 >> 32) != 0) {
+      // ARM64 DEF_OP(Orlshr) right-shifts inline constants at 64-bit width before truncating to 32-bit.
+      return IREmitterBase::_Orlshr(Size, Src1, Src2, BitShift);
+    }
+
+    if (HasC1 && HasC2) {
+      return WrapFolded<IROp_Orlshr>(EmitFoldedConstant(((C1 & Mask) | ((C2 & Mask) >> Shift)) & Mask));
+    }
+    if (HasC1 && (C1 & Mask) == Mask) {
+      return WrapFolded<IROp_Orlshr>(EmitFoldedConstant(Mask));
+    }
+    if (HasC2 && ((C2 & Mask) >> Shift) == 0 && CanReturnExisting(Size, Src1)) {
+      return WrapFolded<IROp_Orlshr>(Src1);
+    }
+    if (Shift > 0 && GetKnownBitWidth(Src2) <= Shift && CanReturnExisting(Size, Src1)) {
+      return WrapFolded<IROp_Orlshr>(Src1);
+    }
+    if (Shift == 0) {
+      return WrapFolded<IROp_Orlshr>(_Or(Size, Src1, Src2).Node);
+    }
+  }
+  return IREmitterBase::_Orlshr(Size, Src1, Src2, BitShift);
+}
+
+IREmitter::IRPair<IROp_AddShift> IREmitter::_AddShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift, uint8_t ShiftAmount) {
+  if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
+    const uint64_t Mask = ScalarSizeMask(Size);
+    const uint8_t Bits = ScalarSizeBits(Size);
+    const uint8_t Amt = ShiftAmount & (Bits - 1U);
+    uint64_t C1 {}, C2 {};
+    const bool HasC1 = TryGetConstNoPad(Src1, C1);
+    const bool HasC2 = TryGetConstNoPad(Src2, C2);
+
+    if (HasC1 && HasC2) {
+      return WrapFolded<IROp_AddShift>(EmitFoldedConstant(((C1 & Mask) + ApplyScalarShift(Size, C2, Shift, Amt)) & Mask));
+    }
+    if (HasC2) {
+      const uint64_t Shifted = ApplyScalarShift(Size, C2, Shift, Amt);
+      if (Shifted == 0 && CanReturnExisting(Size, Src1)) {
+        return WrapFolded<IROp_AddShift>(Src1);
+      }
+      if (ARMEmitter::IsImmAddSub(Shifted)) {
+        return WrapFolded<IROp_AddShift>(_Add(Size, Src1, _InlineConstant(Shifted)).Node);
+      }
+    }
+    if (Shift == ShiftType::LSR && Amt > 0 && GetKnownBitWidth(Src2) <= Amt && CanReturnExisting(Size, Src1)) {
+      return WrapFolded<IROp_AddShift>(Src1);
+    }
+    if (Amt == 0) {
+      return WrapFolded<IROp_AddShift>(_Add(Size, Src1, Src2).Node);
+    }
+  }
+  return IREmitterBase::_AddShift(Size, Src1, Src2, Shift, ShiftAmount);
+}
+
+IREmitter::IRPair<IROp_SubShift> IREmitter::_SubShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift, uint8_t ShiftAmount) {
+  if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
+    const uint64_t Mask = ScalarSizeMask(Size);
+    const uint8_t Bits = ScalarSizeBits(Size);
+    const uint8_t Amt = ShiftAmount & (Bits - 1U);
+    uint64_t C1 {}, C2 {};
+    const bool HasC1 = TryGetConstNoPad(Src1, C1);
+    const bool HasC2 = TryGetConstNoPad(Src2, C2);
+
+    if (HasC1 && HasC2) {
+      return WrapFolded<IROp_SubShift>(EmitFoldedConstant(((C1 & Mask) - ApplyScalarShift(Size, C2, Shift, Amt)) & Mask));
+    }
+    if (HasC2) {
+      const uint64_t Shifted = ApplyScalarShift(Size, C2, Shift, Amt);
+      if (Shifted == 0 && CanReturnExisting(Size, Src1)) {
+        return WrapFolded<IROp_SubShift>(Src1);
+      }
+      if (ARMEmitter::IsImmAddSub(Shifted)) {
+        return WrapFolded<IROp_SubShift>(_Sub(Size, Src1, _InlineConstant(Shifted)).Node);
+      }
+    }
+    if (Shift == ShiftType::LSR && Amt > 0 && GetKnownBitWidth(Src2) <= Amt && CanReturnExisting(Size, Src1)) {
+      return WrapFolded<IROp_SubShift>(Src1);
+    }
+    if (Amt == 0) {
+      return WrapFolded<IROp_SubShift>(_Sub(Size, Src1, Src2).Node);
+    }
+  }
+  return IREmitterBase::_SubShift(Size, Src1, Src2, Shift, ShiftAmount);
+}
+
+IREmitter::IRPair<IROp_AndShift> IREmitter::_AndShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift, uint8_t ShiftAmount) {
+  if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
+    const uint64_t Mask = ScalarSizeMask(Size);
+    const uint8_t Bits = ScalarSizeBits(Size);
+    const uint8_t Amt = ShiftAmount & (Bits - 1U);
+    uint64_t C1 {}, C2 {};
+    const bool HasC1 = TryGetConstNoPad(Src1, C1);
+    const bool HasC2 = TryGetConstNoPad(Src2, C2);
+
+    if (HasC1 && HasC2) {
+      return WrapFolded<IROp_AndShift>(EmitFoldedConstant(((C1 & Mask) & ApplyScalarShift(Size, C2, Shift, Amt)) & Mask));
+    }
+    if (HasC1 && (C1 & Mask) == 0) {
+      return WrapFolded<IROp_AndShift>(EmitFoldedConstant(0));
+    }
+    if (HasC2) {
+      const uint64_t Shifted = ApplyScalarShift(Size, C2, Shift, Amt);
+      if (Shifted == 0) {
+        return WrapFolded<IROp_AndShift>(EmitFoldedConstant(0));
+      }
+      if (Shifted == Mask && CanReturnExisting(Size, Src1)) {
+        return WrapFolded<IROp_AndShift>(Src1);
+      }
+    }
+    if (Shift == ShiftType::LSR && Amt > 0 && GetKnownBitWidth(Src2) <= Amt) {
+      return WrapFolded<IROp_AndShift>(EmitFoldedConstant(0));
+    }
+    if (Amt == 0) {
+      return WrapFolded<IROp_AndShift>(_And(Size, Src1, Src2).Node);
+    }
+  }
+  return IREmitterBase::_AndShift(Size, Src1, Src2, Shift, ShiftAmount);
+}
+
+IREmitter::IRPair<IROp_XorShift> IREmitter::_XorShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift, uint8_t ShiftAmount) {
+  if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
+    const uint64_t Mask = ScalarSizeMask(Size);
+    const uint8_t Bits = ScalarSizeBits(Size);
+    const uint8_t Amt = ShiftAmount & (Bits - 1U);
+    uint64_t C1 {}, C2 {};
+    const bool HasC1 = TryGetConstNoPad(Src1, C1);
+    const bool HasC2 = TryGetConstNoPad(Src2, C2);
+
+    if (HasC1 && HasC2) {
+      return WrapFolded<IROp_XorShift>(EmitFoldedConstant(((C1 & Mask) ^ ApplyScalarShift(Size, C2, Shift, Amt)) & Mask));
+    }
+    if (HasC2 && ApplyScalarShift(Size, C2, Shift, Amt) == 0 && CanReturnExisting(Size, Src1)) {
+      return WrapFolded<IROp_XorShift>(Src1);
+    }
+    if (Shift == ShiftType::LSR && Amt > 0 && GetKnownBitWidth(Src2) <= Amt && CanReturnExisting(Size, Src1)) {
+      return WrapFolded<IROp_XorShift>(Src1);
+    }
+    if (Amt == 0) {
+      return WrapFolded<IROp_XorShift>(_Xor(Size, Src1, Src2).Node);
+    }
+  }
+  return IREmitterBase::_XorShift(Size, Src1, Src2, Shift, ShiftAmount);
+}
+
+IREmitter::IRPair<IROp_XornShift> IREmitter::_XornShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift, uint8_t ShiftAmount) {
+  if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
+    const uint64_t Mask = ScalarSizeMask(Size);
+    const uint8_t Bits = ScalarSizeBits(Size);
+    const uint8_t Amt = ShiftAmount & (Bits - 1U);
+    uint64_t C1 {}, C2 {};
+    const bool HasC1 = TryGetConstNoPad(Src1, C1);
+    const bool HasC2 = TryGetConstNoPad(Src2, C2);
+
+    if (HasC1 && HasC2) {
+      return WrapFolded<IROp_XornShift>(EmitFoldedConstant(((C1 & Mask) ^ ~ApplyScalarShift(Size, C2, Shift, Amt)) & Mask));
+    }
+    if (HasC2) {
+      const uint64_t Shifted = ApplyScalarShift(Size, C2, Shift, Amt);
+      if (Shifted == Mask && CanReturnExisting(Size, Src1)) {
+        return WrapFolded<IROp_XornShift>(Src1);
+      }
+      if (Shifted == 0) {
+        return WrapFolded<IROp_XornShift>(_Not(Size, Src1).Node);
+      }
+    }
+    if (Shift == ShiftType::LSR && Amt > 0 && GetKnownBitWidth(Src2) <= Amt) {
+      return WrapFolded<IROp_XornShift>(_Not(Size, Src1).Node);
+    }
+    if (Amt == 0 && Src1 == Src2) {
+      return WrapFolded<IROp_XornShift>(EmitFoldedConstant(Mask));
+    }
+  }
+  return IREmitterBase::_XornShift(Size, Src1, Src2, Shift, ShiftAmount);
 }
 
 IREmitter::IRPair<IROp_Xor> IREmitter::_Xor(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2) {
@@ -973,6 +1230,60 @@ IREmitter::IRPair<IROp_Popcount> IREmitter::_Popcount(FEXCore::IR::OpSize Size, 
     }
   }
   return IREmitterBase::_Popcount(Size, Src);
+}
+
+IREmitter::IRPair<IROp_FindLSB> IREmitter::_FindLSB(FEXCore::IR::OpSize Size, OrderedNode* Src) {
+  if (IsAppendingInCurrentBlock()) {
+    uint64_t C {};
+    if (TryGetConstNoPad(Src, C)) {
+      switch (Size) {
+      case OpSize::i16Bit:
+        if (const uint16_t V = static_cast<uint16_t>(C); V != 0) {
+          return WrapFolded<IROp_FindLSB>(EmitFoldedConstant(std::countr_zero(V)));
+        }
+        break;
+      case OpSize::i32Bit:
+        if (const uint32_t V = static_cast<uint32_t>(C); V != 0) {
+          return WrapFolded<IROp_FindLSB>(EmitFoldedConstant(std::countr_zero(V)));
+        }
+        break;
+      case OpSize::i64Bit:
+        if (C != 0) {
+          return WrapFolded<IROp_FindLSB>(EmitFoldedConstant(std::countr_zero(C)));
+        }
+        break;
+      default: break;
+      }
+    }
+  }
+  return IREmitterBase::_FindLSB(Size, Src);
+}
+
+IREmitter::IRPair<IROp_FindMSB> IREmitter::_FindMSB(FEXCore::IR::OpSize Size, OrderedNode* Src) {
+  if (IsAppendingInCurrentBlock()) {
+    uint64_t C {};
+    if (TryGetConstNoPad(Src, C)) {
+      switch (Size) {
+      case OpSize::i16Bit:
+        if (const uint16_t V = static_cast<uint16_t>(C); V != 0) {
+          return WrapFolded<IROp_FindMSB>(EmitFoldedConstant(15U - std::countl_zero(V)));
+        }
+        break;
+      case OpSize::i32Bit:
+        if (const uint32_t V = static_cast<uint32_t>(C); V != 0) {
+          return WrapFolded<IROp_FindMSB>(EmitFoldedConstant(31U - std::countl_zero(V)));
+        }
+        break;
+      case OpSize::i64Bit:
+        if (C != 0) {
+          return WrapFolded<IROp_FindMSB>(EmitFoldedConstant(63U - std::countl_zero(C)));
+        }
+        break;
+      default: break;
+      }
+    }
+  }
+  return IREmitterBase::_FindMSB(Size, Src);
 }
 
 IREmitter::IRPair<IROp_FindTrailingZeroes> IREmitter::_FindTrailingZeroes(FEXCore::IR::OpSize Size, OrderedNode* Src) {
