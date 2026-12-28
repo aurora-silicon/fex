@@ -819,6 +819,7 @@ namespace DiskCache {
           if (!Remaining.empty()) {
             std::lock_guard Guard(PendingStoresLock);
             for (auto It = Remaining.rbegin(); It != Remaining.rend(); ++It) {
+              PendingWorkBytes += It->BlobRef->size();
               PendingStores.push_front(std::move(*It));
             }
           }
@@ -1038,6 +1039,11 @@ namespace DiskCache {
   }
 
   void DiskCache::Shutdown() {
+    {
+      std::scoped_lock Lock(PendingStoresLock);
+      ShuttingDown = true;
+    }
+    StoreDebounceEvent.Set();
     Writer.reset();
 
     {
@@ -1055,6 +1061,9 @@ namespace DiskCache {
       PendingStores.clear();
       PendingWorkBytes = 0;
       QueuedStoreItems = 0;
+      FlushRequested = 0;
+      PauseRequested = 0;
+      ShuttingDown = false;
     }
     {
       std::scoped_lock Lock(MemoryLRULock);
@@ -1078,17 +1087,36 @@ namespace DiskCache {
       : Self(Self)
       , Queue(Queue) {}
     void Run() override {
+      const auto Deadline = std::chrono::steady_clock::now() + STORE_DEBOUNCE_WINDOW;
       fextl::vector<PendingStore> Batch;
-      {
-        std::lock_guard Guard(Self->PendingStoresLock);
-        if (Self->QueuedStoreItems > 0) {
-          --Self->QueuedStoreItems;
+      while (true) {
+        {
+          std::lock_guard Guard(Self->PendingStoresLock);
+          if (Self->PendingStores.empty() || Self->PauseRequested > 0) {
+            if (Self->QueuedStoreItems > 0) {
+              --Self->QueuedStoreItems;
+            }
+            return;
+          }
+          if (Self->PendingWorkBytes >= STORE_BATCH_SIZE || Self->FlushRequested > 0 || Self->ShuttingDown ||
+              Self->StoringStopped.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= Deadline) {
+            if (Self->QueuedStoreItems > 0) {
+              --Self->QueuedStoreItems;
+            }
+            auto& Pending = Self->PendingStores;
+            for (size_t Size = 0; !Pending.empty() && Size < STORE_BATCH_SIZE; Pending.pop_front()) {
+              const size_t EntrySize = Pending.front().BlobRef->size();
+              Size += EntrySize;
+              Self->PendingWorkBytes -= EntrySize;
+              Batch.push_back(std::move(Pending.front()));
+            }
+            break;
+          }
         }
-        auto& Pending = Self->PendingStores;
-        for (size_t Size = 0; !Pending.empty() && Size < STORE_BATCH_SIZE; Pending.pop_front()) {
-          Size += Pending.front().BlobRef->size();
-          Batch.push_back(std::move(Pending.front()));
-        }
+        // Hold no locks and permit guest SuspendThread while debouncing incoming compiles.
+        FEXCore::Threads::Thread::AllowSuspend();
+        Self->StoreDebounceEvent.Wait(Deadline);
+        FEXCore::Threads::Thread::DeferSuspend();
       }
       if (!Batch.empty()) {
         Self->StoreToRWCacheDB(Batch);
@@ -1096,9 +1124,8 @@ namespace DiskCache {
       bool Requeue = false;
       {
         std::lock_guard Guard(Self->PendingStoresLock);
-        if (!Self->PendingStores.empty() && Self->QueuedStoreItems == 0) {
+        if (!Self->PendingStores.empty() && Self->QueuedStoreItems == 0 && Self->PauseRequested == 0) {
           Self->QueuedStoreItems = 1;
-          Self->PendingWorkBytes = 0;
           Requeue = true;
         }
       }
@@ -1112,6 +1139,11 @@ namespace DiskCache {
     if (!Writer || StoringStopped) {
       return;
     }
+    {
+      std::lock_guard Guard(PendingStoresLock);
+      ++FlushRequested;
+    }
+    StoreDebounceEvent.Set();
     auto Done = fextl::make_shared<std::atomic<bool>>(false);
     struct BarrierWorkItem final : WorkQueueThread::WorkItem {
       DiskCache* Self;
@@ -1130,7 +1162,6 @@ namespace DiskCache {
             NeedWaitMore = true;
             if (Self->QueuedStoreItems == 0) {
               Self->QueuedStoreItems = 1;
-              Self->PendingWorkBytes = 0;
               NeedQueueStore = true;
             }
           }
@@ -1148,10 +1179,17 @@ namespace DiskCache {
     };
     Writer->QueueWork(fextl::make_unique<BarrierWorkItem>(this, Writer.get(), Done));
     Done->wait(false, std::memory_order_acquire);
+    {
+      std::lock_guard Guard(PendingStoresLock);
+      if (FlushRequested > 0) {
+        --FlushRequested;
+      }
+    }
   }
 
   void DiskCache::StopStoring(std::chrono::steady_clock::time_point Deadline) {
     StoringStopped = true;
+    StoreDebounceEvent.Set();
     // Writer itself stays, as another thread can be in Store or Lookup.
     if (Writer && !Writer->Finish(Deadline)) {
       // It can get killed while it holds one of the locks that a lookup needs.
@@ -1166,6 +1204,11 @@ namespace DiskCache {
 
   void DiskCache::PauseBeforeFork() {
     if (Writer) {
+      {
+        std::lock_guard Guard(PendingStoresLock);
+        ++PauseRequested;
+      }
+      StoreDebounceEvent.Set();
       Writer->Pause();
     }
   }
@@ -1178,8 +1221,25 @@ namespace DiskCache {
       PendingStores.clear();
       PendingWorkBytes = 0;
       QueuedStoreItems = 0;
+      FlushRequested = 0;
+      PauseRequested = 0;
+      ShuttingDown = false;
       StoreBatches.store(0, std::memory_order_relaxed);
     } else if (Writer) {
+      bool QueueWork = false;
+      {
+        std::lock_guard Guard(PendingStoresLock);
+        if (PauseRequested > 0) {
+          --PauseRequested;
+        }
+        if (PauseRequested == 0 && !PendingStores.empty() && QueuedStoreItems == 0) {
+          QueuedStoreItems = 1;
+          QueueWork = true;
+        }
+      }
+      if (QueueWork) {
+        Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this, Writer.get()));
+      }
       Writer->Resume();
     }
   }
@@ -2474,21 +2534,28 @@ namespace DiskCache {
     memcpy(IndexBlobDst, &IndexBlobHeader, sizeof(IndexExtraBlobHeader));
     memcpy(IndexBlobDst + sizeof(IndexExtraBlobHeader), ExactGuestCodeExtents.data(), ExtentsBytes);
 
-    // Coalesce writer notifications: queue one bounded CacheStoreWorkItem per STORE_BATCH_SIZE of pending data.
+    // Coalesce pending stores into bounded STORE_BATCH_SIZE batches on the Writer; keep at most one
+    // CacheStoreWorkItem queued and wake its debounce wait immediately once STORE_BATCH_SIZE is reached.
     bool QueueWork = false;
+    bool WakeWriter = false;
     {
       std::lock_guard Guard(PendingStoresLock);
       const size_t StoreBytes = BlobRef->size();
       PendingStores.push_back({Key, LookupKey, std::move(BlobRef), std::move(IndexBlob)});
       PendingWorkBytes += StoreBytes;
-      if (QueuedStoreItems == 0 || PendingWorkBytes >= STORE_BATCH_SIZE) {
-        ++QueuedStoreItems;
-        PendingWorkBytes = 0;
+      if (QueuedStoreItems == 0) {
+        QueuedStoreItems = 1;
         QueueWork = true;
+      }
+      if (PendingWorkBytes >= STORE_BATCH_SIZE) {
+        WakeWriter = true;
       }
     }
     if (QueueWork) {
       Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this, Writer.get()));
+    }
+    if (WakeWriter) {
+      StoreDebounceEvent.Set();
     }
     return true;
   }

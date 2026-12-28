@@ -8,6 +8,7 @@
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/File.h>
+#include <FEXCore/Utils/WakeEvent.h>
 #include <FEXCore/Utils/WorkQueueThread.h>
 #include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/memory.h>
@@ -418,14 +419,21 @@ namespace DiskCache {
     fextl::vector<uint8_t> MetadataBlob;
     std::array<IndexShard, NUM_INDEX_SHARDS> IndexShards;
 
-    // Pending stores are coalesced into bounded STORE_BATCH_SIZE work items on the Writer so a burst of compiles
-    // doesn't lock/write files or wake the Writer for every block: on Wine, each lock/unlock is a wineserver request
-    // and each work item contends on the Writer's mutex/CV. Bounded, as a fork waits for the item that runs.
+    // Pending stores are coalesced into bounded STORE_BATCH_SIZE work items on the Writer with a short
+    // debounce window so a trickle of cold compiles doesn't lock/write files on every single block:
+    // on Wine, each lock/unlock/write transaction costs multiple synchronous wineserver RPCs.
+    // Bounded, as a fork waits for the item that runs; Flush/PauseBeforeFork/StopStoring/Shutdown
+    // wake the debounce wait immediately.
     static constexpr size_t STORE_BATCH_SIZE = 256 * 1024;
+    static constexpr auto STORE_DEBOUNCE_WINDOW = std::chrono::milliseconds {150};
     std::mutex PendingStoresLock;
+    WakeEvent StoreDebounceEvent;
     fextl::deque<PendingStore> PendingStores;
     size_t PendingWorkBytes {};
     size_t QueuedStoreItems {};
+    uint32_t FlushRequested {};
+    uint32_t PauseRequested {};
+    bool ShuttingDown {};
     std::atomic<uint64_t> StoreBatches {};
     struct CacheStoreWorkItem;
 

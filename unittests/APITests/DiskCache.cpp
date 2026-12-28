@@ -3063,3 +3063,45 @@ TEST_CASE("DiskCache - concurrent multi-threaded lookup, store, flush, and LRU e
   }
   FEXCore::Config::Shutdown();
 }
+
+TEST_CASE("DiskCache - debounces and coalesces trickle stores into single batch while Flush and Shutdown wake immediately") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    // Trickle 16 small compiles spaced 3 ms apart (~48 ms total, well inside the 150 ms debounce window):
+    // must coalesce into 1 single disk store batch rather than 16 individual transactions.
+    for (uint32_t i = 0; i < 16; ++i) {
+      P.Compile(i);
+      std::this_thread::sleep_for(std::chrono::milliseconds {3});
+    }
+    CHECK(P.Impl->DiskCache.GetStoreBatchCount() == 0);
+
+    // Wait for debounce window expiry; all 16 stores must commit in one batch.
+    for (int Try = 0; Try < 100 && P.Impl->DiskCache.GetStoreBatchCount() == 0; ++Try) {
+      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    }
+    CHECK(P.Impl->DiskCache.GetStoreBatchCount() == 1);
+
+    // Flush must wake a debouncing batch immediately rather than waiting out the 150 ms window.
+    P.Compile(16);
+    const auto FlushStart = std::chrono::steady_clock::now();
+    P.Impl->DiskCache.Flush();
+    const auto FlushElapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - FlushStart).count();
+    CHECK(FlushElapsedMs < 100);
+    CHECK(P.Impl->DiskCache.GetStoreBatchCount() == 2);
+
+    // Shutdown / Reopen must also wake a debouncing batch immediately and persist it.
+    P.Compile(17);
+    const auto ReopenStart = std::chrono::steady_clock::now();
+    P.Reopen();
+    const auto ReopenElapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ReopenStart).count();
+    CHECK(ReopenElapsedMs < 100);
+    for (uint32_t i = 0; i <= 17; ++i) {
+      CHECK(P.Hits(i));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
