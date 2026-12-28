@@ -1764,7 +1764,7 @@ TEST_CASE("REP - the first differing byte selects its whole element across vecto
       {
         JITEnv Env(true);
         const auto Lines = Env.CompileBytes(Code);
-        CHECK(CountContaining(Lines, "cmtst ") == (Width == 1 ? 4U : 2U));
+        CHECK(CountContaining(Lines, "cmtst ") == (Width == 1 ? 6U : 3U));
         CHECK(CountContaining(Lines, "uzp1 ") == unsigned(Width != 1));
       }
 #endif

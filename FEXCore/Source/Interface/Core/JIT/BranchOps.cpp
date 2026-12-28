@@ -840,17 +840,17 @@ DEF_OP(SwitchJump) {
     PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
     return;
   case SwitchJumpDirectPlan::Kind::Xor4:
-    // Diagonal 4-case [A, B, B, A]: after proving Idx < 4, bit0 ^ bit1 == 1 iff Idx in {1, 2}.
-    lsr(EmitSize, TMP1, IdxReg, 2);
+    // Diagonal 2-essential-bit table: after proving Idx < Pow2, bit(Bit0) ^ bit(Bit1) selects BranchTarget0 vs FallthroughTarget.
+    lsr(EmitSize, TMP1, IdxReg, Plan.Shift);
     cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
-    eor(EmitSize, TMP1, IdxReg, IdxReg, ARMEmitter::ShiftType::LSR, 1);
-    tbnz_OrRestart(TMP1, 0, JumpTarget(Plan.BranchTarget0));
+    eor(EmitSize, TMP1, IdxReg, IdxReg, ARMEmitter::ShiftType::LSR, Plan.Bit1 - Plan.Bit0);
+    tbnz_OrRestart(TMP1, Plan.Bit0, JumpTarget(Plan.BranchTarget0));
     PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
     return;
   case SwitchJumpDirectPlan::Kind::HalfPlane4:
-    // Half-plane uniform 4-case: after proving Idx < 4, peel the uniform half with one tbz/tbnz
-    // and split the remaining pair with a single bit test, falling through to the fourth slot.
-    lsr(EmitSize, TMP1, IdxReg, 2);
+    // Half-plane uniform 2-bit table (or alternating 3-case [A, B, A]): after proving Idx < Pow2,
+    // peel the uniform half with one tbz/tbnz and split the remaining pair with one bit test.
+    lsr(EmitSize, TMP1, IdxReg, Plan.Shift);
     cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
     if (Plan.TestNonZero0) {
       tbnz_OrRestart(IdxReg, Plan.Bit0, JumpTarget(Plan.BranchTarget0));
@@ -874,6 +874,20 @@ DEF_OP(SwitchJump) {
     tbz_OrRestart(IdxReg, 0, JumpTarget(Plan.BranchTarget2));
     PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
     return;
+  case SwitchJumpDirectPlan::Kind::BitTree4: {
+    // Balanced 2-bit decision tree for Pow2 >= 8 tables with exactly 2 essential index bits (Bit0 < Bit1):
+    // 6 static instructions, <= 2 data-dependent branches per case, zero indirect `br`.
+    ARMEmitter::ForwardLabel HighBitSet {};
+    lsr(EmitSize, TMP1, IdxReg, Plan.Shift);
+    cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+    (void)tbnz(IdxReg, Plan.Bit1, &HighBitSet);
+    tbz_OrRestart(IdxReg, Plan.Bit0, JumpTarget(Plan.BranchTarget0));
+    b_OrRestart(JumpTarget(Plan.BranchTarget1));
+    (void)Bind(&HighBitSet);
+    tbz_OrRestart(IdxReg, Plan.Bit0, JumpTarget(Plan.BranchTarget2));
+    PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
+    return;
+  }
   case SwitchJumpDirectPlan::Kind::DirectGroups: {
     const bool HasBoundsCheck = Plan.FallthroughTarget != Op->FallbackBlock;
     if (HasBoundsCheck) {

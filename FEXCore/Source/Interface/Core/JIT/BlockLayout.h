@@ -77,6 +77,7 @@ struct SwitchJumpDirectPlan {
     Xor4,
     HalfPlane4,
     BitPeel4,
+    BitTree4,
     DirectGroups,
   };
 
@@ -137,34 +138,35 @@ struct SwitchJumpDirectPlan {
     return i < EffectiveCount ? Targets[i] : Op->FallbackBlock;
   };
 
-  // For a full power-of-two table, the first different target identifies the
-  // only bit that could select between two targets. Check every remaining
-  // slot before replacing the table, including interleaved runs like ABAB.
+  // For a full power-of-two table, find the subset of index bits that actually affect
+  // the target. Zero essential bits collapses to a single range check; one essential bit
+  // lowers to a single tbz; two essential bits are handled below via generalized 2-bit
+  // Xor4 / HalfPlane4 / BitPeel4 / BitTree4 decision trees (zero indirect `br`).
+  uint32_t EssentialBits = 0;
   if (EffectiveCount == Pow2) {
-    uint32_t FirstDifferent = 1;
-    while (FirstDifferent < EffectiveCount && Targets[FirstDifferent] == Targets[0]) {
-      ++FirstDifferent;
+    for (uint32_t b = 0; b < Shift; ++b) {
+      const uint32_t Bit = 1U << b;
+      for (uint32_t i = 0; i < Pow2; ++i) {
+        if ((i & Bit) == 0 && Targets[i] != Targets[i | Bit]) {
+          EssentialBits |= Bit;
+          break;
+        }
+      }
     }
-    if (FirstDifferent == EffectiveCount) {
+    if (EssentialBits == 0) {
       Result.PlanKind = SwitchJumpDirectPlan::Kind::UniformPow2;
       Result.Cost = 2;
       Result.BranchTarget0 = Targets[0];
       Result.FallthroughTarget = Op->FallbackBlock;
       return Result;
     }
-    if (EffectiveCount >= 4 && std::has_single_bit(FirstDifferent)) {
-      uint32_t i = FirstDifferent + 1;
-      while (i < EffectiveCount && Targets[i] == Targets[i & FirstDifferent]) {
-        ++i;
-      }
-      if (i == EffectiveCount) {
-        Result.PlanKind = SwitchJumpDirectPlan::Kind::SingleBitPow2;
-        Result.Cost = 3;
-        Result.Bit0 = static_cast<uint8_t>(std::countr_zero(FirstDifferent));
-        Result.BranchTarget0 = Targets[0];
-        Result.FallthroughTarget = Targets[FirstDifferent];
-        return Result;
-      }
+    if (EffectiveCount >= 4 && std::has_single_bit(EssentialBits)) {
+      Result.PlanKind = SwitchJumpDirectPlan::Kind::SingleBitPow2;
+      Result.Cost = 3;
+      Result.Bit0 = static_cast<uint8_t>(std::countr_zero(EssentialBits));
+      Result.BranchTarget0 = Targets[0];
+      Result.FallthroughTarget = Targets[EssentialBits];
+      return Result;
     }
   }
 
@@ -255,85 +257,122 @@ struct SwitchJumpDirectPlan {
     }
   }
 
-  // Flag-preserving 4-slot bit-peeling eliminates the 9-instruction indirect `br` trampoline
-  // for 4-case switches (5 insns for 4 distinct targets, 4 insns for half-plane uniform or
-  // diagonal [A, B, B, A] tables) while preserving hot guest-target fallthrough.
-  if (EffectiveCount == 4) {
-    const auto T0 = Targets[0];
-    const auto T1 = Targets[1];
-    const auto T2 = Targets[2];
-    const auto T3 = Targets[3];
-    const bool HasBest = BestPlan.PlanKind != SwitchJumpDirectPlan::Kind::TrampolineTable;
-    const bool AllGuestTargets = T0 != Op->FallbackBlock && T1 != Op->FallbackBlock && T2 != Op->FallbackBlock;
+  // Flag-preserving 2-essential-bit direct lowering eliminates the indirect `br` trampoline
+  // for 4-case switches and any larger power-of-two switch (8..64 cases) whose targets depend
+  // on only two index bits (b0 < b1):
+  //   - Xor4 (4 insns):       Q0 == Q3 && Q1 == Q2 (bit b0 ^ bit b1)
+  //   - HalfPlane4 (4 insns): one bit selects a uniform half-plane, the other splits the remainder
+  //   - BitPeel4 (5 insns):   general 4-case (Pow2 == 4)
+  //   - BitTree4 (6 insns):   general 2-bit 4-quadrant tree for Pow2 >= 8 (max 2 branches/case)
+  const bool HasBest = BestPlan.PlanKind != SwitchJumpDirectPlan::Kind::TrampolineTable;
+  if (EffectiveCount == Pow2 && Pow2 >= 4 && std::popcount(EssentialBits) == 2) {
+    const uint32_t B0 = std::countr_zero(EssentialBits);
+    const uint32_t B1 = std::countr_zero(EssentialBits & (EssentialBits - 1U));
+    const auto Q0 = Targets[0];
+    const auto Q1 = Targets[1U << B0];
+    const auto Q2 = Targets[1U << B1];
+    const auto Q3 = Targets[(1U << B1) | (1U << B0)];
+    const bool AllGuestTargets = Q0 != Op->FallbackBlock && Q1 != Op->FallbackBlock && Q2 != Op->FallbackBlock;
 
-    if (AllGuestTargets && T0 == T3 && T1 == T2 && (!HasBest || 4U < BestPlan.Cost)) {
+    if (AllGuestTargets && Q0 == Q3 && Q1 == Q2 && (!HasBest || 4U < BestPlan.Cost)) {
       Result.PlanKind = SwitchJumpDirectPlan::Kind::Xor4;
       Result.Cost = 4;
-      Result.BranchTarget0 = T1;
-      Result.FallthroughTarget = T0;
+      Result.Bit0 = static_cast<uint8_t>(B0);
+      Result.Bit1 = static_cast<uint8_t>(B1);
+      Result.BranchTarget0 = Q1;
+      Result.FallthroughTarget = Q0;
       return Result;
     }
 
     if (AllGuestTargets && (!HasBest || 4U < BestPlan.Cost)) {
-      if (T0 == T1) {
+      if (Q0 == Q1) {
         Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
         Result.Cost = 4;
-        Result.Bit0 = 1;
+        Result.Bit0 = static_cast<uint8_t>(B1);
         Result.TestNonZero0 = false;
-        Result.BranchTarget0 = T0;
-        Result.Bit1 = 0;
+        Result.BranchTarget0 = Q0;
+        Result.Bit1 = static_cast<uint8_t>(B0);
         Result.TestNonZero1 = false;
-        Result.BranchTarget1 = T2;
-        Result.FallthroughTarget = T3;
+        Result.BranchTarget1 = Q2;
+        Result.FallthroughTarget = Q3;
         return Result;
       }
-      if (T2 == T3) {
+      if (Q2 == Q3) {
         Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
         Result.Cost = 4;
-        Result.Bit0 = 1;
+        Result.Bit0 = static_cast<uint8_t>(B1);
         Result.TestNonZero0 = true;
-        Result.BranchTarget0 = T2;
-        Result.Bit1 = 0;
+        Result.BranchTarget0 = Q2;
+        Result.Bit1 = static_cast<uint8_t>(B0);
         Result.TestNonZero1 = false;
-        Result.BranchTarget1 = T0;
-        Result.FallthroughTarget = T1;
+        Result.BranchTarget1 = Q0;
+        Result.FallthroughTarget = Q1;
         return Result;
       }
-      if (T0 == T2) {
+      if (Q0 == Q2) {
         Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
         Result.Cost = 4;
-        Result.Bit0 = 0;
+        Result.Bit0 = static_cast<uint8_t>(B0);
         Result.TestNonZero0 = false;
-        Result.BranchTarget0 = T0;
-        Result.Bit1 = 1;
+        Result.BranchTarget0 = Q0;
+        Result.Bit1 = static_cast<uint8_t>(B1);
         Result.TestNonZero1 = false;
-        Result.BranchTarget1 = T1;
-        Result.FallthroughTarget = T3;
+        Result.BranchTarget1 = Q1;
+        Result.FallthroughTarget = Q3;
         return Result;
       }
-      if (T1 == T3) {
+      if (Q1 == Q3) {
         Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
         Result.Cost = 4;
-        Result.Bit0 = 0;
+        Result.Bit0 = static_cast<uint8_t>(B0);
         Result.TestNonZero0 = true;
-        Result.BranchTarget0 = T1;
-        Result.Bit1 = 1;
+        Result.BranchTarget0 = Q1;
+        Result.Bit1 = static_cast<uint8_t>(B1);
         Result.TestNonZero1 = false;
-        Result.BranchTarget1 = T0;
-        Result.FallthroughTarget = T2;
+        Result.BranchTarget1 = Q0;
+        Result.FallthroughTarget = Q2;
         return Result;
       }
     }
 
-    if (!HasBest || 5U < BestPlan.Cost) {
+    if (Pow2 == 4 && (!HasBest || 5U < BestPlan.Cost)) {
       Result.PlanKind = SwitchJumpDirectPlan::Kind::BitPeel4;
       Result.Cost = 5;
-      Result.BranchTarget0 = T0;
-      Result.BranchTarget1 = T1;
-      Result.BranchTarget2 = T2;
-      Result.FallthroughTarget = T3;
+      Result.BranchTarget0 = Q0;
+      Result.BranchTarget1 = Q1;
+      Result.BranchTarget2 = Q2;
+      Result.FallthroughTarget = Q3;
       return Result;
     }
+
+    if (Pow2 >= 8 && (!HasBest || 6U < BestPlan.Cost)) {
+      Result.PlanKind = SwitchJumpDirectPlan::Kind::BitTree4;
+      Result.Cost = 6;
+      Result.Bit0 = static_cast<uint8_t>(B0);
+      Result.Bit1 = static_cast<uint8_t>(B1);
+      Result.BranchTarget0 = Q0;
+      Result.BranchTarget1 = Q1;
+      Result.BranchTarget2 = Q2;
+      Result.FallthroughTarget = Q3;
+      return Result;
+    }
+  }
+
+  // Alternating 3-case [A, B, A] (padded to [A, B, A, Fallback]): bit 0 == 0 selects A
+  // for {0, 2}, bit 1 == 1 rejects 3 to Fallback, and slot 1 falls straight through to B
+  // in 4 flag-preserving instructions (beating 5-insn DirectGroups with zero `sub`).
+  if (EffectiveCount == 3 && Targets[0] == Targets[2] && Targets[0] != Op->FallbackBlock && Targets[1] != Op->FallbackBlock &&
+      (!HasBest || 4U < BestPlan.Cost)) {
+    Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
+    Result.Cost = 4;
+    Result.Bit0 = 0;
+    Result.TestNonZero0 = false;
+    Result.BranchTarget0 = Targets[0];
+    Result.Bit1 = 1;
+    Result.TestNonZero1 = true;
+    Result.BranchTarget1 = Op->FallbackBlock;
+    Result.FallthroughTarget = Targets[1];
+    return Result;
   }
 
   if (BestPlan.PlanKind != SwitchJumpDirectPlan::Kind::TrampolineTable) {
