@@ -1560,8 +1560,8 @@ TEST_CASE("LocalMemoryForwardingOpt - AtomicConstantFoldPass derived ALU chains,
     RunAtomicPass(
       [](IREmitter& E) {
         Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
-        Ref Chain =
-          E._Orlshl(OpSize::i32Bit, E._Constant(0x03), E._AddShift(OpSize::i32Bit, E._Constant(1), E._Constant(2), ShiftType::LSL, 1), 4);
+        Ref Chain = E.IREmitterBase::_Orlshl(
+          OpSize::i32Bit, E._Constant(0x03), E.IREmitterBase::_AddShift(OpSize::i32Bit, E._Constant(1), E._Constant(2), ShiftType::LSL, 1), 4);
         // 1 + (2 << 1) = 5; 0x03 | (5 << 4) = 0x53.
         Ref R = E._AtomicFetchXor(OpSize::i32Bit, Chain, Addr);
         Ref St = E._StoreRegister(R, OpSize::i64Bit);
