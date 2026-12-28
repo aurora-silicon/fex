@@ -15,6 +15,7 @@ TEST_CASE("SMC: mmap_fork") {
 TEST_CASE("SMC: shmat_fork") {
   auto shm = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0777);
   auto code = (char*)shmat(shm, nullptr, SHM_EXEC);
+  shmctl(shm, IPC_RMID, nullptr);
   CHECK(test_forked(code, code, "shmat_fork") == 0);
 }
 
@@ -30,6 +31,7 @@ TEST_CASE("SMC: fork_shmat_same_shmid") {
   } else {
     int status;
     wait(&status);
+    shmctl(shm, IPC_RMID, nullptr);
     CHECK(WEXITSTATUS(status) == 0);
   }
 }

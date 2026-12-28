@@ -26,12 +26,14 @@ TEST_CASE("SMC: shmat") {
   auto shm = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0777);
   auto code3 = (char*)shmat(shm, nullptr, 0);
   auto code4 = (char*)shmat(shm, nullptr, SHM_EXEC);
+  shmctl(shm, IPC_RMID, nullptr);
   CHECK(test_shared(code3, code4, "shmat") == 0);
 }
 
 TEST_CASE("SMC: shmat_mremap") {
   auto shm2 = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0777);
   auto code5 = (char*)shmat(shm2, nullptr, SHM_EXEC);
+  shmctl(shm2, IPC_RMID, nullptr);
   auto code6 = (char*)mremap(code5, 0, 4096, MREMAP_MAYMOVE);
 
   CHECK(test_shared(code5, code6, "shmat_mremap") == 0);
@@ -40,6 +42,7 @@ TEST_CASE("SMC: shmat_mremap") {
 TEST_CASE("SMC: shmat_mremap_mid") {
   auto shm2 = shmget(IPC_PRIVATE, 8192, IPC_CREAT | 0777);
   auto code5 = (char*)shmat(shm2, nullptr, SHM_EXEC);
+  shmctl(shm2, IPC_RMID, nullptr);
   auto code6 = (char*)mremap(code5 + 4096, 0, 4096, MREMAP_MAYMOVE);
 
   CHECK(test_shared(code5 + 4096, code6, "shmat_mremap_mid") == 0);
