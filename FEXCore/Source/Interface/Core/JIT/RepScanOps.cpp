@@ -276,43 +276,108 @@ ARMEmitter::Register EmitPrepareScasCmpVal(Arm64JITCore& JIT, uint32_t ElemBytes
   return Value;
 }
 
-// The 64-byte scan retains four vectors of differences (REPE), equality
-// masks (REPNE), or raw elements (REPNE against zero with UMIN). Locate the
-// first stop without reloading. The 32-byte tail enters on the second pair.
-void EmitScanHit(Arm64JITCore& JIT, uint32_t ElemBytes, bool REPE, bool ZeroScan, ARMEmitter::VRegister VA, ARMEmitter::VRegister VB,
-                 std::initializer_list<ARMEmitter::Register> Addresses, ARMEmitter::ForwardLabel& Found64,
-                 ARMEmitter::ForwardLabel& FoundChunk2, ARMEmitter::ForwardLabel& Found) {
-  const auto Byte = ARMEmitter::SubRegSize::i8Bit;
-  const std::array Chunks {VTMP1, VTMP2, VA, VB};
-  const unsigned Step = REPE && ElemBytes > 1 ? 2 : 1;
+void EmitScasAssignValue(Arm64JITCore& JIT, uint32_t ElemBytes, bool ZeroVal, ARMEmitter::Register Dst, ARMEmitter::Register Value) {
+  if (ZeroVal) {
+    JIT.mov(ARMEmitter::Size::i64Bit, Dst, ARMEmitter::Reg::zr);
+  } else {
+    switch (ElemBytes) {
+    case 1: JIT.uxtb(ARMEmitter::Size::i32Bit, Dst, Value); break;
+    case 2: JIT.uxth(ARMEmitter::Size::i32Bit, Dst, Value); break;
+    case 4: JIT.mov(ARMEmitter::Size::i32Bit, Dst, Value); break;
+    case 8: JIT.mov(ARMEmitter::Size::i64Bit, Dst, Value); break;
+    default: FEX_UNREACHABLE;
+    }
+  }
+}
 
-  (void)JIT.Bind(&Found64);
-  JIT.add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
-  for (unsigned i = 0; i < Chunks.size(); i += Step) {
-    if (i == 2) {
-      (void)JIT.Bind(&FoundChunk2);
-    }
-    const auto V = Chunks[i];
-    if (REPE) {
-      // Each adjacent byte pair belongs to one element for SCAS/CMPSW,D,Q.
-      // UMAXP preserves pair order and is nonzero iff either byte differs.
-      // CMTST followed by SHRN gives one nibble per pair (per byte for B).
-      if (Step == 2) {
-        JIT.umaxp(Byte, V.Q(), V.Q(), Chunks[i + 1].Q());
-      }
-      JIT.cmtst(Byte, V.Q(), V.Q(), V.Q());
-    } else if (ZeroScan) {
-      JIT.cmeq(OpSizeToSubRegSize(ElemBytes), V.Q(), V.Q());
-    }
-    JIT.shrn(Byte, V.D(), V.D(), 4);
-    JIT.fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V.D());
-    if (i + Step < Chunks.size()) {
-      (void)JIT.cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
-      for (const auto Addr : Addresses) {
-        JIT.add(ARMEmitter::Size::i64Bit, Addr, Addr, 16 * Step);
-      }
-      JIT.sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, Step);
-    }
+// Convert a 32-byte difference pair (REPE && ElemBytes > 1) into a 64-bit nibble mask
+// (one nibble per 2-byte pair) without reloading memory.
+void EmitScanPairMask(Arm64JITCore& JIT, ARMEmitter::VRegister V0, ARMEmitter::VRegister V1, ARMEmitter::Register Dst) {
+  const auto Byte = ARMEmitter::SubRegSize::i8Bit;
+  JIT.umaxp(Byte, V0.Q(), V0.Q(), V1.Q());
+  JIT.cmtst(Byte, V0.Q(), V0.Q(), V0.Q());
+  JIT.shrn(Byte, V0.D(), V0.D(), 4);
+  JIT.fmov(ARMEmitter::Size::i64Bit, Dst, V0.D());
+}
+
+// Branchlessly extract the first non-zero 16-byte chunk mask from (V0, V1) into TMP1
+// and the winning chunk index (0 or 1) into TMP2. Clobbers TMP1..TMP3, V0, V1, and NZCV.
+void EmitScanHit2Branchless(Arm64JITCore& JIT, uint32_t ElemBytes, bool REPE, bool ZeroScan, ARMEmitter::VRegister V0, ARMEmitter::VRegister V1) {
+  const auto Byte = ARMEmitter::SubRegSize::i8Bit;
+  if (REPE) {
+    JIT.cmtst(Byte, V0.Q(), V0.Q(), V0.Q());
+    JIT.cmtst(Byte, V1.Q(), V1.Q(), V1.Q());
+  } else if (ZeroScan) {
+    const auto SubRegSize = OpSizeToSubRegSize(ElemBytes);
+    JIT.cmeq(SubRegSize, V0.Q(), V0.Q());
+    JIT.cmeq(SubRegSize, V1.Q(), V1.Q());
+  }
+  JIT.shrn(Byte, V0.D(), V0.D(), 4);
+  JIT.shrn(Byte, V1.D(), V1.D(), 4);
+  JIT.fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V0.D());
+  JIT.fmov(ARMEmitter::Size::i64Bit, TMP3.R(), V1.D());
+  JIT.cmp(ARMEmitter::Size::i64Bit, TMP1, 0);
+  JIT.csel(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3, ARMEmitter::Condition::CC_NE);
+  JIT.cset(ARMEmitter::Size::i64Bit, TMP2, ARMEmitter::Condition::CC_EQ);
+}
+
+// Branchlessly extract the first non-zero chunk/pair mask across the 64-byte scan
+// (VTMP1, VTMP2, VA, VB) into TMP1 and its 64-bit mask index into TMP2 (0..1 for PairBytes,
+// 0..3 otherwise). Eliminates up to 3 data-dependent branches on variable-length matches.
+// Clobbers TMP1..TMP4, VTMP1, VTMP2, VA, VB, and NZCV.
+void EmitScanHit4Branchless(Arm64JITCore& JIT, uint32_t ElemBytes, bool REPE, bool ZeroScan, ARMEmitter::VRegister VA, ARMEmitter::VRegister VB) {
+  const auto Byte = ARMEmitter::SubRegSize::i8Bit;
+  if (REPE && ElemBytes > 1) {
+    EmitScanPairMask(JIT, VTMP1, VTMP2, TMP1);
+    EmitScanPairMask(JIT, VA, VB, TMP3);
+    JIT.cmp(ARMEmitter::Size::i64Bit, TMP1, 0);
+    JIT.csel(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3, ARMEmitter::Condition::CC_NE);
+    JIT.cset(ARMEmitter::Size::i64Bit, TMP2, ARMEmitter::Condition::CC_EQ);
+    return;
+  }
+
+  if (REPE) {
+    JIT.cmtst(Byte, VTMP1.Q(), VTMP1.Q(), VTMP1.Q());
+    JIT.cmtst(Byte, VTMP2.Q(), VTMP2.Q(), VTMP2.Q());
+    JIT.cmtst(Byte, VA.Q(), VA.Q(), VA.Q());
+    JIT.cmtst(Byte, VB.Q(), VB.Q(), VB.Q());
+  } else if (ZeroScan) {
+    const auto SubRegSize = OpSizeToSubRegSize(ElemBytes);
+    JIT.cmeq(SubRegSize, VTMP1.Q(), VTMP1.Q());
+    JIT.cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
+    JIT.cmeq(SubRegSize, VA.Q(), VA.Q());
+    JIT.cmeq(SubRegSize, VB.Q(), VB.Q());
+  }
+  JIT.shrn(Byte, VTMP1.D(), VTMP1.D(), 4);
+  JIT.shrn(Byte, VTMP2.D(), VTMP2.D(), 4);
+  JIT.shrn(Byte, VA.D(), VA.D(), 4);
+  JIT.shrn(Byte, VB.D(), VB.D(), 4);
+  JIT.fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP1.D());
+  JIT.fmov(ARMEmitter::Size::i64Bit, TMP2.R(), VTMP2.D());
+  JIT.fmov(ARMEmitter::Size::i64Bit, TMP3.R(), VA.D());
+  JIT.fmov(ARMEmitter::Size::i64Bit, TMP4.R(), VB.D());
+
+  // Parallel 2-level branchless priority select across chunks 0..3.
+  JIT.cmp(ARMEmitter::Size::i64Bit, TMP1, 0);
+  JIT.csel(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::Condition::CC_NE);
+  JIT.cset(ARMEmitter::Size::i64Bit, TMP2, ARMEmitter::Condition::CC_EQ);
+
+  JIT.cmp(ARMEmitter::Size::i64Bit, TMP3, 0);
+  JIT.csel(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4, ARMEmitter::Condition::CC_NE);
+  JIT.cset(ARMEmitter::Size::i64Bit, TMP4, ARMEmitter::Condition::CC_EQ);
+  JIT.add(ARMEmitter::Size::i64Bit, TMP4, TMP4, 2);
+
+  JIT.cmp(ARMEmitter::Size::i64Bit, TMP1, 0);
+  JIT.csel(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3, ARMEmitter::Condition::CC_NE);
+  JIT.csel(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::Condition::CC_NE);
+}
+
+void EmitCtz64(Arm64JITCore& JIT, bool SupportsCSSC, ARMEmitter::Register Reg) {
+  if (SupportsCSSC) {
+    JIT.ctz(ARMEmitter::Size::i64Bit, Reg, Reg);
+  } else {
+    JIT.rbit(ARMEmitter::Size::i64Bit, Reg, Reg);
+    JIT.clz(ARMEmitter::Size::i64Bit, Reg, Reg);
   }
 }
 
@@ -451,30 +516,34 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   const bool ZeroVal = Value == ARMEmitter::Reg::zr;
   const bool UseZeroScan = ZeroVal && !REPE && ElemBytes <= 4;
   const bool UseZeroRepe = ZeroVal && REPE;
-  const bool Use32B = UseZeroScan || UseZeroRepe;
   const auto Addr = GetReg(Op->InoutAddr);
   const auto Length = GetReg(Op->InoutLength);
   const auto LastMem = GetReg(Op->OutLastMem);
 
-  // Discover dead unpinned dynamic FPRs to unlock a 64B/iter unrolled vector loop
-  // (zero reloads and zero FoundRace on match) for all scan modes.
+  // Discover dead unpinned dynamic FPRs to select the highest scan tier:
+  //  - Use64B: 3/4 free FPRs (ZeroVal) or 4/5 free FPRs (!ZeroVal) -> 64B/iter (2x ldp), branchless hit
+  //  - Use32BReload: < 3 free FPRs on zero byte/word/dword scans or zero REPE -> existing 32B/iter loop
+  //  - Use32BNoReload: 2..3 free FPRs (!ZeroVal) or 1..2 free FPRs (64-bit zero REPNZ) -> 32B/iter (1x ldp), branchless hit
+  //  - 16B fallback: 0..1 free FPRs on non-zero scans -> 16B/iter
   std::array<ARMEmitter::VRegister, 5> FreeFPRs {VTMP1, VTMP1, VTMP1, VTMP1, VTMP1};
-  const size_t NeededFor64B = ZeroVal ? 4 : 5;
-  const bool Use64B = FindFreeDynamicFPRs(IR, Node, HasMultipleBlocks, CurrentPinnedSlots, GeneralFPRegisters, StaticFPRegisters.size(),
-                                          FreeFPRs.data(), NeededFor64B) == NeededFor64B;
-  const bool PairBytes = Use64B && REPE && ElemBytes > 1;
+  const size_t WantedFPRs = ZeroVal ? 4 : 5;
+  const size_t NumFreeFPRs = FindFreeDynamicFPRs(IR, Node, HasMultipleBlocks, CurrentPinnedSlots, GeneralFPRegisters,
+                                                 StaticFPRegisters.size(), FreeFPRs.data(), WantedFPRs);
+  const bool Use64B = NumFreeFPRs >= (ZeroVal ? 3 : 4);
+  const bool HasVR1 = NumFreeFPRs >= WantedFPRs;
+  const bool Use32BReload = !Use64B && (UseZeroScan || UseZeroRepe);
+  const bool Use32BNoReload = !Use64B && !Use32BReload && NumFreeFPRs >= (ZeroVal ? 1 : 2);
+  const bool PairBytes = (Use64B || Use32BNoReload) && REPE && ElemBytes > 1;
+  const uint32_t MaskShift = (PairBytes ? 1 : 2) + Log2Size;
+  const uint32_t ChunkElemShift = 6 - MaskShift;
+  const bool HasMultiMask = Use64B || (Use32BNoReload && !PairBytes);
   const bool SupportTry8 = ElemBytes <= 2;
+
   const auto VA = Use64B ? FreeFPRs[0] : VTMP1;
   const auto VB = Use64B ? FreeFPRs[1] : VTMP2;
-  const auto VR0 = Use64B ? FreeFPRs[2] : VTMP1;
-  const auto VR1 = Use64B ? FreeFPRs[3] : VTMP2;
-  const auto VNeedle = (Use64B && !ZeroVal) ? FreeFPRs[4] : VTMP1;
-
-  // Broadcast non-zero search element across VNeedle/VTMP1 without touching NZCV.
-  // ZeroVal uses zero-compare / umin+uminv / orr+umaxp directly, freeing VTMP1.
-  if (!ZeroVal) {
-    dup(SubRegSize, VNeedle.Q(), Value);
-  }
+  const auto VR0 = Use64B ? FreeFPRs[2] : (Use32BNoReload ? FreeFPRs[ZeroVal ? 0 : 1] : VTMP1);
+  const auto VR1 = (Use64B && HasVR1) ? FreeFPRs[3] : VR0;
+  const auto VNeedle = ZeroVal ? VTMP1 : (Use64B ? FreeFPRs[HasVR1 ? 4 : 3] : (Use32BNoReload ? FreeFPRs[0] : VTMP1));
 
   ARMEmitter::BiDirectionalLabel OuterLoop {};
   ARMEmitter::BackwardLabel VecLoop {};
@@ -493,15 +562,24 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   ARMEmitter::ForwardLabel FoundRace {};
   ARMEmitter::ForwardLabel Found {};
   ARMEmitter::ForwardLabel FoundMaskReady {};
+  ARMEmitter::BiDirectionalLabel FoundMultiMask {};
+  ARMEmitter::BiDirectionalLabel FoundSingleMask {};
   ARMEmitter::BiDirectionalLabel FoundCtz {};
   ARMEmitter::BackwardLabel Found8 {};
   ARMEmitter::ForwardLabel Done {};
 
   if (SupportTry8) {
     // Entry TMP1 == Length >> (Log2Lanes - 1) >= 1; shift once more for 16B chunks.
-    // When 0, 8..15 bytes remain -> jump straight to the 8-byte fast path.
+    // When 0, 8..15 bytes remain -> jump straight to the pure-GPR SWAR 8-byte fast path
+    // before broadcasting VNeedle so short scans never touch NEON.
     lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Try8);
+  }
+
+  // Broadcast non-zero search element across VNeedle/VTMP1 without touching NZCV.
+  // ZeroVal uses zero-compare / umin+uminv / orr+umaxp directly, freeing VTMP1.
+  if (!ZeroVal) {
+    dup(SubRegSize, VNeedle.Q(), Value);
   }
 
   (void)Bind(&OuterLoop);
@@ -530,7 +608,7 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   if (Use64B) {
     // 64B/iter unrolled vector scan for all modes (zero/non-zero, REPE/REPNZ, 1/2/4/8B).
     // All 4 16B chunks stay live across the reduction so Found64 extracts the exact match
-    // directly from registers with zero memory reloads and zero FoundRace.
+    // branchlessly from registers with zero memory reloads and zero FoundRace.
     // Keep the tail count in TMP3 so it is ready for either tail or a hit.
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, ~3ULL);
     and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, 3);
@@ -541,15 +619,25 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     LoadVectorPair(VA, VB, Addr, 32);
     if (UseZeroScan) {
       umin(SubRegSize, VR0.Q(), VTMP1.Q(), VTMP2.Q());
-      umin(SubRegSize, VR1.Q(), VA.Q(), VB.Q());
-      umin(SubRegSize, VR0.Q(), VR0.Q(), VR1.Q());
+      if (HasVR1) {
+        umin(SubRegSize, VR1.Q(), VA.Q(), VB.Q());
+        umin(SubRegSize, VR0.Q(), VR0.Q(), VR1.Q());
+      } else {
+        umin(SubRegSize, VR0.Q(), VR0.Q(), VA.Q());
+        umin(SubRegSize, VR0.Q(), VR0.Q(), VB.Q());
+      }
       uminv(SubRegSize, VR0.Q(), VR0.Q());
       fmov(ARMEmitter::Size::i32Bit, TMP1.R(), VR0.S());
       (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &Found64);
     } else if (UseZeroRepe) {
       orr(VR0.Q(), VTMP1.Q(), VTMP2.Q());
-      orr(VR1.Q(), VA.Q(), VB.Q());
-      orr(VR0.Q(), VR0.Q(), VR1.Q());
+      if (HasVR1) {
+        orr(VR1.Q(), VA.Q(), VB.Q());
+        orr(VR0.Q(), VR0.Q(), VR1.Q());
+      } else {
+        orr(VR0.Q(), VR0.Q(), VA.Q());
+        orr(VR0.Q(), VR0.Q(), VB.Q());
+      }
       umaxp(ARMEmitter::SubRegSize::i32Bit, VR0.Q(), VR0.Q(), VR0.Q());
       fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VR0.D());
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found64);
@@ -572,8 +660,13 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
         eor(VB.Q(), VB.Q(), VNeedle.Q());
       }
       orr(VR0.Q(), VTMP1.Q(), VTMP2.Q());
-      orr(VR1.Q(), VA.Q(), VB.Q());
-      orr(VR0.Q(), VR0.Q(), VR1.Q());
+      if (HasVR1) {
+        orr(VR1.Q(), VA.Q(), VB.Q());
+        orr(VR0.Q(), VR0.Q(), VR1.Q());
+      } else {
+        orr(VR0.Q(), VR0.Q(), VA.Q());
+        orr(VR0.Q(), VR0.Q(), VB.Q());
+      }
       umaxp(ARMEmitter::SubRegSize::i32Bit, VR0.Q(), VR0.Q(), VR0.Q());
       fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VR0.D());
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found64);
@@ -628,8 +721,60 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
     add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
     (void)Bind(&PageChunksDone);
-  } else if (Use32B) {
-    // Fallback 32B/iter unrolled zero-scan/zero-skip when fewer than 4 dynamic FPRs are free.
+  } else if (Use32BNoReload) {
+    // 32B/iter unrolled scan under moderate FPR pressure: retains VTMP1/VTMP2 across the
+    // reduction in VR0 for zero-reload branchless hit extraction in all scan modes.
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, ~1ULL);
+    and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Try16);
+
+    (void)Bind(&VecLoop);
+    LoadVectorPair(VTMP1, VTMP2, Addr, 0);
+    if (UseZeroScan) {
+      umin(SubRegSize, VR0.Q(), VTMP1.Q(), VTMP2.Q());
+      uminv(SubRegSize, VR0.Q(), VR0.Q());
+      fmov(ARMEmitter::Size::i32Bit, TMP1.R(), VR0.S());
+      (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &FoundChunk2);
+    } else if (UseZeroRepe) {
+      orr(VR0.Q(), VTMP1.Q(), VTMP2.Q());
+      umaxp(ARMEmitter::SubRegSize::i32Bit, VR0.Q(), VR0.Q(), VR0.Q());
+      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VR0.D());
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundChunk2);
+    } else {
+      if (ZeroVal) {
+        cmeq(SubRegSize, VTMP1.Q(), VTMP1.Q());
+        cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
+      } else if (!REPE) {
+        cmeq(SubRegSize, VTMP1.Q(), VTMP1.Q(), VNeedle.Q());
+        cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q(), VNeedle.Q());
+      } else {
+        eor(VTMP1.Q(), VTMP1.Q(), VNeedle.Q());
+        eor(VTMP2.Q(), VTMP2.Q(), VNeedle.Q());
+      }
+      orr(VR0.Q(), VTMP1.Q(), VTMP2.Q());
+      umaxp(ARMEmitter::SubRegSize::i32Bit, VR0.Q(), VR0.Q(), VR0.Q());
+      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VR0.D());
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundChunk2);
+    }
+    add(ARMEmitter::Size::i64Bit, Addr, Addr, 32);
+    sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 2);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &VecLoop);
+
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &PageChunksDone);
+    (void)Bind(&Try16);
+    // Exactly 1 remaining 16B chunk (TMP3 == 1).
+    ldr(VTMP2.Q(), Addr, 0);
+    if (ZeroVal) {
+      cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
+    } else {
+      cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q(), VNeedle.Q());
+    }
+    EmitScanTailMask(*this, REPE, PairBytes);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
+    add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
+    (void)Bind(&PageChunksDone);
+  } else if (Use32BReload) {
+    // Fallback 32B/iter unrolled zero-scan/zero-skip when 0 dynamic FPRs are free.
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, 1);
     and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, ~1ULL);
     (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &VecLoop16Only);
@@ -698,13 +843,91 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   (void)b(&TailScalar);
 
   (void)Bind(&VecExhausted);
-  // Recover the final compared element from the just-loaded 16B chunk.
-  EmitLoadElemPrev(*this, ElemBytes, LastMem, Addr);
+  if (REPE) {
+    // REPE exhausted Length without mismatching, so the final compared element equals Value.
+    EmitScasAssignValue(*this, ElemBytes, ZeroVal, LastMem, Value);
+  } else {
+    // Recover the final compared element from the just-loaded chunk for exact subtraction flags.
+    EmitLoadElemPrev(*this, ElemBytes, LastMem, Addr);
+  }
   (void)b(&Done);
 
+  auto EmitScasFoundCommit = [&]() {
+    if (!REPE) {
+      // REPNZ matched Value: commit exact matched value and advance by (lane + 1) in one step.
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+      if (Log2Size == 0) {
+        add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1);
+      } else {
+        add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
+      }
+      sub(ARMEmitter::Size::i64Bit, Length, Length, TMP1);
+      EmitScasAssignValue(*this, ElemBytes, ZeroVal, LastMem, Value);
+    } else {
+      EmitLoadElemIndexed(*this, ElemBytes, LastMem, Addr, TMP1);
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+      if (Log2Size == 0) {
+        add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1);
+      } else {
+        add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
+      }
+      sub(ARMEmitter::Size::i64Bit, Length, Length, TMP1);
+    }
+  };
+
   if (Use64B) {
-    EmitScanHit(*this, ElemBytes, REPE, UseZeroScan, VA, VB, {Addr}, Found64, FoundChunk2, FoundMaskReady);
-  } else if (Use32B) {
+    // Primary 64B hit falls straight through FoundMultiMask -> FoundCtz -> commit with zero branches.
+    (void)Bind(&Found64);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    EmitScanHit4Branchless(*this, ElemBytes, REPE, UseZeroScan, VA, VB);
+  } else if (Use32BNoReload && !PairBytes) {
+    // Primary 32B hit falls straight through FoundMultiMask -> FoundCtz -> commit with zero branches.
+    (void)Bind(&FoundChunk2);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    EmitScanHit2Branchless(*this, ElemBytes, REPE, UseZeroScan, VTMP1, VTMP2);
+  }
+
+  if (HasMultiMask) {
+    (void)Bind(&FoundMultiMask);
+    lsl(ARMEmitter::Size::i64Bit, TMP3, TMP2, ChunkElemShift);
+    if (SupportTry8) {
+      movz(ARMEmitter::Size::i64Bit, TMP2, MaskShift);
+    }
+    (void)Bind(&FoundCtz);
+    EmitCtz64(*this, CTX->HostFeatures.SupportsCSSC, TMP1);
+    if (SupportTry8) {
+      lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+    } else {
+      lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, MaskShift);
+    }
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
+    EmitScasFoundCommit();
+    (void)b(&Done);
+  }
+
+  if (Use64B) {
+    (void)Bind(&FoundChunk2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    if (PairBytes) {
+      EmitScanPairMask(*this, VA, VB, TMP1);
+      (void)b(&FoundSingleMask);
+    } else {
+      EmitScanHit2Branchless(*this, ElemBytes, REPE, UseZeroScan, VA, VB);
+      (void)b(&FoundMultiMask);
+    }
+  } else if (Use32BNoReload && PairBytes) {
+    (void)Bind(&FoundChunk2);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    EmitScanPairMask(*this, VTMP1, VTMP2, TMP1);
+    (void)b(&FoundSingleMask);
+  } else if (Use32BReload) {
     (void)Bind(&Found32);
     // Restore total remaining 16B chunks (including this 32B pair) into TMP3.
     add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
@@ -736,7 +959,7 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     (void)b(&OuterLoop);
   }
 
-  if (!Use64B && UseZeroRepe) {
+  if (Use32BReload && UseZeroRepe) {
     (void)Bind(&Found);
     // Zero REPE (VecLoop16Only): VTMP2 already holds the unmodified non-zero 16B chunk.
     // Compute element-width mismatch nibble mask in TMP1.
@@ -750,56 +973,31 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   // Commit the chunks before this mask. CTZ counts four bits per byte, or four per halfword when PairBytes is set.
   sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+  (void)Bind(&FoundSingleMask);
   if (SupportTry8) {
-    movz(ARMEmitter::Size::i64Bit, TMP2, (PairBytes ? 1 : 2) + Log2Size);
+    movz(ARMEmitter::Size::i64Bit, TMP2, MaskShift);
+  }
+  if (HasMultiMask) {
+    mov(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Reg::zr);
+    (void)b(&FoundCtz);
+  } else {
     (void)Bind(&FoundCtz);
-  }
-  if (CTX->HostFeatures.SupportsCSSC) {
-    ctz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-  } else {
-    rbit(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-    clz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-  }
-  if (SupportTry8) {
-    lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
-  } else {
-    lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
-  }
-  if (!REPE) {
-    // REPNZ matched Value: commit exact matched value and advance by (lane + 1) in one step.
-    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
-    if (Log2Size == 0) {
-      add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1);
+    EmitCtz64(*this, CTX->HostFeatures.SupportsCSSC, TMP1);
+    if (SupportTry8) {
+      lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
     } else {
-      add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
+      lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, MaskShift);
     }
-    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP1);
-    if (ZeroVal) {
-      mov(ARMEmitter::Size::i64Bit, LastMem, ARMEmitter::Reg::zr);
-    } else {
-      switch (ElemBytes) {
-      case 1: uxtb(ARMEmitter::Size::i32Bit, LastMem, Value); break;
-      case 2: uxth(ARMEmitter::Size::i32Bit, LastMem, Value); break;
-      case 4: mov(ARMEmitter::Size::i32Bit, LastMem, Value); break;
-      case 8: mov(ARMEmitter::Size::i64Bit, LastMem, Value); break;
-      default: FEX_UNREACHABLE;
-      }
-    }
-  } else {
-    EmitLoadElemIndexed(*this, ElemBytes, LastMem, Addr, TMP1);
-    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
-    if (Log2Size == 0) {
-      add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1);
-    } else {
-      add(ARMEmitter::Size::i64Bit, Addr, Addr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
-    }
-    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP1);
+    EmitScasFoundCommit();
+    (void)b(&Done);
   }
-  (void)b(&Done);
 
   if (SupportTry8) {
     (void)Bind(&Found8);
     movz(ARMEmitter::Size::i64Bit, TMP2, 3 + Log2Size);
+    if (HasMultiMask) {
+      mov(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Reg::zr);
+    }
     (void)b(&FoundCtz);
   }
 
@@ -832,28 +1030,39 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   if (SupportTry8) {
     (void)tbz(Length, Log2Lanes - 1, &TailScalar);
     (void)Bind(&Try8);
-    // 8-byte fast path for 8..15B buffers and post-vector-loop tails.
+    // 8-byte pure-GPR SWAR fast path for 8..15B buffers and post-vector-loop tails.
+    // Avoids NEON loads, cmeq, and FPR->GPR fmov latency while remaining 100% fault-atomic.
     // [Addr, #0..7] stays inside the current 4 KiB page iff ((Addr & 0xFFF) + 7) < 4096 (bit 12 == 0).
     and_(ARMEmitter::Size::i64Bit, TMP2, Addr, 0xFFF);
     add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 7);
     (void)tbnz(TMP2, 12, &TailScalar);
+    const uint64_t LoOnes = ElemBytes == 1 ? 0x0101'0101'0101'0101ULL : 0x0001'0001'0001'0001ULL;
+    const uint64_t HiBits = ElemBytes == 1 ? 0x8080'8080'8080'8080ULL : 0x8000'8000'8000'8000ULL;
     if (REPE && ZeroVal) {
-      // Pure 64-bit GPR load+branch: zero FPR->GPR fmov latency.
       ldr(TMP1, Addr, 0);
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
+    } else if (!REPE && ZeroVal) {
+      ldr(TMP1, Addr, 0);
+      orr(ARMEmitter::Size::i64Bit, TMP2, ARMEmitter::Reg::zr, LoOnes);
+      sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
+      bic(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+      and_(ARMEmitter::Size::i64Bit, TMP1, TMP2, HiBits);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
     } else {
-      ldr(VTMP2.D(), Addr, 0);
-      if (!REPE) {
-        if (ZeroVal) {
-          cmeq(SubRegSize, VTMP2.D(), VTMP2.D());
-        } else {
-          cmeq(SubRegSize, VTMP2.D(), VTMP2.D(), VNeedle.D());
-        }
+      ldr(TMP1, Addr, 0);
+      if (ElemBytes == 1) {
+        uxtb(ARMEmitter::Size::i32Bit, TMP3, Value);
       } else {
-        // REPE && !ZeroVal: bytewise XOR is non-zero in the first differing element.
-        eor(VTMP2.D(), VTMP2.D(), VNeedle.D());
+        uxth(ARMEmitter::Size::i32Bit, TMP3, Value);
       }
-      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+      orr(ARMEmitter::Size::i64Bit, TMP2, ARMEmitter::Reg::zr, LoOnes);
+      mul(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+      eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
+      if (!REPE) {
+        sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
+        bic(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+        and_(ARMEmitter::Size::i64Bit, TMP1, TMP2, HiBits);
+      }
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
     }
     add(ARMEmitter::Size::i64Bit, Addr, Addr, 8);
@@ -950,17 +1159,24 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   const auto LastSrc = GetReg(Op->OutLastSrc);
   const auto LastDst = GetReg(Op->OutLastDst);
 
-  // Discover 4 dead unpinned dynamic FPRs to unlock a 64B/iter unrolled comparison loop
-  // (4x ldp + 4x eor/cmeq, zero reloads on match).
+  // Discover dead unpinned dynamic FPRs to select the highest zero-reload comparison tier:
+  //  - Use64B (4 free FPRs): 64B/iter (4x ldp), branchless hit extraction
+  //  - Use32BNoReload (2..3 free FPRs): 32B/iter (2x ldp), branchless hit extraction
+  //  - 16B fallback (0..1 free FPRs): 16B/iter
   std::array<ARMEmitter::VRegister, 4> FreeFPRs {VTMP1, VTMP1, VTMP1, VTMP1};
-  const bool Use64B =
-    FindFreeDynamicFPRs(IR, Node, HasMultipleBlocks, CurrentPinnedSlots, GeneralFPRegisters, StaticFPRegisters.size(), FreeFPRs.data(), 4) == 4;
-  const bool PairBytes = Use64B && REPE && ElemBytes > 1;
+  const size_t NumFreeFPRs =
+    FindFreeDynamicFPRs(IR, Node, HasMultipleBlocks, CurrentPinnedSlots, GeneralFPRegisters, StaticFPRegisters.size(), FreeFPRs.data(), 4);
+  const bool Use64B = NumFreeFPRs == 4;
+  const bool Use32BNoReload = !Use64B && NumFreeFPRs >= 2;
+  const bool PairBytes = (Use64B || Use32BNoReload) && REPE && ElemBytes > 1;
+  const uint32_t MaskShift = (PairBytes ? 1 : 2) + Log2Size;
+  const uint32_t ChunkElemShift = 6 - MaskShift;
+  const bool HasMultiMask = Use64B || (Use32BNoReload && !PairBytes);
   const bool SupportTry8 = ElemBytes <= 2;
   const auto VA = Use64B ? FreeFPRs[0] : VTMP1;
   const auto VB = Use64B ? FreeFPRs[1] : VTMP2;
-  const auto VR0 = Use64B ? FreeFPRs[2] : VTMP1;
-  const auto VR1 = Use64B ? FreeFPRs[3] : VTMP2;
+  const auto VR0 = Use64B ? FreeFPRs[2] : (Use32BNoReload ? FreeFPRs[0] : VTMP1);
+  const auto VR1 = Use64B ? FreeFPRs[3] : (Use32BNoReload ? FreeFPRs[1] : VTMP2);
 
   ARMEmitter::BiDirectionalLabel OuterLoop {};
   ARMEmitter::BackwardLabel VecLoop {};
@@ -975,14 +1191,16 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   ARMEmitter::BiDirectionalLabel VecExhausted {};
   ARMEmitter::ForwardLabel Found64 {};
   ARMEmitter::ForwardLabel FoundChunk2 {};
-  ARMEmitter::ForwardLabel Found {};
+  ARMEmitter::ForwardLabel FoundMaskReady {};
+  ARMEmitter::BiDirectionalLabel FoundMultiMask {};
+  ARMEmitter::BiDirectionalLabel FoundSingleMask {};
   ARMEmitter::BiDirectionalLabel FoundCtz {};
   ARMEmitter::BackwardLabel Found8 {};
   ARMEmitter::ForwardLabel Done {};
 
   if (SupportTry8) {
     // Entry TMP1 == Length >> (Log2Lanes - 1) >= 1; shift once more for 16B chunks.
-    // When 0, 8..15 bytes remain -> jump straight to the 8-byte fast path.
+    // When 0, 8..15 bytes remain -> jump straight to the pure-GPR SWAR 8-byte fast path.
     lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Try8);
   }
@@ -1083,7 +1301,43 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     ldr(VTMP2.Q(), SrcAddr, 0);
     cmeq(SubRegSize, VTMP2.Q(), VTMP1.Q(), VTMP2.Q());
     EmitScanTailMask(*this, REPE, PairBytes);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
+    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 16);
+    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 16);
+    (void)Bind(&PageChunksDone);
+  } else if (Use32BNoReload) {
+    // 32B/iter unrolled compare under moderate FPR pressure (2..3 free dynamic FPRs).
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, ~1ULL);
+    and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Try16);
+
+    (void)Bind(&VecLoop);
+    LoadVectorPair(VTMP1, VTMP2, DstAddr, 0);
+    LoadVectorPair(VR0, VR1, SrcAddr, 0);
+    if (REPE) {
+      eor(VTMP1.Q(), VTMP1.Q(), VR0.Q());
+      eor(VTMP2.Q(), VTMP2.Q(), VR1.Q());
+    } else {
+      cmeq(SubRegSize, VTMP1.Q(), VTMP1.Q(), VR0.Q());
+      cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q(), VR1.Q());
+    }
+    orr(VR0.Q(), VTMP1.Q(), VTMP2.Q());
+    umaxp(ARMEmitter::SubRegSize::i32Bit, VR0.Q(), VR0.Q(), VR0.Q());
+    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VR0.D());
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundChunk2);
+    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 32);
+    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 32);
+    sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 2);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &VecLoop);
+
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &PageChunksDone);
+    (void)Bind(&Try16);
+    // Exactly 1 remaining 16B chunk (TMP3 == 1).
+    ldr(VTMP1.Q(), DstAddr, 0);
+    ldr(VTMP2.Q(), SrcAddr, 0);
+    cmeq(SubRegSize, VTMP2.Q(), VTMP1.Q(), VTMP2.Q());
+    EmitScanTailMask(*this, REPE, PairBytes);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
     add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 16);
     add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 16);
     (void)Bind(&PageChunksDone);
@@ -1093,7 +1347,7 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     ldr(VTMP1.Q(), DstAddr, 0);
     ldr(VTMP2.Q(), SrcAddr, 0);
     if (REPE) {
-      // Keep exact bytewise XOR diff in VTMP2 so Found never needs to reload vectors.
+      // Keep exact bytewise XOR diff in VTMP2 so FoundMaskReady never needs to reload vectors.
       eor(VTMP2.Q(), VTMP1.Q(), VTMP2.Q());
       umaxp(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP2.Q(), VTMP2.Q());
       fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP1.D());
@@ -1102,7 +1356,7 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
       shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
       fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
     }
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
     add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 16);
     add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 16);
     sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
@@ -1120,57 +1374,122 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   (void)b(&TailScalar);
 
   (void)Bind(&VecExhausted);
-  // Recover the final compared pair from the just-loaded 16B chunks.
   EmitLoadElemPrev(*this, ElemBytes, LastDst, DstAddr);
-  EmitLoadElemPrev(*this, ElemBytes, LastSrc, SrcAddr);
+  if (REPE) {
+    // REPE exhausted Length with all compared pairs equal, so LastSrc == LastDst.
+    mov(CmpSize, LastSrc, LastDst);
+  } else {
+    EmitLoadElemPrev(*this, ElemBytes, LastSrc, SrcAddr);
+  }
   (void)b(&Done);
 
+  auto EmitCmpsFoundCommit = [&]() {
+    EmitLoadElemIndexed(*this, ElemBytes, LastDst, DstAddr, TMP1);
+    if (!REPE) {
+      // REPNE stopped on an equal element pair, so LastSrc == LastDst.
+      mov(CmpSize, LastSrc, LastDst);
+    } else {
+      EmitLoadElemIndexed(*this, ElemBytes, LastSrc, SrcAddr, TMP1);
+    }
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+    if (Log2Size == 0) {
+      add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, TMP1);
+      add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, TMP1);
+    } else {
+      add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
+      add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
+    }
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP1);
+  };
+
   if (Use64B) {
-    EmitScanHit(*this, ElemBytes, REPE, false, VA, VB, {DstAddr, SrcAddr}, Found64, FoundChunk2, Found);
+    (void)Bind(&Found64);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    EmitScanHit4Branchless(*this, ElemBytes, REPE, false, VA, VB);
+  } else if (Use32BNoReload && !PairBytes) {
+    (void)Bind(&FoundChunk2);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    EmitScanHit2Branchless(*this, ElemBytes, REPE, false, VTMP1, VTMP2);
   }
 
-  (void)Bind(&Found);
+  if (HasMultiMask) {
+    (void)Bind(&FoundMultiMask);
+    lsl(ARMEmitter::Size::i64Bit, TMP3, TMP2, ChunkElemShift);
+    if (SupportTry8) {
+      movz(ARMEmitter::Size::i64Bit, TMP2, MaskShift);
+    }
+    (void)Bind(&FoundCtz);
+    EmitCtz64(*this, CTX->HostFeatures.SupportsCSSC, TMP1);
+    if (SupportTry8) {
+      lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+    } else {
+      lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, MaskShift);
+    }
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
+    EmitCmpsFoundCommit();
+    (void)b(&Done);
+  }
+
+  if (Use64B) {
+    (void)Bind(&FoundChunk2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    if (PairBytes) {
+      EmitScanPairMask(*this, VA, VB, TMP1);
+      (void)b(&FoundSingleMask);
+    } else {
+      EmitScanHit2Branchless(*this, ElemBytes, REPE, false, VA, VB);
+      (void)b(&FoundMultiMask);
+    }
+  } else if (Use32BNoReload && PairBytes) {
+    (void)Bind(&FoundChunk2);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    EmitScanPairMask(*this, VTMP1, VTMP2, TMP1);
+    (void)b(&FoundSingleMask);
+  }
+
+  (void)Bind(&FoundMaskReady);
   // Commit the chunks before this mask. CTZ counts four bits per byte, or four per halfword when PairBytes is set.
   sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
-  if (!Use64B && REPE) {
+  if (!Use64B && !Use32BNoReload && REPE) {
     // Convert XOR diff in VTMP2 into an element-width mismatch nibble mask in TMP1 (guaranteed != 0).
     cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
     shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
     fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
     mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   }
+  (void)Bind(&FoundSingleMask);
   if (SupportTry8) {
-    movz(ARMEmitter::Size::i64Bit, TMP2, (PairBytes ? 1 : 2) + Log2Size);
+    movz(ARMEmitter::Size::i64Bit, TMP2, MaskShift);
+  }
+  if (HasMultiMask) {
+    mov(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Reg::zr);
+    (void)b(&FoundCtz);
+  } else {
     (void)Bind(&FoundCtz);
+    EmitCtz64(*this, CTX->HostFeatures.SupportsCSSC, TMP1);
+    if (SupportTry8) {
+      lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+    } else {
+      lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, MaskShift);
+    }
+    EmitCmpsFoundCommit();
+    (void)b(&Done);
   }
-  if (CTX->HostFeatures.SupportsCSSC) {
-    ctz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-  } else {
-    rbit(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-    clz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-  }
-  if (SupportTry8) {
-    lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
-  } else {
-    lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
-  }
-  EmitLoadElemIndexed(*this, ElemBytes, LastDst, DstAddr, TMP1);
-  EmitLoadElemIndexed(*this, ElemBytes, LastSrc, SrcAddr, TMP1);
-  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
-  if (Log2Size == 0) {
-    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, TMP1);
-    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, TMP1);
-  } else {
-    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
-    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, TMP1, ARMEmitter::ShiftType::LSL, Log2Size);
-  }
-  sub(ARMEmitter::Size::i64Bit, Length, Length, TMP1);
-  (void)b(&Done);
 
   if (SupportTry8) {
     (void)Bind(&Found8);
     movz(ARMEmitter::Size::i64Bit, TMP2, 3 + Log2Size);
+    if (HasMultiMask) {
+      mov(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Reg::zr);
+    }
     (void)b(&FoundCtz);
   }
 
@@ -1218,10 +1537,16 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
       eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
     } else {
-      ldr(VTMP1.D(), DstAddr, 0);
-      ldr(VTMP2.D(), SrcAddr, 0);
-      cmeq(SubRegSize, VTMP2.D(), VTMP1.D(), VTMP2.D());
-      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+      // Pure 64-bit GPR SWAR equal-element detection: ((d - LoOnes) & ~d) & HiBits where d = dst ^ src.
+      const uint64_t LoOnes = ElemBytes == 1 ? 0x0101'0101'0101'0101ULL : 0x0001'0001'0001'0001ULL;
+      const uint64_t HiBits = ElemBytes == 1 ? 0x8080'8080'8080'8080ULL : 0x8000'8000'8000'8000ULL;
+      ldr(TMP1, DstAddr, 0);
+      ldr(TMP2, SrcAddr, 0);
+      orr(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Reg::zr, LoOnes);
+      eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+      sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP3);
+      bic(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+      and_(ARMEmitter::Size::i64Bit, TMP1, TMP2, HiBits);
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
     }
     add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 8);
