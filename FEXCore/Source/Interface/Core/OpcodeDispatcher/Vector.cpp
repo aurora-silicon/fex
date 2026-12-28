@@ -3559,6 +3559,11 @@ void OpDispatchBuilder::PSRAIOp(OpcodeArgs, IR::OpSize ElementSize) {
   const auto Size = OpSizeFromDst(Op);
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+  if (IsVectorKnownZero(Dest) || (Size == OpSize::i128Bit && IsVectorKnownAllOnes(Dest))) {
+    // Arithmetic right shift of all-zeros or all-ones is the identity for every shift count.
+    return;
+  }
+
   Ref Result = _VSShrI(Size, ElementSize, Dest, Shift);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -3571,7 +3576,9 @@ void OpDispatchBuilder::VPSRAIOp(OpcodeArgs, IR::OpSize ElementSize) {
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Result = Src;
 
-  if (Shift != 0) [[likely]] {
+  if (IsVectorKnownZero(Src)) {
+    Result = LoadZeroVector(Size);
+  } else if (Shift != 0 && !(Is128Bit && IsVectorKnownAllOnes(Src))) [[likely]] {
     Result = _VSShrI(Size, ElementSize, Src, Shift);
   } else {
     if (Is128Bit) {
@@ -4650,7 +4657,14 @@ void OpDispatchBuilder::VPACKUSOp(OpcodeArgs, IR::OpSize ElementSize) {
     return;
   }
 
-  Ref Result = _VSQXTUNPair(OpSizeFromSrc(Op), ElementSize, Src1, Src2);
+  const auto SrcSize = OpSizeFromSrc(Op);
+  Ref Result;
+  if (SrcSize == OpSize::i128Bit && GetCanonicalMaskWidth(Src2) >= ElementSize) {
+    // Signed 0 and -1 both saturate to unsigned zero. SQXTUN clears the upper half.
+    Result = GetCanonicalMaskWidth(Src1) >= ElementSize ? LoadZeroVector(SrcSize) : _VSQXTUN(SrcSize, ElementSize, Src1);
+  } else {
+    Result = _VSQXTUNPair(SrcSize, ElementSize, Src1, Src2);
+  }
   StoreResultFPR(Op, Result);
 }
 
@@ -6700,18 +6714,18 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
     return;
   }
 
-  Ref Test1 = (Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src)) ? Dest : _VAnd(Size, Dest, Src);
-  Ref Test2 = _VAndn(Size, Src, Dest);
+  const bool SrcKnownAllOnes = Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src);
+  Ref Test1 = SrcKnownAllOnes ? Dest : _VAnd(Size, Dest, Src);
+  Ref Test2 = SrcKnownAllOnes ? _VNot(Size, Dest) : _VAndn(Size, Src, Dest);
 
   if (Size == OpSize::i128Bit) {
     // Reduce both 128-bit vectors into lanes 0 and 1 of one 64-bit value via pairwise u32 max,
     // convert non-canonical lanes to all-1s (non-zero) / 0 (zero), and transfer once to GPR.
     Ref Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test1, Test2);
     Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
-    // Dword masks reduce to 0 or ~0 without CMTST. Keep the FlagM pattern
-    // intact so RFCE can drop the unused half even for PTEST followed by SETNZ.
-    const bool Canonical =
-      !CTX->HostFeatures.SupportsFlagM && GetCanonicalMaskWidth(Dest) >= OpSize::i32Bit && GetCanonicalMaskWidth(Src) >= OpSize::i32Bit;
+    // Dword masks reduce to 0 or ~0 without CMTST (RFCE SimplifySingleHalfVectorTests also
+    // matches the canonical CMTST-free form).
+    const bool Canonical = GetCanonicalMaskWidth(Dest) >= OpSize::i32Bit && GetCanonicalMaskWidth(Src) >= OpSize::i32Bit;
     Ref NonZero = Canonical ? Reduced : _VCMPTST(OpSize::i128Bit, OpSize::i32Bit, Reduced, Reduced);
     Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, NonZero, 0);
 

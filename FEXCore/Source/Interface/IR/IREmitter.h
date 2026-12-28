@@ -660,14 +660,18 @@ public:
 
   using IREmitterBase::_Abs;
   using IREmitterBase::_Add;
+  using IREmitterBase::_AddShift;
   using IREmitterBase::_And;
   using IREmitterBase::_Andn;
+  using IREmitterBase::_AndShift;
   using IREmitterBase::_Ashr;
   using IREmitterBase::_Bfe;
   using IREmitterBase::_Bfi;
   using IREmitterBase::_Bfxil;
   using IREmitterBase::_CountLeadingZeroes;
   using IREmitterBase::_Extr;
+  using IREmitterBase::_FindLSB;
+  using IREmitterBase::_FindMSB;
   using IREmitterBase::_FindTrailingZeroes;
   using IREmitterBase::_Lshl;
   using IREmitterBase::_Lshr;
@@ -677,6 +681,7 @@ public:
   using IREmitterBase::_NZCVSelect;
   using IREmitterBase::_Or;
   using IREmitterBase::_Orlshl;
+  using IREmitterBase::_Orlshr;
   using IREmitterBase::_Popcount;
   using IREmitterBase::_Rbit;
   using IREmitterBase::_Rev;
@@ -686,12 +691,15 @@ public:
   using IREmitterBase::_SMax;
   using IREmitterBase::_SMin;
   using IREmitterBase::_Sub;
+  using IREmitterBase::_SubShift;
   using IREmitterBase::_UMax;
   using IREmitterBase::_UMin;
   using IREmitterBase::_UMul;
   using IREmitterBase::_VDupElement;
   using IREmitterBase::_VExtractToGPR;
   using IREmitterBase::_Xor;
+  using IREmitterBase::_XornShift;
+  using IREmitterBase::_XorShift;
 
   IRPair<IROp_Select> Select01(FEXCore::IR::OpSize CompareSize, CondClass Cond, OrderedNode* Cmp1, OrderedNode* Cmp2) {
     return _Select(OpSize::i64Bit, CompareSize, Cond, Cmp1, Cmp2, _InlineConstant(1), _InlineConstant(0));
@@ -794,6 +802,12 @@ public:
   IRPair<IROp_And> _And(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Or> _Or(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Orlshl> _Orlshl(OpSize Size, Ref Src1, Ref Src2, uint8_t BitShift);
+  IRPair<IROp_Orlshr> _Orlshr(OpSize Size, Ref Src1, Ref Src2, uint8_t BitShift);
+  IRPair<IROp_AddShift> _AddShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift = ShiftType::LSL, uint8_t ShiftAmount = 0);
+  IRPair<IROp_SubShift> _SubShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift = ShiftType::LSL, uint8_t ShiftAmount = 0);
+  IRPair<IROp_AndShift> _AndShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift = ShiftType::LSL, uint8_t ShiftAmount = 0);
+  IRPair<IROp_XorShift> _XorShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift = ShiftType::LSL, uint8_t ShiftAmount = 0);
+  IRPair<IROp_XornShift> _XornShift(OpSize Size, Ref Src1, Ref Src2, ShiftType Shift = ShiftType::LSL, uint8_t ShiftAmount = 0);
   IRPair<IROp_VDupElement> _VDupElement(OpSize RegisterSize, OpSize ElementSize, Ref Vector, uint8_t Index);
   IRPair<IROp_VExtractToGPR> _VExtractToGPR(OpSize RegisterSize, OpSize ElementSize, Ref Vector, uint8_t Index);
   IRPair<IROp_Xor> _Xor(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
@@ -808,6 +822,8 @@ public:
   IRPair<IROp_Not> _Not(FEXCore::IR::OpSize Size, OrderedNode* Src);
   IRPair<IROp_Abs> _Abs(FEXCore::IR::OpSize Size, OrderedNode* Src);
   IRPair<IROp_Popcount> _Popcount(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_FindLSB> _FindLSB(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_FindMSB> _FindMSB(FEXCore::IR::OpSize Size, OrderedNode* Src);
   IRPair<IROp_FindTrailingZeroes> _FindTrailingZeroes(FEXCore::IR::OpSize Size, OrderedNode* Src);
   IRPair<IROp_CountLeadingZeroes> _CountLeadingZeroes(FEXCore::IR::OpSize Size, OrderedNode* Src);
   IRPair<IROp_Rev> _Rev(FEXCore::IR::OpSize Size, OrderedNode* Src);

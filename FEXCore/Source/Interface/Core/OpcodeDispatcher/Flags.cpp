@@ -251,11 +251,18 @@ Ref OpDispatchBuilder::GetPackedRFLAG(uint32_t FlagsMask) {
       static_assert(FEXCore::X86State::RFLAG_PF_RAW_LOC == 2);
       static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
       static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
-      // Extract NZCV[31:26] = {N(5), Z(4), C(3), V(2), AF(1), PF(0)}, clear C/V/AF (bits 3..1),
-      // then shift left by 2 so PF->2, ZF->6, SF->7.
-      auto Top6 = _Bfe(OpSize::i32Bit, 6, APFLG_PF_BIT, NZCV);
-      auto NZP = _And(OpSize::i32Bit, Top6, _InlineConstant(static_cast<uint32_t>(~0x0EU)));
-      Original = _Orlshl(OpSize::i64Bit, Original, NZP, FEXCore::X86State::RFLAG_PF_RAW_LOC);
+      if (CTX->HostFeatures.SupportsFlagM) {
+        // Under FlagM, NZCV[25:0] is always 0. Mask out C/V/AF (bits 29..27) and fold the
+        // right shift by 24 into the OR so PF(26)->2, ZF(30)->6, SF(31)->7 in 2 instructions.
+        auto NZP = _And(OpSize::i32Bit, NZCV, _InlineConstant(static_cast<uint32_t>(~(0x7U << 27))));
+        Original = _Orlshr(OpSize::i64Bit, Original, NZP, 31 - FEXCore::X86State::RFLAG_SF_RAW_LOC);
+      } else {
+        // Extract NZCV[31:26] = {N(5), Z(4), C(3), V(2), AF(1), PF(0)}, clear C/V/AF (bits 3..1),
+        // then shift left by 2 so PF->2, ZF->6, SF->7.
+        auto Top6 = _Bfe(OpSize::i32Bit, 6, APFLG_PF_BIT, NZCV);
+        auto NZP = _And(OpSize::i32Bit, Top6, _InlineConstant(static_cast<uint32_t>(~0x0EU)));
+        Original = _Orlshl(OpSize::i64Bit, Original, NZP, FEXCore::X86State::RFLAG_PF_RAW_LOC);
+      }
     } else {
       auto NZ = _And(OpSize::i64Bit, NZCV, _InlineConstant(0b11u << 30));
       Original = _Orlshr(OpSize::i64Bit, Original, NZ, 31 - FEXCore::X86State::RFLAG_SF_RAW_LOC);
@@ -475,7 +482,20 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
     //    inverted ARM C is ~(a[SignBit] ^ b[SignBit] ^ Res[Bits]).
     const unsigned Bits = IR::OpSizeAsBits(SrcSize);
     const unsigned SignBit = Bits - 1;
-    const bool SameSrc = (Src1 == Src2);
+    bool SameSrc = (Src1 == Src2);
+    // AH..BH reads each get their own shift, even for ADC AH, AH.
+    if (SrcSize == OpSize::i8Bit && !SameSrc) {
+      const auto HighByteSource = [this](Ref Value) -> Ref {
+        const auto* H = GetOpHeader(WrapNode(Value));
+        if (H->Op == OP_LSHR && H->Size == OpSize::i32Bit && IsValueInlineConstant(H->Args[1]) &&
+            GetOpHeader(H->Args[1])->C<IR::IROp_InlineConstant>()->Constant == 8) {
+          return UnwrapNode(H->Args[0]);
+        }
+        return nullptr;
+      };
+      Ref Base1 = HighByteSource(Src1);
+      SameSrc = Base1 && Base1 == HighByteSource(Src2);
+    }
     uint64_t Const = 0;
     const bool IsConst = !SameSrc && IsValueConstant(WrapNode(Src2), &Const);
     const int64_t S2Const = IsConst ? (Bits == 8 ? static_cast<int8_t>(Const) : static_cast<int16_t>(Const)) : 0;
