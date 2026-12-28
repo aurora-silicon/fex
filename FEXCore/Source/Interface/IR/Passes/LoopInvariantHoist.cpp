@@ -429,7 +429,8 @@ namespace {
 
   // Strict allowlist of non-volatile guest context fields eligible for read-only LICM.
   // Explicitly excludes CPUState::avx_high (handled by AVXHighPromotion).
-  bool IsSafeHoistableContextRange(uint32_t Offset, uint32_t ByteSize) {
+  // mxcsr and FCW are only eligible when FPCRModified is false across the loop region.
+  bool IsSafeHoistableContextRange(uint32_t Offset, uint32_t ByteSize, bool FPCRModified) {
     if (ByteSize == 0) {
       return false;
     }
@@ -449,12 +450,18 @@ namespace {
       return Offset >= FieldBegin && End <= FieldBegin + FieldSize;
     };
 
-    return Within(offsetof(CPUState, fs_cached), sizeof(CPUState::fs_cached)) ||
-           Within(offsetof(CPUState, gs_cached), sizeof(CPUState::gs_cached)) ||
-           Within(offsetof(CPUState, es_cached), sizeof(CPUState::es_cached)) ||
-           Within(offsetof(CPUState, cs_cached), sizeof(CPUState::cs_cached)) ||
-           Within(offsetof(CPUState, ss_cached), sizeof(CPUState::ss_cached)) ||
-           Within(offsetof(CPUState, ds_cached), sizeof(CPUState::ds_cached)) || Within(offsetof(CPUState, mm), sizeof(CPUState::mm));
+    if (Within(offsetof(CPUState, fs_cached), sizeof(CPUState::fs_cached)) || Within(offsetof(CPUState, gs_cached), sizeof(CPUState::gs_cached)) ||
+        Within(offsetof(CPUState, es_cached), sizeof(CPUState::es_cached)) || Within(offsetof(CPUState, cs_cached), sizeof(CPUState::cs_cached)) ||
+        Within(offsetof(CPUState, ss_cached), sizeof(CPUState::ss_cached)) || Within(offsetof(CPUState, ds_cached), sizeof(CPUState::ds_cached)) ||
+        Within(offsetof(CPUState, mm), sizeof(CPUState::mm)) || Within(offsetof(CPUState, segment_arrays), sizeof(CPUState::segment_arrays))) {
+      return true;
+    }
+
+    if (!FPCRModified && (Within(offsetof(CPUState, mxcsr), sizeof(CPUState::mxcsr)) || Within(offsetof(CPUState, FCW), sizeof(CPUState::FCW)))) {
+      return true;
+    }
+
+    return false;
   }
 
   bool IsFloatElemSize(OpSize Size) {
@@ -1914,10 +1921,12 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     return false;
   };
 
-  // Compile-time evaluator for pure scalar GPR expressions whose leaves are all
-  // InlineConst / Constant (never EntrypointOffset, which may require relocations).
+  // Compile-time evaluator for pure scalar GPR expressions.
+  // AllowEntrypoint == false rejects EntrypointOffset leaves (which may require relocations during
+  // constant folding), while AllowEntrypoint == true resolves GuestEntry + Offset for read-only
+  // guest address evaluation across the full scalar ALU operator set.
   // Matches ARM64 32-bit W-register zero-extension into 64-bit X registers.
-  auto TryEvalConstExpr = [&](auto& Self, int32_t ExprIdx, uint64_t& OutVal) -> bool {
+  auto TryEvalConstExprImpl = [&](auto& Self, int32_t ExprIdx, uint64_t& OutVal, bool AllowEntrypoint) -> bool {
     if (ExprIdx < 0) {
       return false;
     }
@@ -1925,6 +1934,17 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     switch (E.ExprKind) {
     case ExprEntry::Kind::InlineConst:
     case ExprEntry::Kind::Constant: OutVal = E.Imm0; return true;
+    case ExprEntry::Kind::EntrypointOffset: {
+      if (!AllowEntrypoint) {
+        return false;
+      }
+      uint64_t Val = GuestEntry + static_cast<uint64_t>(static_cast<int64_t>(E.Imm0));
+      if (E.Size == OpSize::i32Bit) {
+        Val &= 0xFFFF'FFFFULL;
+      }
+      OutVal = Val;
+      return true;
+    }
     case ExprEntry::Kind::PureOp: {
       if (E.Class != RegClass::GPR) {
         return false;
@@ -1937,7 +1957,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         const bool Is64 = (E.Size == OpSize::i64Bit);
         const uint32_t Bits = Is64 ? 64U : 32U;
         uint64_t A = 0;
-        if (!Self(Self, E.Child0, A) || E.Aux0 == 0 || static_cast<uint32_t>(E.Aux0) + E.Aux1 > Bits) {
+        if (!Self(Self, E.Child0, A, AllowEntrypoint) || E.Aux0 == 0 || static_cast<uint32_t>(E.Aux0) + E.Aux1 > Bits) {
           return false;
         }
         if (E.Op == OP_BFE) {
@@ -1954,7 +1974,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
       if (E.Op == OP_POPCOUNT || E.Op == OP_FINDTRAILINGZEROES || E.Op == OP_COUNTLEADINGZEROES || E.Op == OP_REV) {
         uint64_t A = 0;
-        if (!Self(Self, E.Child0, A)) {
+        if (!Self(Self, E.Child0, A, AllowEntrypoint)) {
           return false;
         }
         switch (E.Op) {
@@ -2007,7 +2027,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         };
         uint64_t A = 0;
         uint64_t B = 0;
-        if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
+        if (!Self(Self, E.Child0, A, AllowEntrypoint) || !Self(Self, E.Child1, B, AllowEntrypoint)) {
           return false;
         }
         switch (E.Op) {
@@ -2075,7 +2095,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       // Unary ops.
       if (E.Op == OP_NEG || E.Op == OP_NOT || E.Op == OP_ABS || E.Op == OP_RBIT || E.Op == OP_PARITY || E.Op == OP_MASKGENERATEFROMBITWIDTH) {
         uint64_t A = 0;
-        if (!Self(Self, E.Child0, A)) {
+        if (!Self(Self, E.Child0, A, AllowEntrypoint)) {
           return false;
         }
         switch (E.Op) {
@@ -2113,7 +2133,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         uint64_t A = 0;
         uint64_t B = 0;
         uint64_t C = 0;
-        if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B) || !Self(Self, E.Child2, C)) {
+        if (!Self(Self, E.Child0, A, AllowEntrypoint) || !Self(Self, E.Child1, B, AllowEntrypoint) || !Self(Self, E.Child2, C, AllowEntrypoint)) {
           return false;
         }
         switch (E.Op) {
@@ -2150,7 +2170,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       // 32/64-bit binary ops.
       uint64_t A = 0;
       uint64_t B = 0;
-      if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
+      if (!Self(Self, E.Child0, A, AllowEntrypoint) || !Self(Self, E.Child1, B, AllowEntrypoint)) {
         return false;
       }
       switch (E.Op) {
@@ -2277,124 +2297,12 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     }
   };
 
-  auto TryEvalConstAddr = [&](auto& Self, int32_t ExprIdx, uint64_t& OutAddr) -> bool {
-    if (ExprIdx < 0) {
-      return false;
-    }
-    const auto& E = ExprTable[ExprIdx];
-    switch (E.ExprKind) {
-    case ExprEntry::Kind::InlineConst:
-    case ExprEntry::Kind::Constant: OutAddr = E.Imm0; return true;
-    case ExprEntry::Kind::EntrypointOffset: {
-      uint64_t Val = GuestEntry + static_cast<uint64_t>(static_cast<int64_t>(E.Imm0));
-      if (E.Size == OpSize::i32Bit) {
-        Val &= 0xFFFF'FFFFULL;
-      }
-      OutAddr = Val;
-      return true;
-    }
-    case ExprEntry::Kind::PureOp: {
-      if (E.Size != OpSize::i32Bit && E.Size != OpSize::i64Bit) {
-        return false;
-      }
-      const bool Is32 = (E.Size == OpSize::i32Bit);
-      const uint32_t Bits = Is32 ? 32U : 64U;
-      auto Trunc = [&](uint64_t V) -> uint64_t {
-        return Is32 ? (V & 0xFFFF'FFFFULL) : V;
-      };
+  auto TryEvalConstExpr = [&](int32_t ExprIdx, uint64_t& OutVal) -> bool {
+    return TryEvalConstExprImpl(TryEvalConstExprImpl, ExprIdx, OutVal, /*AllowEntrypoint=*/false);
+  };
 
-      if (E.Op == OP_BFE || E.Op == OP_SBFE) {
-        uint64_t A = 0;
-        if (!Self(Self, E.Child0, A) || E.Aux0 == 0 || static_cast<uint32_t>(E.Aux0) + E.Aux1 > 64U) {
-          return false;
-        }
-        if (E.Op == OP_BFE) {
-          const uint64_t Mask = (E.Aux0 >= 64) ? ~0ULL : ((1ULL << E.Aux0) - 1ULL);
-          OutAddr = Trunc((A >> E.Aux1) & Mask);
-        } else {
-          const uint32_t ShiftLeft = 64U - E.Aux0 - E.Aux1;
-          const int64_t Signed = static_cast<int64_t>(A << ShiftLeft) >> (64U - E.Aux0);
-          OutAddr = Trunc(static_cast<uint64_t>(Signed));
-        }
-        return true;
-      }
-
-      if (E.Op == OP_NEG || E.Op == OP_NOT) {
-        uint64_t A = 0;
-        if (!Self(Self, E.Child0, A)) {
-          return false;
-        }
-        OutAddr = Trunc(E.Op == OP_NEG ? (0ULL - A) : ~A);
-        return true;
-      }
-
-      uint64_t A = 0;
-      uint64_t B = 0;
-      if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
-        return false;
-      }
-      if (E.Op == OP_ADD) {
-        OutAddr = Trunc(A + B);
-        return true;
-      }
-      if (E.Op == OP_SUB) {
-        OutAddr = Trunc(A - B);
-        return true;
-      }
-      if (E.Op == OP_MUL || E.Op == OP_UMUL) {
-        OutAddr = Trunc(A * B);
-        return true;
-      }
-      if (E.Op == OP_ORLSHL && E.Aux0 < Bits) {
-        OutAddr = Trunc(A | (Trunc(B) << E.Aux0));
-        return true;
-      }
-      if (E.Op == OP_ORLSHR && E.Aux0 < Bits && (!Is32 || ExprTable[E.Child1].ExprKind != ExprEntry::Kind::InlineConst || B <= 0xFFFF'FFFFULL)) {
-        OutAddr = Trunc(A | (Trunc(B) >> E.Aux0));
-        return true;
-      }
-      if (E.Op == OP_ADDSHIFT || E.Op == OP_SUBSHIFT) {
-        const uint32_t Amt = E.Aux1 & (Bits - 1U);
-        uint64_t Shifted = 0;
-        switch (static_cast<ShiftType>(E.Aux0)) {
-        case ShiftType::LSL: Shifted = Trunc(B) << Amt; break;
-        case ShiftType::LSR: Shifted = Trunc(B) >> Amt; break;
-        case ShiftType::ASR:
-          Shifted = Is32 ? static_cast<uint64_t>(static_cast<int32_t>(B) >> Amt) : static_cast<uint64_t>(static_cast<int64_t>(B) >> Amt);
-          break;
-        case ShiftType::ROR:
-          Shifted =
-            Is32 ? static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(B), static_cast<int>(Amt))) : std::rotr(B, static_cast<int>(Amt));
-          break;
-        default: return false;
-        }
-        OutAddr = Trunc((E.Op == OP_ADDSHIFT) ? (A + Shifted) : (A - Shifted));
-        return true;
-      }
-      if (E.Op == OP_LSHL) {
-        OutAddr = Trunc(Trunc(A) << (B & (Bits - 1U)));
-        return true;
-      }
-      if (E.Op == OP_LSHR) {
-        OutAddr = Trunc(Trunc(A) >> (B & (Bits - 1U)));
-        return true;
-      }
-      if (E.Op == OP_AND) {
-        OutAddr = Trunc(A & B);
-        return true;
-      }
-      if (E.Op == OP_OR) {
-        OutAddr = Trunc(A | B);
-        return true;
-      }
-      if (E.Op == OP_XOR) {
-        OutAddr = Trunc(A ^ B);
-        return true;
-      }
-      return false;
-    }
-    default: return false;
-    }
+  auto TryEvalConstAddr = [&](int32_t ExprIdx, uint64_t& OutAddr) -> bool {
+    return TryEvalConstExprImpl(TryEvalConstExprImpl, ExprIdx, OutAddr, /*AllowEntrypoint=*/true);
   };
 
   auto AddSignedOffsetChecked = [](uint64_t Base, int64_t SignedOff, uint64_t& OutAddr) -> bool {
@@ -2417,7 +2325,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
   auto TryEvalLoadGuestAddr = [&](int32_t AddrExpr, int32_t OffsetExpr, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t ByteSize,
                                   bool IsSVE256, uint64_t& OutGuestAddr) -> bool {
     uint64_t BaseAddr = 0;
-    if (!TryEvalConstAddr(TryEvalConstAddr, AddrExpr, BaseAddr)) {
+    if (!TryEvalConstAddr(AddrExpr, BaseAddr)) {
       return false;
     }
     if (OffsetExpr < 0) {
@@ -2425,7 +2333,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       return true;
     }
     uint64_t OffsetVal = 0;
-    if (!TryEvalConstAddr(TryEvalConstAddr, OffsetExpr, OffsetVal)) {
+    if (!TryEvalConstAddr(OffsetExpr, OffsetVal)) {
       return false;
     }
     const bool IsInlineOffset = ExprTable[OffsetExpr].ExprKind == ExprEntry::Kind::InlineConst;
@@ -2650,7 +2558,8 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       const auto* LC = IROp->C<IROp_LoadContext>();
       const uint32_t ByteSize = IR::OpSizeToSize(IROp->Size);
       const bool IsX87Top = LC->Class == RegClass::GPR && LC->Offset == X87TopOffset && ByteSize == 1;
-      if ((LC->Class == RegClass::GPR || LC->Class == RegClass::FPR) && (IsX87Top || IsSafeHoistableContextRange(LC->Offset, ByteSize)) &&
+      if ((LC->Class == RegClass::GPR || LC->Class == RegClass::FPR) &&
+          (IsX87Top || IsSafeHoistableContextRange(LC->Offset, ByteSize, FPCRModified)) &&
           !ContextOverlapsWrite(AllContextWritten, LC->Offset, ByteSize)) {
         ExprEntry E {};
         E.ExprKind = ExprEntry::Kind::LoadContext;
@@ -2789,7 +2698,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           uint64_t BaseAddr = 0;
           uint64_t GuestAddr = 0;
           bool SameImageSection = false;
-          if (ChildDepth + 1 <= MaxExprDepth && TryEvalConstAddr(TryEvalConstAddr, C0, BaseAddr) &&
+          if (ChildDepth + 1 <= MaxExprDepth && TryEvalConstAddr(C0, BaseAddr) &&
               AddSignedOffsetChecked(BaseAddr, static_cast<int64_t>(BM->Offset), GuestAddr) &&
               QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
             ExprEntry E {};
@@ -2870,7 +2779,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             uint64_t BaseAddr = 0;
             uint64_t GuestAddr = 0;
             bool SameImageSection = false;
-            if (ChildDepth + 1 <= MaxExprDepth && TryEvalConstAddr(TryEvalConstAddr, C0, BaseAddr) &&
+            if (ChildDepth + 1 <= MaxExprDepth && TryEvalConstAddr(C0, BaseAddr) &&
                 AddSignedOffsetChecked(BaseAddr, static_cast<int64_t>(LNT->Offset), GuestAddr) &&
                 QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
               ExprEntry E {};
@@ -3526,7 +3435,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       }
 
       uint64_t FoldedConst = 0;
-      if (E.ExprKind == ExprEntry::Kind::PureOp && TryEvalConstExpr(TryEvalConstExpr, static_cast<int32_t>(Idx), FoldedConst)) {
+      if (E.ExprKind == ExprEntry::Kind::PureOp && TryEvalConstExpr(static_cast<int32_t>(Idx), FoldedConst)) {
         // Constant-fold all-constant scalar GPR expressions before emitting children so no
         // dead intermediate nodes are left in the preheader and forwarded Constant + InlineConst
         // combinations (e.g. Sub(InlineConstant(0), Constant(42))) collapse into a single Constant.
@@ -4134,6 +4043,229 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         }
       }
     }
+  };
+
+  // Step 9c helper: Hoist loop-invariant StoreRegister(SRA, AdmittedVal) into PreheaderID when
+  // every entry header unconditionally writes the exact same admitted value and full-register
+  // width to SRA before any read of SRA or potentially-faulting op, no guard/bridge block reads
+  // or writes SRA or can fault, and every write to SRA in AllBodyBlocks stores the identical
+  // (AdmittedVal, Size). Eliminates repeated per-iteration SRA moves in hot loops and epilogues.
+  auto HoistInvariantStoreRegisters = [&](OrderedNode* PreheaderTerminator, const fextl::vector<uint32_t>& EntryHeaders,
+                                          const fextl::vector<uint32_t>& AllBodyBlocks, const fextl::vector<uint32_t>* GuardAndBridgeBlocks) {
+    if (AdmittedExprs.empty() || EntryHeaders.empty() || PreheaderTerminator == nullptr) {
+      return;
+    }
+
+    View = IREmit->ViewIR();
+
+    auto IsAdmittedEmitted = [&](OrderedNode* Node) -> bool {
+      if (Node == nullptr) {
+        return false;
+      }
+      for (uint32_t Idx : AdmittedExprs) {
+        if (ExprTable[Idx].EmittedRef == Node) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    struct HoistStoreCand {
+      OrderedNode* Val {};
+      OpSize Size {OpSize::iInvalid};
+      bool Seen {false};
+      bool Invalid {false};
+    };
+
+    std::array<HoistStoreCand, 32> CandGPR {};
+    std::array<HoistStoreCand, 32> CandFPR {};
+    if (Config.FirstFlagReg < 32) {
+      CandGPR[Config.FirstFlagReg].Invalid = true;
+    }
+    if (Config.FirstFlagReg + 1 < 32) {
+      CandGPR[Config.FirstFlagReg + 1].Invalid = true;
+    }
+    for (uint32_t r = PinnedFPRBase; r < 32; ++r) {
+      CandFPR[r].Invalid = true;
+    }
+
+    if (GuardAndBridgeBlocks != nullptr) {
+      for (uint32_t B : *GuardAndBridgeBlocks) {
+        for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
+          const IROps Op = IROp->Op;
+          if (Op == OP_LOADREGISTER) {
+            const auto* Load = IROp->C<IROp_LoadRegister>();
+            if (Load->Reg < 32) {
+              if (Load->Class == RegClass::GPR) {
+                CandGPR[Load->Reg].Invalid = true;
+              } else if (Load->Class == RegClass::FPR) {
+                CandFPR[Load->Reg].Invalid = true;
+              }
+            }
+          } else if (Op == OP_STOREREGISTER) {
+            const PhysicalRegister Reg(CodeNode);
+            if (Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32) {
+              CandGPR[Reg.Reg].Invalid = true;
+            } else if (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32) {
+              CandFPR[Reg.Reg].Invalid = true;
+            }
+          } else if (Op != OP_JUMP && Op != OP_CONDJUMP && Op != OP_CONTEXTCLEAR && !IsNonFaultingSRAPreservingOp(Op)) {
+            return;
+          }
+        }
+      }
+    }
+
+    // Verify each entry header unconditionally performs a leading StoreRegister(SRA, AdmittedVal)
+    // before any read of SRA or any potentially-faulting/exiting op, and all entry headers agree.
+    for (uint32_t H : EntryHeaders) {
+      uint32_t SeenGPR = 0U;
+      uint32_t SeenFPR = 0U;
+      uint32_t ReadBeforeWriteGPR = 0U;
+      uint32_t ReadBeforeWriteFPR = 0U;
+
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[H])) {
+        const IROps Op = IROp->Op;
+        if (Op == OP_STOREREGISTER) {
+          const PhysicalRegister Reg(CodeNode);
+          const auto* StoreOp = IROp->C<IROp_StoreRegister>();
+          OrderedNode* ValNode = IsValidDynamicArg(View, StoreOp->Value) ? View.GetNode(StoreOp->Value) : nullptr;
+          if (Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32) {
+            const uint32_t Bit = 1U << Reg.Reg;
+            auto& C = CandGPR[Reg.Reg];
+            const bool ValidStore = (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit) && IsAdmittedEmitted(ValNode);
+            if ((SeenGPR & Bit) == 0U) {
+              SeenGPR |= Bit;
+              if ((ReadBeforeWriteGPR & Bit) != 0U || !ValidStore) {
+                C.Invalid = true;
+              } else if (!C.Seen) {
+                C.Seen = true;
+                C.Val = ValNode;
+                C.Size = IROp->Size;
+              } else if (C.Val != ValNode || C.Size != IROp->Size) {
+                C.Invalid = true;
+              }
+            } else if (C.Val != ValNode || C.Size != IROp->Size) {
+              C.Invalid = true;
+            }
+          } else if (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32) {
+            const uint32_t Bit = 1U << Reg.Reg;
+            auto& C = CandFPR[Reg.Reg];
+            const bool ValidStore = (IROp->Size == OpSize::i128Bit || IROp->Size == OpSize::i256Bit) && IsAdmittedEmitted(ValNode);
+            if ((SeenFPR & Bit) == 0U) {
+              SeenFPR |= Bit;
+              if ((ReadBeforeWriteFPR & Bit) != 0U || !ValidStore) {
+                C.Invalid = true;
+              } else if (!C.Seen) {
+                C.Seen = true;
+                C.Val = ValNode;
+                C.Size = IROp->Size;
+              } else if (C.Val != ValNode || C.Size != IROp->Size) {
+                C.Invalid = true;
+              }
+            } else if (C.Val != ValNode || C.Size != IROp->Size) {
+              C.Invalid = true;
+            }
+          }
+        } else if (Op == OP_LOADREGISTER) {
+          const auto* Load = IROp->C<IROp_LoadRegister>();
+          if (Load->Reg < 32) {
+            const uint32_t Bit = 1U << Load->Reg;
+            if (Load->Class == RegClass::GPR && (SeenGPR & Bit) == 0U) {
+              ReadBeforeWriteGPR |= Bit;
+            } else if (Load->Class == RegClass::FPR && (SeenFPR & Bit) == 0U) {
+              ReadBeforeWriteFPR |= Bit;
+            }
+          }
+        } else if (Op != OP_CONTEXTCLEAR && !IsNonFaultingSRAPreservingOp(Op)) {
+          break;
+        }
+      }
+
+      for (uint32_t r = 0; r < 32; ++r) {
+        if ((SeenGPR & (1U << r)) == 0U) {
+          CandGPR[r].Invalid = true;
+        }
+        if ((SeenFPR & (1U << r)) == 0U) {
+          CandFPR[r].Invalid = true;
+        }
+      }
+    }
+
+    auto HasAnySurviving = [&]() -> bool {
+      for (uint32_t r = 0; r < 32; ++r) {
+        if ((CandGPR[r].Seen && !CandGPR[r].Invalid) || (CandFPR[r].Seen && !CandFPR[r].Invalid)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!HasAnySurviving()) {
+      return;
+    }
+
+    // Verify no block in AllBodyBlocks clobbers SRA or writes a different (Val, Size) to any candidate.
+    for (uint32_t B : AllBodyBlocks) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
+        const IROps Op = IROp->Op;
+        if (Op == OP_STOREREGISTER) {
+          const PhysicalRegister Reg(CodeNode);
+          const auto* StoreOp = IROp->C<IROp_StoreRegister>();
+          OrderedNode* ValNode = IsValidDynamicArg(View, StoreOp->Value) ? View.GetNode(StoreOp->Value) : nullptr;
+          if (Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32) {
+            auto& C = CandGPR[Reg.Reg];
+            if (C.Seen && !C.Invalid && (C.Val != ValNode || C.Size != IROp->Size)) {
+              C.Invalid = true;
+            }
+          } else if (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32) {
+            auto& C = CandFPR[Reg.Reg];
+            if (C.Seen && !C.Invalid && (C.Val != ValNode || C.Size != IROp->Size)) {
+              C.Invalid = true;
+            }
+          }
+        } else if (!IsSRAPreservingForForwarding(Op) && Op != OP_CONTEXTCLEAR && Op != OP_EXITFUNCTION && Op != OP_SWITCHJUMP) {
+          return;
+        }
+      }
+    }
+
+    if (!HasAnySurviving()) {
+      return;
+    }
+
+    // Remove all loop-body StoreRegisters for surviving invariant candidates.
+    for (uint32_t B : AllBodyBlocks) {
+      BlockOps.clear();
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
+        if (IROp->Op == OP_STOREREGISTER) {
+          const PhysicalRegister Reg(CodeNode);
+          if ((Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32 && CandGPR[Reg.Reg].Seen && !CandGPR[Reg.Reg].Invalid) ||
+              (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32 && CandFPR[Reg.Reg].Seen && !CandFPR[Reg.Reg].Invalid)) {
+            BlockOps.push_back(CodeNode);
+          }
+        }
+      }
+      for (OrderedNode* StNode : BlockOps) {
+        IREmit->Remove(StNode);
+      }
+    }
+
+    // Emit each hoisted StoreRegister once into PreheaderID right before PreheaderTerminator.
+    auto SavedCursor = IREmit->GetWriteCursor();
+    IREmit->SetWriteCursorBefore(PreheaderTerminator);
+    for (uint32_t r = 0; r < 32; ++r) {
+      if (CandGPR[r].Seen && !CandGPR[r].Invalid) {
+        Ref St = IREmit->_StoreRegister(CandGPR[r].Val, CandGPR[r].Size);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, static_cast<uint8_t>(r)).Raw;
+      }
+    }
+    for (uint32_t r = 0; r < 32; ++r) {
+      if (CandFPR[r].Seen && !CandFPR[r].Invalid) {
+        Ref St = IREmit->_StoreRegister(CandFPR[r].Val, CandFPR[r].Size);
+        St->Reg = PhysicalRegister(RegClass::FPRFixed, static_cast<uint8_t>(r)).Raw;
+      }
+    }
+    IREmit->SetWriteCursor(SavedCursor);
   };
 
   // Phase 1: Guarded {Guard, L1, L2} Diamond Shared-Preheader Hoisting.
@@ -4808,6 +4940,17 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       DiamondL1Blocks.insert(DiamondL1Blocks.end(), DiamondL2Blocks.begin(), DiamondL2Blocks.end());
       RewriteAndDCEBlocks(DiamondL1Blocks, OldSSACount);
 
+      // Hoist invariant StoreRegister(SRA, AdmittedVal) once before Guard when both L1 and L2
+      // headers unconditionally perform the identical leading write and Guard/Bridges are clean.
+      {
+        fextl::vector<uint32_t> GuardAndBridges;
+        GuardAndBridges.reserve(1 + DiamondBridgeBlocks.size());
+        GuardAndBridges.push_back(G);
+        GuardAndBridges.insert(GuardAndBridges.end(), DiamondBridgeBlocks.begin(), DiamondBridgeBlocks.end());
+        fextl::vector<uint32_t> EntryHeaders {H1, H2};
+        HoistInvariantStoreRegisters(PreheaderTerminator, EntryHeaders, DiamondL1Blocks, &GuardAndBridges);
+      }
+
       // Reserve and bind pinned regs across the full diamond {G} U Bridges U L1 U L2.
       for (uint32_t B : LoopBlocks) {
         BlockReservedRegs[B] |= DiamondPinnedMask;
@@ -5380,6 +5523,10 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
     // Step 9: Rewrite loop uses to canonical pre-pinned defs and worklist-DCE dead ops.
     RewriteAndDCEBlocks(LoopBlocks, OldSSACount);
+    {
+      fextl::vector<uint32_t> EntryHeaders {HeaderID};
+      HoistInvariantStoreRegisters(PreheaderTerminator, EntryHeaders, LoopBlocks, nullptr);
+    }
 
     // Finalize promoted inner defs: clear their old PrePinnedOut bits and erase stale pins
     // before Step 10 records the unified outer-loop pins across all of LoopBlocks.
