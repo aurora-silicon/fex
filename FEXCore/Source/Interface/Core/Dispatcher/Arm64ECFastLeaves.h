@@ -887,6 +887,7 @@ inline uint64_t EmitArm64ECInlineQPCFastPath(ARMEmitter::Emitter& Emit, const Ar
     Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
     Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
     (void)Emit.cbnz(Size::i64Bit, Reg::r12, RetMissColdStub);
+    (void)Emit.cbz(Size::i64Bit, Reg::r11, RetMissColdStub);
     Emit.ret(XReg::x11);
   }
 
