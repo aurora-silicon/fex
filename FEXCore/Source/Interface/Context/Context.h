@@ -201,6 +201,8 @@ public:
     bool RoundingInFCW {false};
   };
   [[nodiscard]]
+  GuestInstructionInfo GetGuestInstructionFromBlockInfo(const JITBlockInfo& BlockInfo, uint64_t HostPC) const;
+  [[nodiscard]]
   GuestInstructionInfo GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
 
   bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) override;
@@ -462,8 +464,14 @@ public:
   // How often translated code was dropped because the guest code changed. Only written with the mutex held. See SerializeThread.
   // Not on the cache line of the mutex, which every compile writes to: each CPUID reads this.
   alignas(128) std::atomic<uint64_t> CodeDrops {};
+  // Isolate each entry compile lock on its own 128-byte Apple Silicon cache line so
+  // concurrent multi-threaded compiles of distinct RIPs never false-share adjacent buckets.
+  struct alignas(128) PaddedEntryCompileLock {
+    FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
+  };
+  static_assert(sizeof(PaddedEntryCompileLock) == 128);
   // Taken while compiling a guest entry, by hash of its RIP. See CompileBlockLocked.
-  alignas(128) std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
+  alignas(128) std::array<PaddedEntryCompileLock, 1024> EntryCompileLocks {};
 
   uint32_t StrictSplitLockMutex {};
 

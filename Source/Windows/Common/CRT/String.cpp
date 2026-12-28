@@ -4,6 +4,8 @@
 
 
 #define vsprintf __ignore__vsprintf
+#define memchr __ignore__memchr
+#define strchr __ignore__strchr
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -16,9 +18,720 @@
 #include <stdarg.h>
 #include "../Priv.h"
 #include <FEXCore/Utils/WinCRTIOHelpers.h>
+#if (defined(__aarch64__) || defined(__arm64ec__)) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define FEX_CRT_USE_NEON 1
+#else
+#define FEX_CRT_USE_NEON 0
+#endif
 #undef vsprintf
+#undef memchr
+#undef strchr
 
 extern "C" int __cdecl vsprintf(char* __restrict__ _Dest, const char* __restrict__ _Format, va_list _Args) __MINGW_ATTRIB_DEPRECATED_SEC_WARN;
+
+// Define CRT memory/string routines directly in the DLL (exported via __imp_* / __imp_aux_*
+// symbols just like DLLEXPORT_FUNC) with no_builtin so LLVM never lowers loops back into
+// recursive calls to the same CRT symbol, and FEXCore/rpmalloc/libc++ stay out of ntdll IAT
+// scalar loops on hot ARM64 / ARM64EC paths.
+#define DLLEXPORT_CRT_FUNC(Ret, Name, Args) \
+  extern "C" Ret Name Args;                 \
+  Ret(*__imp_##Name) Args = Name;           \
+  Ret(*__imp_aux_##Name) Args = Name;       \
+  __attribute__((no_builtin)) Ret Name Args
+
+namespace {
+using UnalignedU16 = uint16_t __attribute__((aligned(1), may_alias));
+using UnalignedU32 = uint32_t __attribute__((aligned(1), may_alias));
+using UnalignedU64 = uint64_t __attribute__((aligned(1), may_alias));
+
+static inline __attribute__((always_inline, no_builtin)) uint16_t LoadU16(const void* Ptr) {
+  return *reinterpret_cast<const UnalignedU16*>(Ptr);
+}
+
+static inline __attribute__((always_inline, no_builtin)) void StoreU16(void* Ptr, uint16_t Val) {
+  *reinterpret_cast<UnalignedU16*>(Ptr) = Val;
+}
+
+static inline __attribute__((always_inline, no_builtin)) uint32_t LoadU32(const void* Ptr) {
+  return *reinterpret_cast<const UnalignedU32*>(Ptr);
+}
+
+static inline __attribute__((always_inline, no_builtin)) void StoreU32(void* Ptr, uint32_t Val) {
+  *reinterpret_cast<UnalignedU32*>(Ptr) = Val;
+}
+
+static inline __attribute__((always_inline, no_builtin)) uint64_t LoadU64(const void* Ptr) {
+  return *reinterpret_cast<const UnalignedU64*>(Ptr);
+}
+
+static inline __attribute__((always_inline, no_builtin)) void StoreU64(void* Ptr, uint64_t Val) {
+  *reinterpret_cast<UnalignedU64*>(Ptr) = Val;
+}
+
+#if FEX_CRT_USE_NEON
+// Compress 16 byte-wise 0x00/0xFF comparison results into a 64-bit nibble mask
+// (byte lane i maps to bits [4*i .. 4*i+3]).
+static inline __attribute__((always_inline, no_builtin)) uint64_t MoveMaskNibble(uint8x16_t Eq) {
+  const uint8x8_t Narrow = vshrn_n_u16(vreinterpretq_u16_u8(Eq), 4);
+  return vget_lane_u64(vreinterpret_u64_u8(Narrow), 0);
+}
+
+// Overlap-safe copy for Size <= 64: loads all source lanes into registers before any store.
+static inline __attribute__((always_inline, no_builtin)) void CopyUpTo64(uint8_t* Dst, const uint8_t* Src, size_t Size) {
+  if (Size <= 16) {
+    if (Size >= 8) {
+      const uint64_t Lo = LoadU64(Src);
+      const uint64_t Hi = LoadU64(Src + Size - 8);
+      StoreU64(Dst, Lo);
+      StoreU64(Dst + Size - 8, Hi);
+    } else if (Size >= 4) {
+      const uint32_t Lo = LoadU32(Src);
+      const uint32_t Hi = LoadU32(Src + Size - 4);
+      StoreU32(Dst, Lo);
+      StoreU32(Dst + Size - 4, Hi);
+    } else if (Size >= 1) {
+      const uint8_t First = Src[0];
+      if (Size >= 2) {
+        const uint16_t Tail = LoadU16(Src + Size - 2);
+        Dst[0] = First;
+        StoreU16(Dst + Size - 2, Tail);
+      } else {
+        Dst[0] = First;
+      }
+    }
+    return;
+  }
+
+  if (Size <= 32) {
+    const uint8x16_t Lo = vld1q_u8(Src);
+    const uint8x16_t Hi = vld1q_u8(Src + Size - 16);
+    vst1q_u8(Dst, Lo);
+    vst1q_u8(Dst + Size - 16, Hi);
+    return;
+  }
+
+  const uint8x16_t V0 = vld1q_u8(Src);
+  const uint8x16_t V1 = vld1q_u8(Src + 16);
+  const uint8x16_t V2 = vld1q_u8(Src + Size - 32);
+  const uint8x16_t V3 = vld1q_u8(Src + Size - 16);
+  vst1q_u8(Dst, V0);
+  vst1q_u8(Dst + 16, V1);
+  vst1q_u8(Dst + Size - 32, V2);
+  vst1q_u8(Dst + Size - 16, V3);
+}
+
+static inline __attribute__((always_inline, no_builtin)) void CopyNonOverlappingGt64(uint8_t* Dst, const uint8_t* Src, size_t Size) {
+  const uint8_t* const SrcEnd = Src + Size;
+  uint8_t* const DstEnd = Dst + Size;
+
+  // Unaligned 16B head copy, then align destination to 16B for wide 64B streaming stores.
+  vst1q_u8(Dst, vld1q_u8(Src));
+  const size_t Advance = 16 - (reinterpret_cast<uintptr_t>(Dst) & 15);
+  Dst += Advance;
+  Src += Advance;
+
+  while (Dst + 64 <= DstEnd) {
+    const uint8x16_t V0 = vld1q_u8(Src);
+    const uint8x16_t V1 = vld1q_u8(Src + 16);
+    const uint8x16_t V2 = vld1q_u8(Src + 32);
+    const uint8x16_t V3 = vld1q_u8(Src + 48);
+    vst1q_u8(Dst, V0);
+    vst1q_u8(Dst + 16, V1);
+    vst1q_u8(Dst + 32, V2);
+    vst1q_u8(Dst + 48, V3);
+    Src += 64;
+    Dst += 64;
+  }
+
+  // Overlapping 64B tail (valid since Size > 64 and ranges do not overlap).
+  const uint8x16_t T0 = vld1q_u8(SrcEnd - 64);
+  const uint8x16_t T1 = vld1q_u8(SrcEnd - 48);
+  const uint8x16_t T2 = vld1q_u8(SrcEnd - 32);
+  const uint8x16_t T3 = vld1q_u8(SrcEnd - 16);
+  vst1q_u8(DstEnd - 64, T0);
+  vst1q_u8(DstEnd - 48, T1);
+  vst1q_u8(DstEnd - 32, T2);
+  vst1q_u8(DstEnd - 16, T3);
+}
+#endif
+} // namespace
+
+DLLEXPORT_CRT_FUNC(void*, memcpy, (void* __restrict__ Dst, const void* __restrict__ Src, size_t Size)) {
+  uint8_t* D = static_cast<uint8_t*>(Dst);
+  const uint8_t* S = static_cast<const uint8_t*>(Src);
+#if FEX_CRT_USE_NEON
+  if (Size <= 64) {
+    CopyUpTo64(D, S, Size);
+    return Dst;
+  }
+  CopyNonOverlappingGt64(D, S, Size);
+  return Dst;
+#else
+  for (size_t i = 0; i < Size; ++i) {
+    D[i] = S[i];
+  }
+  return Dst;
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(void*, memmove, (void* Dst, const void* Src, size_t Size)) {
+  uint8_t* D = static_cast<uint8_t*>(Dst);
+  const uint8_t* S = static_cast<const uint8_t*>(Src);
+#if FEX_CRT_USE_NEON
+  if (Size <= 64) {
+    CopyUpTo64(D, S, Size);
+    return Dst;
+  }
+  if (D == S) {
+    return Dst;
+  }
+
+  const uintptr_t DstAddr = reinterpret_cast<uintptr_t>(D);
+  const uintptr_t SrcAddr = reinterpret_cast<uintptr_t>(S);
+  const uintptr_t FwdDiff = DstAddr - SrcAddr;
+  const uintptr_t RevDiff = SrcAddr - DstAddr;
+  if (FwdDiff >= Size && RevDiff >= Size) {
+    CopyNonOverlappingGt64(D, S, Size);
+    return Dst;
+  }
+
+  if (DstAddr < SrcAddr) {
+    // Forward overlap: load each 64B chunk completely before storing, never re-reading overwritten bytes.
+    while (Size >= 64) {
+      const uint8x16_t V0 = vld1q_u8(S);
+      const uint8x16_t V1 = vld1q_u8(S + 16);
+      const uint8x16_t V2 = vld1q_u8(S + 32);
+      const uint8x16_t V3 = vld1q_u8(S + 48);
+      vst1q_u8(D, V0);
+      vst1q_u8(D + 16, V1);
+      vst1q_u8(D + 32, V2);
+      vst1q_u8(D + 48, V3);
+      S += 64;
+      D += 64;
+      Size -= 64;
+    }
+    CopyUpTo64(D, S, Size);
+  } else {
+    // Backward overlap: copy 64B chunks from high address down, then finish prefix safely.
+    const uint8_t* SBack = S + Size;
+    uint8_t* DBack = D + Size;
+    while (Size >= 64) {
+      SBack -= 64;
+      DBack -= 64;
+      const uint8x16_t V0 = vld1q_u8(SBack);
+      const uint8x16_t V1 = vld1q_u8(SBack + 16);
+      const uint8x16_t V2 = vld1q_u8(SBack + 32);
+      const uint8x16_t V3 = vld1q_u8(SBack + 48);
+      vst1q_u8(DBack, V0);
+      vst1q_u8(DBack + 16, V1);
+      vst1q_u8(DBack + 32, V2);
+      vst1q_u8(DBack + 48, V3);
+      Size -= 64;
+    }
+    CopyUpTo64(D, S, Size);
+  }
+  return Dst;
+#else
+  if (D == S || Size == 0) {
+    return Dst;
+  }
+  if (reinterpret_cast<uintptr_t>(D) < reinterpret_cast<uintptr_t>(S)) {
+    for (size_t i = 0; i < Size; ++i) {
+      D[i] = S[i];
+    }
+  } else {
+    for (size_t i = Size; i > 0; --i) {
+      D[i - 1] = S[i - 1];
+    }
+  }
+  return Dst;
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(void*, memset, (void* Dst, int Val, size_t Size)) {
+  uint8_t* D = static_cast<uint8_t*>(Dst);
+  const uint8_t Byte = static_cast<uint8_t>(Val);
+  if (Size <= 16) {
+    const uint64_t Pattern64 = static_cast<uint64_t>(Byte) * 0x0101010101010101ULL;
+    if (Size >= 8) {
+      StoreU64(D, Pattern64);
+      StoreU64(D + Size - 8, Pattern64);
+    } else if (Size >= 4) {
+      const uint32_t Pattern32 = static_cast<uint32_t>(Pattern64);
+      StoreU32(D, Pattern32);
+      StoreU32(D + Size - 4, Pattern32);
+    } else if (Size >= 1) {
+      D[0] = Byte;
+      if (Size >= 2) {
+        StoreU16(D + Size - 2, static_cast<uint16_t>(Pattern64));
+      }
+    }
+    return Dst;
+  }
+
+#if FEX_CRT_USE_NEON
+  const uint8x16_t Vec = vdupq_n_u8(Byte);
+  if (Size <= 32) {
+    vst1q_u8(D, Vec);
+    vst1q_u8(D + Size - 16, Vec);
+    return Dst;
+  }
+  if (Size <= 64) {
+    vst1q_u8(D, Vec);
+    vst1q_u8(D + 16, Vec);
+    vst1q_u8(D + Size - 32, Vec);
+    vst1q_u8(D + Size - 16, Vec);
+    return Dst;
+  }
+
+  uint8_t* const DstEnd = D + Size;
+  vst1q_u8(D, Vec);
+  D += 16 - (reinterpret_cast<uintptr_t>(D) & 15);
+  while (D + 64 <= DstEnd) {
+    vst1q_u8(D, Vec);
+    vst1q_u8(D + 16, Vec);
+    vst1q_u8(D + 32, Vec);
+    vst1q_u8(D + 48, Vec);
+    D += 64;
+  }
+  vst1q_u8(DstEnd - 64, Vec);
+  vst1q_u8(DstEnd - 48, Vec);
+  vst1q_u8(DstEnd - 32, Vec);
+  vst1q_u8(DstEnd - 16, Vec);
+  return Dst;
+#else
+  for (size_t i = 0; i < Size; ++i) {
+    D[i] = Byte;
+  }
+  return Dst;
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(int, memcmp, (const void* Buf1, const void* Buf2, size_t Size)) {
+  const uint8_t* A = static_cast<const uint8_t*>(Buf1);
+  const uint8_t* B = static_cast<const uint8_t*>(Buf2);
+  if (Size < 16) {
+    if (Size >= 8) {
+      const uint64_t X0 = LoadU64(A);
+      const uint64_t Y0 = LoadU64(B);
+      if (X0 != Y0) {
+        const size_t Idx = static_cast<size_t>(__builtin_ctzll(X0 ^ Y0) >> 3);
+        return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+      }
+      const uint64_t X1 = LoadU64(A + Size - 8);
+      const uint64_t Y1 = LoadU64(B + Size - 8);
+      if (X1 != Y1) {
+        const size_t Idx = Size - 8 + static_cast<size_t>(__builtin_ctzll(X1 ^ Y1) >> 3);
+        return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+      }
+      return 0;
+    }
+    if (Size >= 4) {
+      const uint32_t X0 = LoadU32(A);
+      const uint32_t Y0 = LoadU32(B);
+      if (X0 != Y0) {
+        const size_t Idx = static_cast<size_t>(__builtin_ctz(X0 ^ Y0) >> 3);
+        return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+      }
+      const uint32_t X1 = LoadU32(A + Size - 4);
+      const uint32_t Y1 = LoadU32(B + Size - 4);
+      if (X1 != Y1) {
+        const size_t Idx = Size - 4 + static_cast<size_t>(__builtin_ctz(X1 ^ Y1) >> 3);
+        return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+      }
+      return 0;
+    }
+    for (size_t i = 0; i < Size; ++i) {
+      if (A[i] != B[i]) {
+        return static_cast<int>(A[i]) - static_cast<int>(B[i]);
+      }
+    }
+    return 0;
+  }
+
+#if FEX_CRT_USE_NEON
+  const uint8_t* const AEnd = A + Size;
+  const uint8_t* const BEnd = B + Size;
+  while (A + 32 <= AEnd) {
+    const uint8x16_t Eq0 = vceqq_u8(vld1q_u8(A), vld1q_u8(B));
+    const uint8x16_t Eq1 = vceqq_u8(vld1q_u8(A + 16), vld1q_u8(B + 16));
+    if (MoveMaskNibble(vandq_u8(Eq0, Eq1)) != ~0ULL) [[unlikely]] {
+      const uint64_t Diff0 = ~MoveMaskNibble(Eq0);
+      if (Diff0 != 0) {
+        const size_t Idx = static_cast<size_t>(__builtin_ctzll(Diff0) >> 2);
+        return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+      }
+      const uint64_t Diff1 = ~MoveMaskNibble(Eq1);
+      const size_t Idx = static_cast<size_t>(__builtin_ctzll(Diff1) >> 2);
+      return static_cast<int>(A[16 + Idx]) - static_cast<int>(B[16 + Idx]);
+    }
+    A += 32;
+    B += 32;
+  }
+  if (A + 16 <= AEnd) {
+    const uint64_t Diff = ~MoveMaskNibble(vceqq_u8(vld1q_u8(A), vld1q_u8(B)));
+    if (Diff != 0) {
+      const size_t Idx = static_cast<size_t>(__builtin_ctzll(Diff) >> 2);
+      return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+    }
+    A += 16;
+    B += 16;
+  }
+  if (A < AEnd) {
+    const uint8_t* const ATail = AEnd - 16;
+    const uint8_t* const BTail = BEnd - 16;
+    const uint64_t Diff = ~MoveMaskNibble(vceqq_u8(vld1q_u8(ATail), vld1q_u8(BTail)));
+    if (Diff != 0) {
+      const size_t Idx = static_cast<size_t>(__builtin_ctzll(Diff) >> 2);
+      return static_cast<int>(ATail[Idx]) - static_cast<int>(BTail[Idx]);
+    }
+  }
+  return 0;
+#else
+  for (size_t i = 0; i < Size; ++i) {
+    if (A[i] != B[i]) {
+      return static_cast<int>(A[i]) - static_cast<int>(B[i]);
+    }
+  }
+  return 0;
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(void*, memchr, (const void* Buf, int Val, size_t Size)) {
+  if (Size == 0) {
+    return nullptr;
+  }
+  const uint8_t* P = static_cast<const uint8_t*>(Buf);
+  const uint8_t Target = static_cast<uint8_t>(Val);
+#if FEX_CRT_USE_NEON
+  const uintptr_t Misalign = reinterpret_cast<uintptr_t>(P) & 15;
+  const uint8_t* Aligned = P - Misalign;
+  const uint8x16_t Needle = vdupq_n_u8(Target);
+
+  // 16B-aligned load stays strictly inside the same 4 KiB page as *P.
+  const uint64_t HeadMask = MoveMaskNibble(vceqq_u8(vld1q_u8(Aligned), Needle)) >> (Misalign * 4);
+  if (HeadMask != 0) {
+    const size_t Off = static_cast<size_t>(__builtin_ctzll(HeadMask) >> 2);
+    return (Off < Size) ? const_cast<void*>(static_cast<const void*>(P + Off)) : nullptr;
+  }
+
+  const size_t HeadLen = 16 - Misalign;
+  if (Size <= HeadLen) {
+    return nullptr;
+  }
+
+  const uint8_t* Cur = Aligned + 16;
+  size_t Rem = Size - HeadLen;
+  // Align to 32B before the 32B loop so [Cur, Cur+31] stays within one 4 KiB page even if a caller
+  // passes an upper-bound Size larger than the mapped region containing the matching byte.
+  if ((reinterpret_cast<uintptr_t>(Cur) & 16) != 0) {
+    const uint64_t M = MoveMaskNibble(vceqq_u8(vld1q_u8(Cur), Needle));
+    if (M != 0) {
+      const size_t Off = static_cast<size_t>(__builtin_ctzll(M) >> 2);
+      return (Off < Rem) ? const_cast<void*>(static_cast<const void*>(Cur + Off)) : nullptr;
+    }
+    if (Rem <= 16) {
+      return nullptr;
+    }
+    Cur += 16;
+    Rem -= 16;
+  }
+
+  while (Rem >= 32) {
+    const uint8x16_t Eq0 = vceqq_u8(vld1q_u8(Cur), Needle);
+    const uint8x16_t Eq1 = vceqq_u8(vld1q_u8(Cur + 16), Needle);
+    if (MoveMaskNibble(vorrq_u8(Eq0, Eq1)) != 0) {
+      const uint64_t M0 = MoveMaskNibble(Eq0);
+      if (M0 != 0) {
+        return const_cast<void*>(static_cast<const void*>(Cur + static_cast<size_t>(__builtin_ctzll(M0) >> 2)));
+      }
+      const uint64_t M1 = MoveMaskNibble(Eq1);
+      return const_cast<void*>(static_cast<const void*>(Cur + 16 + static_cast<size_t>(__builtin_ctzll(M1) >> 2)));
+    }
+    Cur += 32;
+    Rem -= 32;
+  }
+
+  while (Rem > 0) {
+    const uint64_t M = MoveMaskNibble(vceqq_u8(vld1q_u8(Cur), Needle));
+    if (M != 0) {
+      const size_t Off = static_cast<size_t>(__builtin_ctzll(M) >> 2);
+      return (Off < Rem) ? const_cast<void*>(static_cast<const void*>(Cur + Off)) : nullptr;
+    }
+    if (Rem <= 16) {
+      return nullptr;
+    }
+    Cur += 16;
+    Rem -= 16;
+  }
+  return nullptr;
+#else
+  for (size_t i = 0; i < Size; ++i) {
+    if (P[i] == Target) {
+      return const_cast<void*>(static_cast<const void*>(P + i));
+    }
+  }
+  return nullptr;
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(size_t, strlen, (const char* Str)) {
+  const uint8_t* const P = reinterpret_cast<const uint8_t*>(Str);
+#if FEX_CRT_USE_NEON
+  const uintptr_t Misalign = reinterpret_cast<uintptr_t>(P) & 15;
+  const uint8_t* Aligned = P - Misalign;
+  const uint8x16_t Zero = vdupq_n_u8(0);
+
+  const uint64_t HeadMask = MoveMaskNibble(vceqq_u8(vld1q_u8(Aligned), Zero)) >> (Misalign * 4);
+  if (HeadMask != 0) {
+    return static_cast<size_t>(__builtin_ctzll(HeadMask) >> 2);
+  }
+
+  const uint8_t* Cur = Aligned + 16;
+  // Align to 32B before 32B loop so [Cur, Cur+31] never crosses a 4 KiB page boundary.
+  if ((reinterpret_cast<uintptr_t>(Cur) & 16) != 0) {
+    const uint64_t M = MoveMaskNibble(vceqq_u8(vld1q_u8(Cur), Zero));
+    if (M != 0) {
+      return static_cast<size_t>(Cur - P) + static_cast<size_t>(__builtin_ctzll(M) >> 2);
+    }
+    Cur += 16;
+  }
+
+  for (;;) {
+    const uint8x16_t Eq0 = vceqq_u8(vld1q_u8(Cur), Zero);
+    const uint8x16_t Eq1 = vceqq_u8(vld1q_u8(Cur + 16), Zero);
+    if (MoveMaskNibble(vorrq_u8(Eq0, Eq1)) != 0) {
+      const uint64_t M0 = MoveMaskNibble(Eq0);
+      if (M0 != 0) {
+        return static_cast<size_t>(Cur - P) + static_cast<size_t>(__builtin_ctzll(M0) >> 2);
+      }
+      const uint64_t M1 = MoveMaskNibble(Eq1);
+      return static_cast<size_t>(Cur - P) + 16 + static_cast<size_t>(__builtin_ctzll(M1) >> 2);
+    }
+    Cur += 32;
+  }
+#else
+  const uint8_t* Cur = P;
+  while (*Cur != 0) {
+    ++Cur;
+  }
+  return static_cast<size_t>(Cur - P);
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(size_t, strnlen, (const char* Str, size_t MaxCount)) {
+  if (MaxCount == 0) {
+    return 0;
+  }
+  const uint8_t* const P = reinterpret_cast<const uint8_t*>(Str);
+#if FEX_CRT_USE_NEON
+  const uintptr_t Misalign = reinterpret_cast<uintptr_t>(P) & 15;
+  const uint8_t* Aligned = P - Misalign;
+  const uint8x16_t Zero = vdupq_n_u8(0);
+
+  const uint64_t HeadMask = MoveMaskNibble(vceqq_u8(vld1q_u8(Aligned), Zero)) >> (Misalign * 4);
+  if (HeadMask != 0) {
+    const size_t Off = static_cast<size_t>(__builtin_ctzll(HeadMask) >> 2);
+    return (Off < MaxCount) ? Off : MaxCount;
+  }
+
+  const size_t HeadLen = 16 - Misalign;
+  if (MaxCount <= HeadLen) {
+    return MaxCount;
+  }
+
+  const uint8_t* Cur = Aligned + 16;
+  size_t Rem = MaxCount - HeadLen;
+  if ((reinterpret_cast<uintptr_t>(Cur) & 16) != 0) {
+    const uint64_t M = MoveMaskNibble(vceqq_u8(vld1q_u8(Cur), Zero));
+    if (M != 0) {
+      const size_t Off = static_cast<size_t>(__builtin_ctzll(M) >> 2);
+      return (Off < Rem) ? static_cast<size_t>(Cur - P) + Off : MaxCount;
+    }
+    if (Rem <= 16) {
+      return MaxCount;
+    }
+    Cur += 16;
+    Rem -= 16;
+  }
+
+  while (Rem >= 32) {
+    const uint8x16_t Eq0 = vceqq_u8(vld1q_u8(Cur), Zero);
+    const uint8x16_t Eq1 = vceqq_u8(vld1q_u8(Cur + 16), Zero);
+    if (MoveMaskNibble(vorrq_u8(Eq0, Eq1)) != 0) {
+      const uint64_t M0 = MoveMaskNibble(Eq0);
+      if (M0 != 0) {
+        return static_cast<size_t>(Cur - P) + static_cast<size_t>(__builtin_ctzll(M0) >> 2);
+      }
+      const uint64_t M1 = MoveMaskNibble(Eq1);
+      return static_cast<size_t>(Cur - P) + 16 + static_cast<size_t>(__builtin_ctzll(M1) >> 2);
+    }
+    Cur += 32;
+    Rem -= 32;
+  }
+
+  while (Rem > 0) {
+    const uint64_t M = MoveMaskNibble(vceqq_u8(vld1q_u8(Cur), Zero));
+    if (M != 0) {
+      const size_t Off = static_cast<size_t>(__builtin_ctzll(M) >> 2);
+      return (Off < Rem) ? static_cast<size_t>(Cur - P) + Off : MaxCount;
+    }
+    if (Rem <= 16) {
+      return MaxCount;
+    }
+    Cur += 16;
+    Rem -= 16;
+  }
+  return MaxCount;
+#else
+  size_t i = 0;
+  while (i < MaxCount && P[i] != 0) {
+    ++i;
+  }
+  return i;
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(char*, strchr, (const char* Str, int Val)) {
+  const uint8_t* const P = reinterpret_cast<const uint8_t*>(Str);
+  const uint8_t Target = static_cast<uint8_t>(Val);
+#if FEX_CRT_USE_NEON
+  const uintptr_t Misalign = reinterpret_cast<uintptr_t>(P) & 15;
+  const uint8_t* Aligned = P - Misalign;
+  const uint8x16_t Needle = vdupq_n_u8(Target);
+  const uint8x16_t Zero = vdupq_n_u8(0);
+
+  const uint8x16_t VHead = vld1q_u8(Aligned);
+  const uint64_t HeadMask = MoveMaskNibble(vorrq_u8(vceqq_u8(VHead, Needle), vceqq_u8(VHead, Zero))) >> (Misalign * 4);
+  if (HeadMask != 0) {
+    const size_t Off = static_cast<size_t>(__builtin_ctzll(HeadMask) >> 2);
+    return (P[Off] == Target) ? const_cast<char*>(reinterpret_cast<const char*>(P + Off)) : nullptr;
+  }
+
+  const uint8_t* Cur = Aligned + 16;
+  if ((reinterpret_cast<uintptr_t>(Cur) & 16) != 0) {
+    const uint8x16_t V = vld1q_u8(Cur);
+    const uint64_t M = MoveMaskNibble(vorrq_u8(vceqq_u8(V, Needle), vceqq_u8(V, Zero)));
+    if (M != 0) {
+      const size_t Off = static_cast<size_t>(__builtin_ctzll(M) >> 2);
+      return (Cur[Off] == Target) ? const_cast<char*>(reinterpret_cast<const char*>(Cur + Off)) : nullptr;
+    }
+    Cur += 16;
+  }
+
+  for (;;) {
+    const uint8x16_t V0 = vld1q_u8(Cur);
+    const uint8x16_t V1 = vld1q_u8(Cur + 16);
+    const uint8x16_t Hit0 = vorrq_u8(vceqq_u8(V0, Needle), vceqq_u8(V0, Zero));
+    const uint8x16_t Hit1 = vorrq_u8(vceqq_u8(V1, Needle), vceqq_u8(V1, Zero));
+    if (MoveMaskNibble(vorrq_u8(Hit0, Hit1)) != 0) {
+      const uint64_t M0 = MoveMaskNibble(Hit0);
+      if (M0 != 0) {
+        const size_t Off = static_cast<size_t>(__builtin_ctzll(M0) >> 2);
+        return (Cur[Off] == Target) ? const_cast<char*>(reinterpret_cast<const char*>(Cur + Off)) : nullptr;
+      }
+      const uint64_t M1 = MoveMaskNibble(Hit1);
+      const size_t Off = 16 + static_cast<size_t>(__builtin_ctzll(M1) >> 2);
+      return (Cur[Off] == Target) ? const_cast<char*>(reinterpret_cast<const char*>(Cur + Off)) : nullptr;
+    }
+    Cur += 32;
+  }
+#else
+  for (const uint8_t* Cur = P;; ++Cur) {
+    if (*Cur == Target) {
+      return const_cast<char*>(reinterpret_cast<const char*>(Cur));
+    }
+    if (*Cur == 0) {
+      return nullptr;
+    }
+  }
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(int, strcmp, (const char* Str1, const char* Str2)) {
+  const uint8_t* A = reinterpret_cast<const uint8_t*>(Str1);
+  const uint8_t* B = reinterpret_cast<const uint8_t*>(Str2);
+#if FEX_CRT_USE_NEON
+  constexpr uintptr_t PageMask = 4095;
+  const uint8x16_t Zero = vdupq_n_u8(0);
+  for (;;) {
+    if (((reinterpret_cast<uintptr_t>(A) & PageMask) <= 4096 - 16) && ((reinterpret_cast<uintptr_t>(B) & PageMask) <= 4096 - 16)) [[likely]] {
+      const uint8x16_t VA = vld1q_u8(A);
+      const uint8x16_t VB = vld1q_u8(B);
+      // Stop on any byte mismatch OR any NUL byte.
+      const uint8x16_t SameNonZero = vbicq_u8(vceqq_u8(VA, VB), vceqq_u8(VA, Zero));
+      const uint64_t StopMask = ~MoveMaskNibble(SameNonZero);
+      if (StopMask != 0) {
+        const size_t Idx = static_cast<size_t>(__builtin_ctzll(StopMask) >> 2);
+        return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+      }
+      A += 16;
+      B += 16;
+    } else {
+      for (size_t i = 0; i < 16; ++i) {
+        const uint8_t CA = *A++;
+        const uint8_t CB = *B++;
+        if (CA != CB || CA == 0) {
+          return static_cast<int>(CA) - static_cast<int>(CB);
+        }
+      }
+    }
+  }
+#else
+  for (;;) {
+    const uint8_t CA = *A++;
+    const uint8_t CB = *B++;
+    if (CA != CB || CA == 0) {
+      return static_cast<int>(CA) - static_cast<int>(CB);
+    }
+  }
+#endif
+}
+
+DLLEXPORT_CRT_FUNC(int, strncmp, (const char* Str1, const char* Str2, size_t MaxCount)) {
+  if (MaxCount == 0) {
+    return 0;
+  }
+  const uint8_t* A = reinterpret_cast<const uint8_t*>(Str1);
+  const uint8_t* B = reinterpret_cast<const uint8_t*>(Str2);
+#if FEX_CRT_USE_NEON
+  constexpr uintptr_t PageMask = 4095;
+  const uint8x16_t Zero = vdupq_n_u8(0);
+  while (MaxCount >= 16) {
+    if (((reinterpret_cast<uintptr_t>(A) & PageMask) <= 4096 - 16) && ((reinterpret_cast<uintptr_t>(B) & PageMask) <= 4096 - 16)) [[likely]] {
+      const uint8x16_t VA = vld1q_u8(A);
+      const uint8x16_t VB = vld1q_u8(B);
+      const uint8x16_t SameNonZero = vbicq_u8(vceqq_u8(VA, VB), vceqq_u8(VA, Zero));
+      const uint64_t StopMask = ~MoveMaskNibble(SameNonZero);
+      if (StopMask != 0) {
+        const size_t Idx = static_cast<size_t>(__builtin_ctzll(StopMask) >> 2);
+        return static_cast<int>(A[Idx]) - static_cast<int>(B[Idx]);
+      }
+      A += 16;
+      B += 16;
+      MaxCount -= 16;
+    } else {
+      for (size_t i = 0; i < 16; ++i) {
+        const uint8_t CA = *A++;
+        const uint8_t CB = *B++;
+        if (CA != CB || CA == 0) {
+          return static_cast<int>(CA) - static_cast<int>(CB);
+        }
+      }
+      MaxCount -= 16;
+    }
+  }
+#endif
+  while (MaxCount-- > 0) {
+    const uint8_t CA = *A++;
+    const uint8_t CB = *B++;
+    if (CA != CB || CA == 0) {
+      return static_cast<int>(CA) - static_cast<int>(CB);
+    }
+  }
+  return 0;
+}
 
 static unsigned short CTypeData[256];
 static char Locale[2] = "C";
