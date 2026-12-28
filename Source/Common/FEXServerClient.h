@@ -65,8 +65,23 @@ fextl::string GetTempFolder();
 fextl::string GetServerMountFolder();
 fextl::string GetServerSocketName();
 fextl::string GetServerSocketPath(bool ForceTmp);
+/**
+ * @brief Picks the socket path that FEXServer and its clients use
+ *
+ * @return GetServerSocketPath(false) if it fits in sun_path, else GetServerSocketPath(true). Empty if that one can't be used
+ */
+fextl::string GetUsableServerSocketPath();
 void UnlinkServerSocketPath();
 int GetServerFD();
+
+/**
+ * @brief Checks who is on the other end of a connected AF_UNIX socket
+ *
+ * Another user can take the name of the server's socket or, if its permissions allow it, connect to the server.
+ *
+ * @return True if it is the same user
+ */
+bool IsPeerSameUser(int SocketFD);
 
 bool SetupClient(std::string_view InterpreterPath);
 
