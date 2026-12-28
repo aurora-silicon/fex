@@ -464,13 +464,22 @@ TEST_CASE("FEXServerStart - the pipe that FEXServer watches has the number of st
 }
 
 TEST_CASE("FEXServerStart - FEXServer doesn't stay in the working directory of the program") {
+  // FEX doesn't use a relative XDG_CACHE_HOME.
+  const bool IgnoredPath = GENERATE(false, true);
+  CAPTURE(IgnoredPath);
+
   ServerTest Test;
-  Test.StartProgram([&] { [[maybe_unused]] const int Ignored = chdir(Test.Root.c_str()); });
+  Test.StartProgram([&] {
+    [[maybe_unused]] const int Ignored = chdir(Test.Root.c_str());
+    if (IgnoredPath) {
+      setenv("XDG_CACHE_HOME", "relative", 1);
+    }
+  });
   CHECK(Test.ServerLink("cwd") == "/");
 }
 
 TEST_CASE("FEXServerStart - FEXServer stays in the working directory if one of its paths is relative") {
-  const auto Variable = GENERATE(as<std::string> {}, "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME");
+  const auto Variable = GENERATE(as<std::string> {}, "FEX_APP_CACHE_LOCATION", "XDG_CONFIG_HOME", "XDG_DATA_HOME");
   CAPTURE(Variable);
 
   ServerTest Test;

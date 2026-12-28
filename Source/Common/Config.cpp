@@ -646,28 +646,36 @@ static fextl::string FindUserHomeThroughUID() {
   return Home ? fextl::string {*Home} : fextl::string {};
 }
 
-fextl::string GetHomeDirectory() {
+// Empty if the user has none, as is common for the users of system services.
+static fextl::string FindHomeDirectory() {
   const char* HomeDir = getenv("HOME");
+  if (HomeDir && FHU::Filesystem::Exists(HomeDir)) {
+    return HomeDir;
+  }
 
   // Try to get home directory from uid
-  if (!HomeDir || !FHU::Filesystem::Exists(HomeDir)) {
-    auto UIDHome = FindUserHomeThroughUID();
-    if (!UIDHome.empty() && FHU::Filesystem::Exists(UIDHome)) {
-      return UIDHome;
-    }
+  auto UIDHome = FindUserHomeThroughUID();
+  if (!UIDHome.empty() && FHU::Filesystem::Exists(UIDHome)) {
+    return UIDHome;
+  }
+
+  return {};
+}
+
+fextl::string GetHomeDirectory() {
+  auto HomeDir = FindHomeDirectory();
+  if (!HomeDir.empty()) {
+    return HomeDir;
   }
 
   // try the PWD
-  if (!HomeDir || !FHU::Filesystem::Exists(HomeDir)) {
-    HomeDir = getenv("PWD");
+  const char* WorkingDir = getenv("PWD");
+  if (WorkingDir && FHU::Filesystem::Exists(WorkingDir)) {
+    return WorkingDir;
   }
 
-  // Still doesn't exit? You get local
-  if (!HomeDir || !FHU::Filesystem::Exists(HomeDir)) {
-    HomeDir = ".";
-  }
-
-  return HomeDir;
+  // Still doesn't exist? You get local
+  return ".";
 }
 #else
 fextl::string GetHomeDirectory() {
@@ -769,26 +777,43 @@ fextl::string GetConfigDirectory(bool Global, const PortableInformation& Portabl
   return ConfigDir;
 }
 
-fextl::string GetCacheDirectory() {
+// Empty if the user has no home directory and nothing else says where caches belong.
+static fextl::string FindCacheDirectory() {
   const char* CacheOverride = getenv("FEX_APP_CACHE_LOCATION");
-  if (CacheOverride) {
+  if (CacheOverride && CacheOverride[0] != '\0') {
     return CacheOverride;
   }
 
 #ifdef FEX_STEAM_SUPPORT
   const char* SteamDataPath = getenv("STEAM_COMPAT_SHADER_PATH");
-  if (SteamDataPath) {
+  if (SteamDataPath && SteamDataPath[0] != '\0') {
     return fextl::fmt::format("{}/fex-emu/", SteamDataPath);
   }
 #endif
 
 #ifndef _WIN32
-  auto HomeDir = GetHomeDirectory();
+  // The specification says to ignore a path that is relative.
   const char* CacheXDG = getenv("XDG_CACHE_HOME");
-  return (CacheXDG ? fextl::string {CacheXDG} : (fextl::string {HomeDir} + "/.cache")) + "/fex-emu/";
+  if (CacheXDG && CacheXDG[0] == '/') {
+    return fextl::string {CacheXDG} + "/fex-emu/";
+  }
+  auto HomeDir = FindHomeDirectory();
+  return HomeDir.empty() ? HomeDir : HomeDir + "/.cache/fex-emu/";
 #else
   const char* PrefixAppData = getenv("LOCALAPPDATA");
-  return PrefixAppData ? (fextl::string {PrefixAppData} + "\\fex-emu\\") : fextl::string {".\\"};
+  return PrefixAppData && PrefixAppData[0] != '\0' ? fextl::string {PrefixAppData} + "\\fex-emu\\" : fextl::string {};
+#endif
+}
+
+fextl::string GetCacheDirectory() {
+  auto CacheDir = FindCacheDirectory();
+  if (!CacheDir.empty()) {
+    return CacheDir;
+  }
+#ifndef _WIN32
+  return GetHomeDirectory() + "/.cache/fex-emu/";
+#else
+  return ".\\";
 #endif
 }
 
@@ -803,6 +828,6 @@ void InitializeConfigs(const PortableInformation& PortableInfo) {
   FEXCore::Config::SetConfigDirectory(GetConfigDirectory(true, PortableInfo), true);
   FEXCore::Config::SetConfigFileLocation(GetConfigFileLocation(false, PortableInfo), false);
   FEXCore::Config::SetConfigFileLocation(GetConfigFileLocation(true, PortableInfo), true);
-  FEXCore::Config::SetCacheDirectory(GetCacheDirectory());
+  FEXCore::Config::SetCacheDirectory(FindCacheDirectory());
 }
 } // namespace FEX::Config
