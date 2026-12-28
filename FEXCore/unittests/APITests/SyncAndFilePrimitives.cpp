@@ -257,3 +257,38 @@ TEST_CASE("File: Lock respects timeout under contention and succeeds after relea
   ::close(HolderFD);
   ::unlink(PathStr.c_str());
 }
+
+TEST_CASE("File: knows whether it is still the file with a name", "[File]") {
+  using FEXCore::File::FileModes;
+  const auto MakeFile = [] {
+    std::string Path = (std::filesystem::temp_directory_path() / "fex-file-at-XXXXXX").string();
+    const int FD = ::mkstemp(Path.data());
+    REQUIRE(FD >= 0);
+    ::close(FD);
+    return Path;
+  };
+  const std::string Path = MakeFile();
+  const std::string OtherPath = MakeFile();
+  CHECK_FALSE(FEXCore::File::File {}.IsFileAt(Path.c_str()));
+
+  FEXCore::File::File File(Path.c_str(), FileModes::READ);
+  FEXCore::File::File Replaced(Path.c_str(), FileModes::READ);
+  const FEXCore::File::File Other(OtherPath.c_str(), FileModes::READ);
+  REQUIRE(File.IsFileAt(Path.c_str()));
+  CHECK_FALSE(File.IsFileAt(OtherPath.c_str()));
+
+  // Another file gets the number, as if a thread of the guest had closed it and opened that one.
+  const int OtherFD = ::open(OtherPath.c_str(), O_RDONLY);
+  REQUIRE(::dup2(OtherFD, Replaced.GetHandle()) != -1);
+  ::close(OtherFD);
+  CHECK_FALSE(Replaced.IsFileAt(Path.c_str()));
+
+  // Another file gets the name.
+  REQUIRE(::rename(OtherPath.c_str(), Path.c_str()) == 0);
+  CHECK_FALSE(File.IsFileAt(Path.c_str()));
+  CHECK(Other.IsFileAt(Path.c_str()));
+
+  // No file has it.
+  ::unlink(Path.c_str());
+  CHECK_FALSE(Other.IsFileAt(Path.c_str()));
+}

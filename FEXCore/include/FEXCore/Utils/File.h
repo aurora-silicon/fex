@@ -109,10 +109,15 @@ public:
 
   /**
    * @brief For a file that stays open while the guest runs: keeps the guest from closing it. This changes the handle.
+   *
+   * @return false if FEX has too many of these files. Then the guest can still close this one, and get its number for a file of its own.
    */
-  void KeepFromGuest() {
+  bool KeepFromGuest() {
 #ifndef _WIN32
     Handle = Utils::OwnFDs::Adopt(Handle);
+    return Utils::OwnFDs::Contains(Handle);
+#else
+    return true;
 #endif
   }
 
@@ -368,6 +373,20 @@ public:
     struct stat Info;
     return IsValidHandle && fstat(Handle, &Info) == 0 && IsTrustedBy(Info, geteuid());
 #else
+    return IsValidHandle;
+#endif
+  }
+
+  /**
+   * @brief Returns if this is the file with that name, and not another one that has got the name or the handle meanwhile.
+   */
+  bool IsFileAt(const char* Filepath) const {
+#ifndef _WIN32
+    struct stat Open, Named;
+    return IsValidHandle && ::fstat(Handle, &Open) == 0 && ::stat(Filepath, &Named) == 0 && Open.st_dev == Named.st_dev &&
+           Open.st_ino == Named.st_ino;
+#else
+    // The guest has no access to FEX's handles.
     return IsValidHandle;
 #endif
   }
