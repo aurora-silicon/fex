@@ -59,15 +59,19 @@ void OpDispatchBuilder::FLDF64_Const(OpcodeArgs, uint64_t Num) {
   Ref Data {};
   if (Num == 0) {
     Data = LoadZeroVector(OpSize::i64Bit);
+  } else if (Num == 0x3FF0'0000'0000'0000ULL) {
+    // Use a fresh 1-use constant so VCastFromGPR always fuses to `fmov d, #1.0`
+    // without touching a GPR even when multiple `fld1` ops occur in the same block.
+    Data = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, _Constant(Num));
   } else {
     // Non-trivial transcendental constants (pi, log2(10), log2(e), log10(2), ln(2)) require a 4-instruction
     // GPR literal build plus GPR-to-FPR move. Reuse an earlier identical vector materialization in the
     // same block rather than rebuilding it on every push.
-    if (Num != 0x3FF0'0000'0000'0000ULL && CurrentCodeBlock != nullptr && CurrentWriteCursor != nullptr) {
+    if (CurrentCodeBlock != nullptr && CurrentWriteCursor != nullptr) {
       const uintptr_t ListBegin = DualListData.ListBegin();
       const uintptr_t DataBegin = DualListData.DataBegin();
       uint32_t ScanCount = 0;
-      for (Ref Node = CurrentWriteCursor; Node != nullptr && ScanCount < 64; ++ScanCount) {
+      for (Ref Node = CurrentWriteCursor; Node != nullptr && ScanCount < 256; ++ScanCount) {
         const auto* Header = Node->Op(DataBegin);
         if (Header->Op == OP_BEGINBLOCK) {
           break;
@@ -355,6 +359,7 @@ void OpDispatchBuilder::FTSTF64(OpcodeArgs) {
 void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
   Ref arg {};
   Ref b {};
+  const bool IsSelfCompare = Op->Src[0].IsNone() && (Op->OP & 7) == 0;
 
   if (Op->Src[0].IsNone()) {
     // Implicit arg
@@ -383,7 +388,17 @@ void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpD
     SaveNZCV();
 
     _F80CmpValue(b);
-    ConvertNZCVToX87();
+    if (IsSelfCompare) {
+      // Self-compare st0 against st0: ordered values are always equal (C0=0, C1=0, C2=0, C3=1),
+      // while NaN is unordered (C0=1, C1=0, C2=1, C3=1). Thus C0 == C2 == VS, C1 == 0, C3 == 1.
+      Ref Unordered = _NZCVSelect01(CondClass::VS);
+      SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(Unordered);
+      SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
+      SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Unordered);
+      SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Constant(1));
+    } else {
+      ConvertNZCVToX87();
+    }
   } else {
     HandleNZCVWrite();
     _F80CmpValue(b);
@@ -418,13 +433,15 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
   Ref Inf = _VOr(OpSize::i64Bit, _VAdd(OpSize::i64Bit, OpSize::i64Bit, One, One), One);
   Ref NegInf = _VFNeg(OpSize::i64Bit, OpSize::i64Bit, Inf);
 
-  // Extract biased exponent and subtract bias 1023 (0x3ff = One >> 52) in SIMD, then scalar scvtf.
-  Ref BiasedExp = _VUShrI(OpSize::i64Bit, OpSize::i64Bit, Abs, 52);
-  Ref Bias = _VUShrI(OpSize::i64Bit, OpSize::i64Bit, One, 52);
-  Ref ExpNZ = _Vector_SToF(OpSize::i64Bit, OpSize::i64Bit, _VSub(OpSize::i64Bit, OpSize::i64Bit, BiasedExp, Bias));
+  // Extract unbiased exponent: Abs has bit 63 clear and One = 1023 << 52 has zero mantissa,
+  // so (Abs - One) >>s 52 computes floor((Abs - 1023 * 2^52) / 2^52) == (Abs >> 52) - 1023
+  // identically for every 64-bit IEEE-754 double bit pattern without a separate bias shift.
+  Ref ExpNZ =
+    _Vector_SToF(OpSize::i64Bit, OpSize::i64Bit, _VSShrI(OpSize::i64Bit, OpSize::i64Bit, _VSub(OpSize::i64Bit, OpSize::i64Bit, Abs, One), 52));
 
   // Significand for finite non-zero inputs: preserve sign and mantissa, set exponent to 1023 (1.0).
-  Ref SigNZ = _VOr(OpSize::i64Bit, _VAndn(OpSize::i64Bit, Node, Inf), One);
+  // One dies here so VBSL(Inf, One, Node) coalesces onto One as a single in-place BIF instruction.
+  Ref SigNZ = _VBSL(OpSize::i64Bit, Inf, One, Node);
 
   // Both Abs and Inf have sign bit 0, so signed 64-bit CMGT matches unsigned magnitude comparison:
   //   Abs == 0        => IsZero
@@ -436,10 +453,12 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
   Ref IsFiniteNZ = _VAndn(OpSize::i64Bit, IsFinite, IsZero);
   Ref IsNaN = _VCMPGT(OpSize::i64Bit, OpSize::i64Bit, Abs, Inf);
 
+  // Each mask dies on its sole BSL use, avoiding destructive-mask preservation moves
+  // and reducing the exponent select tree depth from 3 serial BSLs to 2 parallel BSLs.
   Ref Sig = _VBSL(OpSize::i64Bit, IsFiniteNZ, SigNZ, Node);
+  Ref ExpFin = _VBSL(OpSize::i64Bit, IsZero, NegInf, ExpNZ);
   Ref ExpInfOrNaN = _VBSL(OpSize::i64Bit, IsNaN, Node, Inf);
-  Ref ExpNZOrInf = _VBSL(OpSize::i64Bit, IsFiniteNZ, ExpNZ, ExpInfOrNaN);
-  Ref Exp = _VBSL(OpSize::i64Bit, IsZero, NegInf, ExpNZOrInf);
+  Ref Exp = _VBSL(OpSize::i64Bit, IsFinite, ExpFin, ExpInfOrNaN);
 
   _PopStackDestroy();
   _PushStack(Exp, Invalid(), OpSize::iInvalid);

@@ -93,11 +93,18 @@ public:
     // Align the buffer to provided size.
     uint8_t* __restrict__ Dst = CurrentOffset;
     const auto CurrentAlignment = reinterpret_cast<uintptr_t>(Dst) & (Size - 1);
-    if (!CurrentAlignment) {
+    if (!CurrentAlignment) [[likely]] {
       return;
     }
     const auto PadBytes = Size - CurrentAlignment;
-    std::memset(Dst, 0, PadBytes);
+    if (PadBytes <= 16 && (PadBytes & 3) == 0) [[likely]] {
+      constexpr uint32_t Zero = 0;
+      for (size_t i = 0; i < PadBytes; i += 4) {
+        std::memcpy(Dst + i, &Zero, sizeof(Zero));
+      }
+    } else {
+      std::memset(Dst, 0, PadBytes);
+    }
     CurrentOffset = Dst + PadBytes;
   }
 

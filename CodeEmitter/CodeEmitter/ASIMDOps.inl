@@ -2295,16 +2295,10 @@ public:
       // 64-bit movi doesn't behave like the smaller types
       // Each bit of the 8-bit imm encoding is expanded to a full 8-bits.
       // This gives us a full 64-bits for the final result but needs special handling.
-      uint8_t NewImm {};
-      for (size_t i = 0; i < 8; ++i) {
-        const size_t BitOffset = i * 8;
-        uint8_t Section = (Imm >> BitOffset) & 0xFF;
-        LOGMAN_THROW_A_FMT(Section == 0 || Section == 0xFF, "Invalid 64-bit constant encoding");
-        if (Section == 0xFF) {
-          NewImm |= (1 << i);
-        }
-      }
-      Imm = NewImm;
+      const uint64_t HighBits = Imm & 0x8080'8080'8080'8080ULL;
+      LOGMAN_THROW_A_FMT((HighBits >> 7) * 0xFFULL == Imm, "Invalid 64-bit constant encoding");
+      // Pack bit 7 of each byte i (0..7) into bit i of the 8-bit immediate without a loop.
+      Imm = static_cast<uint32_t>((HighBits * 0x0002'0408'1020'4081ULL) >> 56);
     } else {
       LOGMAN_MSG_A_FMT("Invalid subregsize");
       FEX_UNREACHABLE;
@@ -2319,210 +2313,122 @@ public:
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b00000, rn, rd);
+    // Shift encoded as immh:immb = (esize * 2) - shift.
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b00000, rn, rd);
   }
   template<IsQOrDRegister T>
   void ssra(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b00010, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b00010, rn, rd);
   }
   template<IsQOrDRegister T>
   void srshr(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b00100, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b00100, rn, rd);
   }
   template<IsQOrDRegister T>
   void srsra(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b00110, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b00110, rn, rd);
   }
   template<IsQOrDRegister T>
   void shl(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b01010, rn, rd);
+    // Shift encoded as immh:immb = esize + shift.
+    ASIMDShiftByImm(0, SubregSizeInBits + Shift, 0b01010, rn, rd);
   }
   template<IsQOrDRegister T>
   void sqshl(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b01110, rn, rd);
+    ASIMDShiftByImm(0, SubregSizeInBits + Shift, 0b01110, rn, rd);
   }
   ///< size is destination size
   void shrn(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10000, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10000, rn, rd);
   }
   ///< size is destination size
   void shrn2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10000, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10000, rn, rd);
   }
   ///< size is destination size
   void rshrn(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10001, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10001, rn, rd);
   }
   ///< size is destination size
   void rshrn2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10001, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10001, rn, rd);
   }
   ///< size is destination size
   void sqshrn(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10010, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10010, rn, rd);
   }
   ///< size is destination size
   void sqshrn2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10010, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10010, rn, rd);
   }
   ///< size is destination size
   void sqrshrn(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10011, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10011, rn, rd);
   }
   ///< size is destination size
   void sqrshrn2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - (Shift);
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10011, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - Shift, 0b10011, rn, rd);
   }
   ///< size is destination size
   void sshll(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i8Bit, "Invalid size");
     size = SubRegSize(FEXCore::ToUnderlying(size) - 1);
 
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
     LOGMAN_THROW_A_FMT(Shift < SubregSizeInBits, "Shift must not be larger than incoming element size");
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10100, rn, rd);
+    ASIMDShiftByImm(0, SubregSizeInBits + Shift, 0b10100, rn, rd);
   }
 
   ///< size is destination size
@@ -2530,16 +2436,10 @@ public:
     LOGMAN_THROW_A_FMT(size != SubRegSize::i8Bit, "Invalid size");
     size = SubRegSize(FEXCore::ToUnderlying(size) - 1);
 
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
     LOGMAN_THROW_A_FMT(Shift < SubregSizeInBits, "Shift must not be larger than incoming element size");
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b10100, rn, rd);
+    ASIMDShiftByImm(0, SubregSizeInBits + Shift, 0b10100, rn, rd);
   }
   ///< size is destination size
   void sxtl(SubRegSize size, VRegister rd, VRegister rn) {
@@ -2557,16 +2457,10 @@ public:
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
 
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
     LOGMAN_THROW_A_FMT(FractionalBits < SubregSizeInBits, "FractionalBits must not be larger than incoming element size");
 
-    // fbits encoded a bit weirdly.
-    // fbits = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedFractionalBits = (SubregSizeInBits * 2) - FractionalBits;
-    const uint32_t immh = InvertedFractionalBits >> 3;
-    const uint32_t immb = InvertedFractionalBits & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b11100, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - FractionalBits, 0b11100, rn, rd);
   }
 
   template<IsQOrDRegister T>
@@ -2576,16 +2470,10 @@ public:
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
 
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
     LOGMAN_THROW_A_FMT(FractionalBits < SubregSizeInBits, "FractionalBits must not be larger than incoming element size");
 
-    // fbits encoded a bit weirdly.
-    // fbits = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedFractionalBits = (SubregSizeInBits * 2) - FractionalBits;
-    const uint32_t immh = InvertedFractionalBits >> 3;
-    const uint32_t immb = InvertedFractionalBits & 0b111;
-
-    ASIMDShiftByImm(0, immh, immb, 0b11111, rn, rd);
+    ASIMDShiftByImm(0, (SubregSizeInBits * 2) - FractionalBits, 0b11111, rn, rd);
   }
 
   template<IsQOrDRegister T>
@@ -2593,105 +2481,63 @@ public:
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b00000, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b00000, rn, rd);
   }
   template<IsQOrDRegister T>
   void usra(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b00010, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b00010, rn, rd);
   }
   template<IsQOrDRegister T>
   void urshr(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b00100, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b00100, rn, rd);
   }
   template<IsQOrDRegister T>
   void ursra(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b00110, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b00110, rn, rd);
   }
   template<IsQOrDRegister T>
   void sri(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b01000, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b01000, rn, rd);
   }
   template<IsQOrDRegister T>
   void sli(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b01010, rn, rd);
+    ASIMDShiftByImm(1, SubregSizeInBits + Shift, 0b01010, rn, rd);
   }
   template<IsQOrDRegister T>
   void sqshlu(SubRegSize size, T rd, T rn, uint32_t Shift) {
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b01100, rn, rd);
+    ASIMDShiftByImm(1, SubregSizeInBits + Shift, 0b01100, rn, rd);
   }
   ///< size is destination size
   template<IsQOrDRegister T>
@@ -2699,142 +2545,75 @@ public:
     if constexpr (std::is_same_v<DRegister, T>) {
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b01110, rn, rd);
+    ASIMDShiftByImm(1, SubregSizeInBits + Shift, 0b01110, rn, rd);
   }
   ///< size is destination size
   void sqshrun(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10000, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10000, rn, rd);
   }
   ///< size is destination size
   void sqshrun2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10000, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10000, rn, rd);
   }
   ///< size is destination size
   void sqrshrun(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10001, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10001, rn, rd);
   }
   ///< size is destination size
   void sqrshrun2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
     LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10001, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10001, rn, rd);
   }
   ///< size is destination size
   void uqshrn(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10010, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10010, rn, rd);
   }
   ///< size is destination size
   void uqshrn2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10010, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10010, rn, rd);
   }
   ///< size is destination size
   void uqrshrn(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10011, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10011, rn, rd);
   }
   ///< size is destination size
   void uqrshrn2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedShift = (SubregSizeInBits * 2) - Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10011, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - Shift, 0b10011, rn, rd);
   }
   ///< size is destination size
   void ushll(SubRegSize size, DRegister rd, DRegister rn, uint32_t Shift) {
     size = SubRegSize(FEXCore::ToUnderlying(size) - 1);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b10100, rn, rd);
+    ASIMDShiftByImm(1, SubregSizeInBits + Shift, 0b10100, rn, rd);
   }
   ///< size is destination size
   void ushll2(SubRegSize size, QRegister rd, QRegister rn, uint32_t Shift) {
     size = SubRegSize(FEXCore::ToUnderlying(size) - 1);
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
 
-    // Shift encoded a bit weirdly.
-    // shift = immh:immb - esize but immh is /also/ used for element size.
-    const uint32_t InvertedShift = SubregSizeInBits + Shift;
-    const uint32_t immh = InvertedShift >> 3;
-    const uint32_t immb = InvertedShift & 0b111;
-
-
-    ASIMDShiftByImm(1, immh, immb, 0b10100, rn, rd);
+    ASIMDShiftByImm(1, SubregSizeInBits + Shift, 0b10100, rn, rd);
   }
   void uxtl(SubRegSize size, DRegister rd, DRegister rn) {
     ushll(size, rd, rn, 0);
@@ -2849,16 +2628,10 @@ public:
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
 
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
     LOGMAN_THROW_A_FMT(FractionalBits < SubregSizeInBits, "FractionalBits must not be larger than incoming element size");
 
-    // fbits encoded a bit weirdly.
-    // fbits = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedFractionalBits = (SubregSizeInBits * 2) - FractionalBits;
-    const uint32_t immh = InvertedFractionalBits >> 3;
-    const uint32_t immb = InvertedFractionalBits & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b11100, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - FractionalBits, 0b11100, rn, rd);
   }
 
   template<IsQOrDRegister T>
@@ -2868,16 +2641,10 @@ public:
       LOGMAN_THROW_A_FMT(size != SubRegSize::i64Bit, "Invalid element size with 64-bit {}", __func__);
     }
 
-    const size_t SubregSizeInBits = SubRegSizeInBits(size);
+    const uint32_t SubregSizeInBits = static_cast<uint32_t>(SubRegSizeInBits(size));
     LOGMAN_THROW_A_FMT(FractionalBits < SubregSizeInBits, "FractionalBits must not be larger than incoming element size");
 
-    // fbits encoded a bit weirdly.
-    // fbits = (esize * 2) - immh:immb but immh is /also/ used for element size.
-    const uint32_t InvertedFractionalBits = (SubregSizeInBits * 2) - FractionalBits;
-    const uint32_t immh = InvertedFractionalBits >> 3;
-    const uint32_t immb = InvertedFractionalBits & 0b111;
-
-    ASIMDShiftByImm(1, immh, immb, 0b11111, rn, rd);
+    ASIMDShiftByImm(1, (SubregSizeInBits * 2) - FractionalBits, 0b11111, rn, rd);
   }
 
   // Advanced SIMD vector x indexed element
@@ -4180,16 +3947,10 @@ private:
     uint32_t Instr = 0b0000'1111'0000'0000'0000'01U << 10;
     Instr |= Q;
     Instr |= op << 29;
-    Instr |= ((imm >> 7) & 1) << 18;
-    Instr |= ((imm >> 6) & 1) << 17;
-    Instr |= ((imm >> 5) & 1) << 16;
+    Instr |= (imm & 0b1110'0000U) << 11;
     Instr |= cmode << 12;
     Instr |= o2 << 11;
-    Instr |= ((imm >> 4) & 1) << 9;
-    Instr |= ((imm >> 3) & 1) << 8;
-    Instr |= ((imm >> 2) & 1) << 7;
-    Instr |= ((imm >> 1) & 1) << 6;
-    Instr |= ((imm >> 0) & 1) << 5;
+    Instr |= (imm & 0b0001'1111U) << 5;
 
     Instr |= Encode_rd(rd);
     dc32(Instr);
@@ -4197,16 +3958,15 @@ private:
 
   // Advanced SIMD shift by immediate
   template<IsQOrDRegister T>
-  void ASIMDShiftByImm(uint32_t U, uint32_t immh, uint32_t immb, uint32_t opcode, T rn, T rd) {
+  void ASIMDShiftByImm(uint32_t U, uint32_t immhb, uint32_t opcode, T rn, T rd) {
     constexpr uint32_t Q = std::is_same_v<QRegister, T> ? 1U << 30 : 0;
-    LOGMAN_THROW_A_FMT(immh != 0, "ImmH needs to not be zero");
+    LOGMAN_THROW_A_FMT((immhb >> 3) != 0, "ImmH needs to not be zero");
 
     uint32_t Instr = 0b0000'1111'0000'0000'0000'01U << 10;
 
     Instr |= Q;
     Instr |= U << 29;
-    Instr |= immh << 19;
-    Instr |= immb << 16;
+    Instr |= immhb << 16;
     Instr |= opcode << 11;
     Instr |= Encode_rn(rn);
     Instr |= Encode_rd(rd);

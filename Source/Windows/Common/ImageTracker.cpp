@@ -162,6 +162,42 @@ ImageTracker::MappedImageInfo::MappedImageInfo(std::string_view Path, uint64_t A
           .Relocations = std::move(Relocations)}
   , SectionInfo {.FileInfo = Info, .FileStartVA = Address, .BeginVA = Address, .EndVA = Address + Nt->OptionalHeader.SizeOfImage} {}
 
+void ImageTracker::UpdateMappedBoundsLocked() {
+  if (MappedImages.empty()) {
+    MinBeginVA.store(std::numeric_limits<uint64_t>::max(), std::memory_order_relaxed);
+    MaxEndVA.store(0, std::memory_order_relaxed);
+    return;
+  }
+
+  uint64_t MaxEnd = 0;
+  for (const auto& Entry : MappedImages) {
+    MaxEnd = std::max(MaxEnd, Entry.EndVA);
+  }
+  MinBeginVA.store(MappedImages.front().BeginVA, std::memory_order_relaxed);
+  MaxEndVA.store(MaxEnd, std::memory_order_relaxed);
+}
+
+void ImageTracker::PopulateHotCacheLocked(const MappedImageEntry& Entry, uint64_t CurGen) {
+  for (const auto& Slot : HotCache) {
+    if (Slot.Gen.load(std::memory_order_relaxed) == CurGen && Slot.BeginVA.load(std::memory_order_relaxed) == Entry.BeginVA) {
+      return;
+    }
+  }
+
+  auto& Slot = HotCache[NextHotSlot.fetch_add(1, std::memory_order_relaxed) & (HotCacheSize - 1)];
+  uint64_t Seq = Slot.Seq.load(std::memory_order_relaxed);
+  if ((Seq & 1ULL) != 0 || !Slot.Seq.compare_exchange_strong(Seq, Seq + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    return;
+  }
+
+  Slot.Gen.store(CurGen, std::memory_order_relaxed);
+  Slot.BeginVA.store(Entry.BeginVA, std::memory_order_relaxed);
+  Slot.EndVA.store(Entry.EndVA, std::memory_order_relaxed);
+  Slot.FileStartVA.store(Entry.Info->SectionInfo.FileStartVA, std::memory_order_relaxed);
+  Slot.FileInfo.store(&Entry.Info->Info, std::memory_order_relaxed);
+  Slot.Seq.store(Seq + 2, std::memory_order_release);
+}
+
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage) {
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
   const std::string_view ModuleName {BaseName(Path)};
@@ -188,7 +224,15 @@ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(s
 
     auto NewInfo = fextl::make_unique<MappedImageInfo>(Path, Address, Nt, std::move(Relocations));
     ImageInfo = NewInfo.get();
+
+    const uint64_t CurGen = MapGen.load(std::memory_order_relaxed);
+    MapGen.store(CurGen + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+
     MappedImages.insert(It, MappedImageEntry {.BeginVA = Address, .EndVA = ImageInfo->SectionInfo.EndVA, .Info = std::move(NewInfo)});
+    UpdateMappedBoundsLocked();
+
+    MapGen.store(CurGen + 2, std::memory_order_release);
   }
 
   auto ID = FEXCore::CodeMap::GetBaseFilename(ImageInfo->Info, false);
@@ -254,6 +298,21 @@ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(s
 
 void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
   const uint64_t UnmapEnd = FEXCore::WinRuntime::ComputeUnmapEnd(Address, Size);
+
+  // Lock-free fast-reject for non-PE unmaps outside [MinBeginVA, MaxEndVA).
+  const uint64_t Gen1 = MapGen.load(std::memory_order_acquire);
+  if ((Gen1 & 1ULL) == 0) [[likely]] {
+    const uint64_t MinVA = MinBeginVA.load(std::memory_order_relaxed);
+    const uint64_t MaxVA = MaxEndVA.load(std::memory_order_relaxed);
+    const bool Disjoint = (MinVA >= MaxVA) || (Address >= MaxVA) || (UnmapEnd <= MinVA);
+    if (Disjoint) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (MapGen.load(std::memory_order_relaxed) == Gen1 && (CTX.IsHardwareTSOSupported() || !HasForceTSOInfo.load(std::memory_order_acquire))) {
+        return;
+      }
+    }
+  }
+
   const auto HasOverlapLocked = [&]() {
     if (MappedImages.empty()) {
       return false;
@@ -293,13 +352,65 @@ void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
   }
   auto Last =
     std::lower_bound(First, MappedImages.end(), UnmapEnd, [](const MappedImageEntry& Entry, uint64_t Addr) { return Entry.BeginVA < Addr; });
-  auto NewEnd = std::remove_if(First, Last, [Address](const MappedImageEntry& Entry) { return Entry.EndVA > Address; });
-  if (NewEnd != Last) {
+  const bool AnyOverlapping = std::any_of(First, Last, [Address](const MappedImageEntry& Entry) { return Entry.EndVA > Address; });
+  if (AnyOverlapping) {
+    const uint64_t CurGen = MapGen.load(std::memory_order_relaxed);
+    MapGen.store(CurGen + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    for (auto& Slot : HotCache) {
+      Slot.FileInfo.store(nullptr, std::memory_order_relaxed);
+      Slot.Gen.store(0, std::memory_order_relaxed);
+    }
+    auto NewEnd = std::remove_if(First, Last, [Address](const MappedImageEntry& Entry) { return Entry.EndVA > Address; });
     MappedImages.erase(NewEnd, Last);
+    UpdateMappedBoundsLocked();
+
+    MapGen.store(CurGen + 2, std::memory_order_release);
   }
 }
 
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutableFileSection(uint64_t Address) {
+  // Lock-free seqlock + hot-module cache fast path: eliminates SRWLOCK traffic and binary search
+  // for hot PE modules as well as anonymous/JIT code outside [MinBeginVA, MaxEndVA).
+  const uint64_t Gen1 = MapGen.load(std::memory_order_acquire);
+  if ((Gen1 & 1ULL) == 0) [[likely]] {
+    if (Gen1 == 0) {
+      return {};
+    }
+
+    for (const auto& Slot : HotCache) {
+      const uint64_t Seq1 = Slot.Seq.load(std::memory_order_acquire);
+      if ((Seq1 & 1ULL) != 0) {
+        continue;
+      }
+      if (Slot.Gen.load(std::memory_order_relaxed) != Gen1) {
+        continue;
+      }
+      const uint64_t BeginVA = Slot.BeginVA.load(std::memory_order_relaxed);
+      const uint64_t EndVA = Slot.EndVA.load(std::memory_order_relaxed);
+      if (Address < BeginVA || Address >= EndVA) {
+        continue;
+      }
+      const uint64_t FileStartVA = Slot.FileStartVA.load(std::memory_order_relaxed);
+      const auto* FileInfo = Slot.FileInfo.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (FileInfo != nullptr && Slot.Seq.load(std::memory_order_relaxed) == Seq1 && MapGen.load(std::memory_order_relaxed) == Gen1) {
+        return FEXCore::ExecutableFileSectionInfo {*FileInfo, FileStartVA, BeginVA, EndVA};
+      }
+      break;
+    }
+
+    const uint64_t MinVA = MinBeginVA.load(std::memory_order_relaxed);
+    const uint64_t MaxVA = MaxEndVA.load(std::memory_order_relaxed);
+    if (MinVA >= MaxVA || Address < MinVA || Address >= MaxVA) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (MapGen.load(std::memory_order_relaxed) == Gen1) {
+        return {};
+      }
+    }
+  }
+
   std::shared_lock Lk {ImagesLock};
   auto It = std::upper_bound(MappedImages.begin(), MappedImages.end(), Address,
                              [](uint64_t Addr, const MappedImageEntry& Entry) { return Addr < Entry.BeginVA; });
@@ -310,6 +421,7 @@ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutable
   if (Entry.EndVA <= Address) {
     return {};
   }
+  PopulateHotCacheLocked(Entry, MapGen.load(std::memory_order_relaxed));
   return Entry.Info->SectionInfo;
 }
 

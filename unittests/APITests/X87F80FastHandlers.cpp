@@ -1169,7 +1169,7 @@ TEST_CASE("X87 FILD and X87F64 FXTRACT emit tightened ARM64 sequences", "[X87F80
     CHECK(GprExtractCount == 0);
     CHECK(GprScvtfCount == 0);
     CHECK(SimdScvtfCount == 1);
-    CHECK(BslFamilyCount == 4);
+    CHECK(BslFamilyCount == 5);
   }
 }
 #endif

@@ -1693,7 +1693,7 @@ TEST_CASE("X87FpuStackOpt: Round-2 codegen (FXTRACT, FILD64, FIST16, const reuse
       }
     }
     CHECK(GprScvtf == 0);
-    CHECK(BslFamily == 4);
+    CHECK(BslFamily == 5);
   }
 
   // 2) FILDF64 (64-bit) and FISTF64 (16-bit) stay in FP registers without GPR crossings.

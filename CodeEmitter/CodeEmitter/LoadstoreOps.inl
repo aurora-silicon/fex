@@ -3626,17 +3626,13 @@ public:
   }
 
   void strb(ARMEmitter::Register rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      strb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      strb(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if (MemSrc.MetaType.ImmType.Imm < 0) {
-          sturb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if (Imm < 0) [[unlikely]] {
+          sturb(rt, MemSrc.rn, Imm);
         } else {
-          strb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          strb(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         strb<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3646,20 +3642,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      strb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      strb(rt, MemSrc.rn);
     }
   }
   void ldrb(ARMEmitter::Register rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrb(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if (MemSrc.MetaType.ImmType.Imm < 0) {
-          ldurb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if (Imm < 0) [[unlikely]] {
+          ldurb(rt, MemSrc.rn, Imm);
         } else {
-          ldrb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrb(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrb<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3669,20 +3665,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrb(rt, MemSrc.rn);
     }
   }
   void ldrsb(ARMEmitter::XRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrsb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrsb(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if (MemSrc.MetaType.ImmType.Imm < 0) {
-          ldursb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if (Imm < 0) [[unlikely]] {
+          ldursb(rt, MemSrc.rn, Imm);
         } else {
-          ldrsb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrsb(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrsb<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3692,20 +3688,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrsb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrsb(rt, MemSrc.rn);
     }
   }
   void ldrsb(ARMEmitter::WRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrsb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrsb(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if (MemSrc.MetaType.ImmType.Imm < 0) {
-          ldursb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if (Imm < 0) [[unlikely]] {
+          ldursb(rt, MemSrc.rn, Imm);
         } else {
-          ldrsb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrsb(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrsb<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3715,20 +3711,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrsb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrsb(rt, MemSrc.rn);
     }
   }
   void strh(ARMEmitter::Register rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      strh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      strh(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1) || MemSrc.MetaType.ImmType.Imm < 0) {
-          sturh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1U)) != 0) [[unlikely]] {
+          sturh(rt, MemSrc.rn, Imm);
         } else {
-          strh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          strh(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         strh<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3738,20 +3734,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      strh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      strh(rt, MemSrc.rn);
     }
   }
   void ldrh(ARMEmitter::Register rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrh(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldurh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1U)) != 0) [[unlikely]] {
+          ldurh(rt, MemSrc.rn, Imm);
         } else {
-          ldrh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrh(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrh<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3761,20 +3757,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrh(rt, MemSrc.rn);
     }
   }
   void ldrsh(ARMEmitter::XRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrsh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrsh(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldursh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1U)) != 0) [[unlikely]] {
+          ldursh(rt, MemSrc.rn, Imm);
         } else {
-          ldrsh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrsh(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrsh<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3784,20 +3780,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrsh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrsh(rt, MemSrc.rn);
     }
   }
   void ldrsh(ARMEmitter::WRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrsh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrsh(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldursh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1U)) != 0) [[unlikely]] {
+          ldursh(rt, MemSrc.rn, Imm);
         } else {
-          ldrsh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrsh(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrsh<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3807,20 +3803,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrsh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrsh(rt, MemSrc.rn);
     }
   }
   void str(ARMEmitter::WRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      str(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b11) || MemSrc.MetaType.ImmType.Imm < 0) {
-          stur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b11U)) != 0) [[unlikely]] {
+          stur(rt, MemSrc.rn, Imm);
         } else {
-          str(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          str(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         str<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3830,20 +3826,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      str(rt, MemSrc.rn);
     }
   }
   void ldr(ARMEmitter::WRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldr(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b11) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b11U)) != 0) [[unlikely]] {
+          ldur(rt, MemSrc.rn, Imm);
         } else {
-          ldr(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldr(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldr<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3853,20 +3849,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldr(rt, MemSrc.rn);
     }
   }
   void ldrsw(ARMEmitter::XRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrsw(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrsw(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b11) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldursw(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b11U)) != 0) [[unlikely]] {
+          ldursw(rt, MemSrc.rn, Imm);
         } else {
-          ldrsw(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrsw(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrsw<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3876,20 +3872,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrsw(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrsw(rt, MemSrc.rn);
     }
   }
   void str(ARMEmitter::XRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      str(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b111) || MemSrc.MetaType.ImmType.Imm < 0) {
-          stur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b111U)) != 0) [[unlikely]] {
+          stur(rt, MemSrc.rn, Imm);
         } else {
-          str(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          str(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         str<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3899,20 +3895,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      str(rt, MemSrc.rn);
     }
   }
   void ldr(ARMEmitter::XRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldr(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b111) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b111U)) != 0) [[unlikely]] {
+          ldur(rt, MemSrc.rn, Imm);
         } else {
-          ldr(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldr(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldr<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3922,41 +3918,40 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldr(rt, MemSrc.rn);
     }
   }
   void prfm(ARMEmitter::Prefetch prfop, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      prfm(prfop, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      prfm(prfop, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b111) || MemSrc.MetaType.ImmType.Imm < 0) {
-          prfum<IndexType::OFFSET>(prfop, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b111U)) != 0) [[unlikely]] {
+          prfum<IndexType::OFFSET>(prfop, MemSrc.rn, Imm);
         } else {
-          prfm(prfop, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          prfm(prfop, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else {
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      prfm(prfop, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      prfm(prfop, MemSrc.rn);
     }
   }
 
   void strb(ARMEmitter::VRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      LOGMAN_THROW_A_FMT(MemSrc.MetaType.Extended.Shift == false, "Can't shift byte");
-      strb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      strb(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if (MemSrc.MetaType.ImmType.Imm < 0) {
-          sturb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if (Imm < 0) [[unlikely]] {
+          sturb(rt, MemSrc.rn, Imm);
         } else {
-          strb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          strb(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         strb<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3966,21 +3961,21 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      LOGMAN_THROW_A_FMT(MemSrc.MetaType.Extended.Shift == false, "Can't shift byte");
+      strb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option);
+    } else {
+      strb(rt, MemSrc.rn);
     }
   }
   void ldrb(ARMEmitter::VRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      LOGMAN_THROW_A_FMT(MemSrc.MetaType.Extended.Shift == false, "Can't shift byte");
-      ldrb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrb(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if (MemSrc.MetaType.ImmType.Imm < 0) {
-          ldurb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if (Imm < 0) [[unlikely]] {
+          ldurb(rt, MemSrc.rn, Imm);
         } else {
-          ldrb(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrb(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrb<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -3990,20 +3985,21 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      LOGMAN_THROW_A_FMT(MemSrc.MetaType.Extended.Shift == false, "Can't shift byte");
+      ldrb(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option);
+    } else {
+      ldrb(rt, MemSrc.rn);
     }
   }
   void strh(ARMEmitter::VRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      strh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      strh(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1) || MemSrc.MetaType.ImmType.Imm < 0) {
-          sturh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1U)) != 0) [[unlikely]] {
+          sturh(rt, MemSrc.rn, Imm);
         } else {
-          strh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          strh(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         strh<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4013,20 +4009,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      strh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      strh(rt, MemSrc.rn);
     }
   }
   void ldrh(ARMEmitter::VRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldrh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldrh(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldurh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1U)) != 0) [[unlikely]] {
+          ldurh(rt, MemSrc.rn, Imm);
         } else {
-          ldrh(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldrh(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldrh<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4036,20 +4032,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldrh(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldrh(rt, MemSrc.rn);
     }
   }
   void str(ARMEmitter::SRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      str(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b11) || MemSrc.MetaType.ImmType.Imm < 0) {
-          stur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b11U)) != 0) [[unlikely]] {
+          stur(rt, MemSrc.rn, Imm);
         } else {
-          str(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          str(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         str<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4059,20 +4055,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      str(rt, MemSrc.rn);
     }
   }
   void ldr(ARMEmitter::SRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldr(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b11) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b11U)) != 0) [[unlikely]] {
+          ldur(rt, MemSrc.rn, Imm);
         } else {
-          ldr(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldr(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldr<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4082,20 +4078,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldr(rt, MemSrc.rn);
     }
   }
   void str(ARMEmitter::DRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      str(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b111) || MemSrc.MetaType.ImmType.Imm < 0) {
-          stur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b111U)) != 0) [[unlikely]] {
+          stur(rt, MemSrc.rn, Imm);
         } else {
-          str(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          str(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         str<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4105,20 +4101,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      str(rt, MemSrc.rn);
     }
   }
   void ldr(ARMEmitter::DRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldr(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b111) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b111U)) != 0) [[unlikely]] {
+          ldur(rt, MemSrc.rn, Imm);
         } else {
-          ldr(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldr(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldr<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4128,20 +4124,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldr(rt, MemSrc.rn);
     }
   }
   void str(ARMEmitter::QRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      str(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1111) || MemSrc.MetaType.ImmType.Imm < 0) {
-          stur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1111U)) != 0) [[unlikely]] {
+          stur(rt, MemSrc.rn, Imm);
         } else {
-          str(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          str(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         str<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4151,20 +4147,20 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      str(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      str(rt, MemSrc.rn);
     }
   }
   void ldr(ARMEmitter::QRegister rt, ARMEmitter::ExtendedMemOperand MemSrc) {
-    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED &&
-        MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
-      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
-    } else if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_EXTENDED) {
-      ldr(rt, MemSrc.rn);
-    } else {
-      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) {
-        if ((MemSrc.MetaType.ImmType.Imm & 0b1111) || MemSrc.MetaType.ImmType.Imm < 0) {
-          ldur(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+    if (MemSrc.MetaType.Header.MemType == ARMEmitter::ExtendedMemOperand::Type::TYPE_IMM) [[likely]] {
+      if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::OFFSET) [[likely]] {
+        const int32_t Imm = MemSrc.MetaType.ImmType.Imm;
+        if ((static_cast<uint32_t>(Imm) & (0x8000'0000U | 0b1111U)) != 0) [[unlikely]] {
+          ldur(rt, MemSrc.rn, Imm);
         } else {
-          ldr(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
+          ldr(rt, MemSrc.rn, static_cast<uint32_t>(Imm));
         }
       } else if (MemSrc.MetaType.ImmType.Index == ARMEmitter::IndexType::POST) {
         ldr<ARMEmitter::IndexType::POST>(rt, MemSrc.rn, MemSrc.MetaType.ImmType.Imm);
@@ -4174,6 +4170,10 @@ public:
         LOGMAN_MSG_A_FMT("Unexpected loadstore index type");
         FEX_UNREACHABLE;
       }
+    } else if (MemSrc.MetaType.Extended.rm.Idx() != ARMEmitter::Reg::r31.Idx()) {
+      ldr(rt, MemSrc.rn, MemSrc.MetaType.Extended.rm, MemSrc.MetaType.Extended.Option, MemSrc.MetaType.Extended.Shift);
+    } else {
+      ldr(rt, MemSrc.rn);
     }
   }
 
@@ -4413,12 +4413,12 @@ private:
   }
 
   void LoadStorePAC(uint32_t size, uint32_t VR, uint32_t M, int32_t imm, IndexType type, Register rn, Register rt) {
-    LOGMAN_THROW_A_FMT((imm % 8) == 0, "Immediate ({}) must be divisible by 8", imm);
+    LOGMAN_THROW_A_FMT((imm & 7) == 0, "Immediate ({}) must be divisible by 8", imm);
     LOGMAN_THROW_A_FMT(imm >= -4096 && imm <= 4088, "Immediate ({}) must be within [-4096, 4088]", imm);
     LOGMAN_THROW_A_FMT(type == IndexType::OFFSET || type == IndexType::PRE, "PAC may only use offset or pre-indexed values");
 
     // The immediate is scaled down in order to fit within the available 10 immediate bits.
-    const auto scaled_imm = static_cast<uint32_t>(imm / 8);
+    const auto scaled_imm = static_cast<uint32_t>(imm >> 3);
     const auto imm9 = scaled_imm & 0b1'1111'1111;
     const auto S = (scaled_imm >> 9) & 1;
 
@@ -4452,7 +4452,7 @@ private:
     [[maybe_unused]] const uint32_t ElementSize = 1U << SizeShift;
 
     LOGMAN_THROW_A_FMT(Imm <= MaxImm, "{}: Offset not valid: Imm: 0x{:x} Max: 0x{:x}", __func__, Imm, MaxImm);
-    LOGMAN_THROW_A_FMT((Imm % ElementSize) == 0, "{}: Offset must be a multiple of {}. Offset: 0x{:x}", __func__, ElementSize, Imm);
+    LOGMAN_THROW_A_FMT((Imm & (ElementSize - 1)) == 0, "{}: Offset must be a multiple of {}. Offset: 0x{:x}", __func__, ElementSize, Imm);
 
     const uint32_t ShiftedImm = Imm >> SizeShift;
 
