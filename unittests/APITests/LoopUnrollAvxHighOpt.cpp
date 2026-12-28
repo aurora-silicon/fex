@@ -195,6 +195,7 @@ struct TestOptions {
   bool O0 = false;
   bool EnableAVX = true;
   bool Disassemble = false;
+  bool PreferZVAForVZero = false;
 };
 
 struct TestEnv {
@@ -247,6 +248,8 @@ struct TestEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
     HostFeatures.SupportsAPFLG = false;
+    HostFeatures.PreferZVAForVZero = Opts.PreferZVAForVZero;
+    HostFeatures.SVEVectorLengthInBytes = 0;
     HostFeatures.ProcessFeatures.SupportsSVE128 = false;
     HostFeatures.ProcessFeatures.SupportsSVE256 = false;
     HostFeatures.ProcessFeatures.SupportsAVX = Opts.EnableAVX;
@@ -939,15 +942,17 @@ TEST_CASE("AVXHighPromotion - zero-algebra folding, sparse vzeroupper narrowing,
     0xC5, 0xF8, 0x77, 0x85, 0xD2, 0x74, 0x14, 0xC5, 0xFE, 0x6F, 0x06, 0xC5, 0xFD, 0xD4, 0x46, 0x20, 0xC5,
     0xFE, 0x7F, 0x07, 0x85, 0xC9, 0x75, 0x04, 0xC5, 0xF8, 0x77, 0xC3, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
   };
-  // Post-dominated two-vzeroupper sparse branch: exit vzeroupper post-dominates entry vzeroupper, so
-  // RemoveDeadStores deletes the entry vzeroupper completely (8 stores total instead of 8 + 1 = 9!).
+  // Post-dominated two-vzeroupper sparse branch: entry vzeroupper survives before the faulting branch
+  // memory ops, while the trailing avx_high stores are dropped and the redundant exit vzeroupper is
+  // eliminated (8 context stp q total, zero stp xzr, xzr).
   const fextl::vector<uint8_t> PostDominatedSparseVzeroupper = {
     0xC5, 0xF8, 0x77, 0x85, 0xD2, 0x74, 0x0D, 0xC5, 0xFE, 0x6F, 0x06, 0xC5,
     0xFD, 0xD4, 0x46, 0x20, 0xC5, 0xFE, 0x7F, 0x07, 0xC5, 0xF8, 0x77, 0xC3,
   };
   // Zero-fold diamond bounded by entry + exit vzeroupper (mirrors benchmark kernel_avx2_zero_fold):
-  // entry vzeroupper must be deleted by DSE (8 context stp q total, NOT 9) while folding upper-lane
-  // vpand/vpmulld to zero and keeping zero upper-lane mul/and ops.
+  // entry vzeroupper survives across faulting loads/stores (8 context stp q) while exit vzeroupper
+  // drops redundant clears on slots 2..15 and only spills the 2 pinned slots (9 context stp q total,
+  // not 16), folding upper-lane vpand/vpmulld to zero and keeping zero upper-lane mul/and ops.
   const fextl::vector<uint8_t> ZeroFoldTwoVzeroupperDiamond = {
     0xC5, 0xF8, 0x77, 0xC5, 0xFA, 0x6F, 0x06, 0xC5, 0xFA, 0x6F, 0x4E, 0x20, 0xC5, 0xFA, 0x6F, 0x56, 0x40, 0xC5, 0xFA,
     0x6F, 0x5E, 0x60, 0x85, 0xD2, 0x74, 0x16, 0xC5, 0xFD, 0xD4, 0x06, 0xC5, 0xF5, 0xEF, 0x4E, 0x20, 0xC5, 0xED, 0xDB,
@@ -1018,8 +1023,8 @@ TEST_CASE("AVXHighPromotion - zero-algebra folding, sparse vzeroupper narrowing,
 
     {
       const auto& Lines = DisEnv.CompileAndDisassemble(PostDominatedSparseVzeroupper);
-      // Exit vzeroupper post-dominates entry vzeroupper -> DSE deletes entry vzeroupper completely
-      // (8 context stp q total, NOT 8 entry + 1 narrowed exit = 9).
+      // Entry vzeroupper survives before the faulting branch memory ops; trailing avx_high stores are
+      // dropped and the redundant exit vzeroupper is eliminated (8 context stp q total, zero stp xzr, xzr).
       size_t CtxPairClears = 0;
       for (const auto& Line : Lines) {
         if (Line.find("stp q") != std::string_view::npos && Line.find("[x28, #") != std::string_view::npos) {
@@ -1033,20 +1038,28 @@ TEST_CASE("AVXHighPromotion - zero-algebra folding, sparse vzeroupper narrowing,
     {
       const auto& Lines = DisEnv.CompileAndDisassemble(ZeroFoldTwoVzeroupperDiamond);
       CHECK(!HasStackSpill(Lines));
-      // Entry vzeroupper deleted by DSE -> exactly 8 context stp q total (not 9), zero stp xzr, xzr,
-      // and upper-lane vpmulld / vpand folded away (only 2 low-lane mul v and 2 low-lane and v).
+      // Entry vzeroupper survives before faulting loads (8 stp q), while exit vzeroupper drops slots 2..15
+      // as redundant and only spills pinned slots 0..1 (1 stp q -> 9 total, not 16), zero stp xzr, xzr,
+      // zero context loads (ZeroIn initializes pinned regs via movi), and upper-lane vpmulld/vpand folded.
       size_t CtxPairClears = 0;
+      size_t CtxLoads = 0;
       for (const auto& Line : Lines) {
         if (Line.find("stp q") != std::string_view::npos && Line.find("[x28, #") != std::string_view::npos) {
           ++CtxPairClears;
         }
+        if ((Line.find("ldr q") != std::string_view::npos || Line.find("ldp q") != std::string_view::npos) &&
+            Line.find("[x28, #") != std::string_view::npos) {
+          ++CtxLoads;
+        }
       }
-      CHECK(CtxPairClears == 8);
+      CHECK(CtxPairClears == 9);
+      CHECK(CtxLoads == 0);
       CHECK(CountAll(Lines, "stp xzr, xzr") == 0);
       CHECK(CountAll(Lines, "mul v") == 2);
       CHECK(CountAll(Lines, "and v") == 2);
-      // Single shared movi zero node feeds both zero-folded output stores (plus 1 movi v0 for vzeroupper).
-      CHECK(CountAll(Lines, "movi v") == 2);
+      // 1 entry ContextClear movi + 2x2 arm-entry ZeroIn pinned clears before faulting loads + 1 shared
+      // zero movi for the 2 zero-folded output stores + 1 exit pinned-reg zero clear.
+      CHECK(CountAll(Lines, "movi v") == 7);
     }
 
     {
@@ -1059,8 +1072,8 @@ TEST_CASE("AVXHighPromotion - zero-algebra folding, sparse vzeroupper narrowing,
 
     {
       const auto& Lines = DisEnv.CompileAndDisassemble(FullVzeroupper);
-      // 14 slots dirtied -> exit vzeroupper stays bulk 8-pair context clear (not narrowed to stp xzr, xzr);
-      // dead entry vzeroupper is eliminated by RemoveDeadStores -> exactly 8 context stp q?, q?, [x28, #...].
+      // Entry vzeroupper survives before faulting loads/stores (8 context stp q); trailing avx_high stores
+      // after the faulting stores are dead and the redundant exit vzeroupper is eliminated.
       size_t CtxPairClears = 0;
       for (const auto& Line : Lines) {
         if (Line.find("stp q") != std::string_view::npos && Line.find("[x28, #") != std::string_view::npos) {
@@ -1306,8 +1319,18 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
     0xF9, 0xD4, 0x46, 0x10, 0xC5, 0xFA, 0x7F, 0x07, 0xC5, 0xF8, 0x77, 0x49, 0xFF, 0xC0, 0x49, 0x39, 0xC8, 0x72, 0xDB, 0xC3,
   };
   // Loop containing zero-fold diamond + vzeroupper (Pins = slots 0..1, Clear = slots 2..15):
-  // hoists unpinned ContextClear slots once to loop entry -> zero context stores inside loop!
+  // vzeroupper precedes the faulting loads in the loop header so unpinned ContextClear slots hoist
+  // once to loop entry -> zero context stores inside loop!
   const fextl::vector<uint8_t> LoopInlinedZeroFoldVzeroupperHoist = {
+    0x45, 0x31, 0xC0, 0x44, 0x89, 0xC2, 0x83, 0xE2, 0x01, 0xC5, 0xF8, 0x77, 0xC5, 0xFA, 0x6F, 0x06, 0xC5, 0xFA, 0x6F, 0x4E, 0x20, 0xC5,
+    0xFA, 0x6F, 0x56, 0x40, 0xC5, 0xFA, 0x6F, 0x5E, 0x60, 0x85, 0xD2, 0x74, 0x16, 0xC5, 0xFD, 0xD4, 0x06, 0xC5, 0xF5, 0xEF, 0x4E, 0x20,
+    0xC5, 0xED, 0xDB, 0x56, 0x40, 0xC4, 0xE2, 0x65, 0x40, 0x5E, 0x60, 0xEB, 0x14, 0xC5, 0xFD, 0xD4, 0x46, 0x20, 0xC5, 0xF5, 0xEF, 0x0E,
+    0xC5, 0xED, 0xDB, 0x56, 0x60, 0xC4, 0xE2, 0x65, 0x40, 0x5E, 0x40, 0xC5, 0xFE, 0x7F, 0x07, 0xC5, 0xFE, 0x7F, 0x4F, 0x20, 0xC5, 0xFE,
+    0x7F, 0x57, 0x40, 0xC5, 0xFE, 0x7F, 0x5F, 0x60, 0xC5, 0xF8, 0x77, 0x49, 0xFF, 0xC0, 0x49, 0x39, 0xC8, 0x72, 0x98, 0xC3,
+  };
+  // Negative guard: faulting loads precede vzeroupper in the loop header (DeadAtEntry == 0), so
+  // ContextClear must NOT hoist before the faulting loads on iteration 0.
+  const fextl::vector<uint8_t> LoopFaultBeforeVzeroupperNegGuard = {
     0x45, 0x31, 0xC0, 0x44, 0x89, 0xC2, 0x83, 0xE2, 0x01, 0xC5, 0xFA, 0x6F, 0x06, 0xC5, 0xFA, 0x6F, 0x4E, 0x20, 0xC5, 0xFA, 0x6F, 0x56,
     0x40, 0xC5, 0xFA, 0x6F, 0x5E, 0x60, 0xC5, 0xF8, 0x77, 0x85, 0xD2, 0x74, 0x16, 0xC5, 0xFD, 0xD4, 0x06, 0xC5, 0xF5, 0xEF, 0x4E, 0x20,
     0xC5, 0xED, 0xDB, 0x56, 0x40, 0xC4, 0xE2, 0x65, 0x40, 0x5E, 0x60, 0xEB, 0x14, 0xC5, 0xFD, 0xD4, 0x46, 0x20, 0xC5, 0xF5, 0xEF, 0x0E,
@@ -1361,10 +1384,22 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       CHECK(!HasStackSpill(Lines));
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      // All 8 ContextClear stores hoisted out of the loop body (slots 0..1 pinned, slots 2..15 cleared at entry)!
+      // ContextClear slots 2..15 hoisted once before the loop (7 stp q pairs); zero context stores inside loop!
       CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "[x28, #") == 0);
-      // Single shared zero movi for the 2 zero-folded output stores + 2 pinned-reg zero clears (v15, v14).
-      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "movi v") == 3);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "stp q") == 7);
+      // 2 header pinned-reg zero clears before faulting loads + 1 shared zero movi for the 2 zero-folded
+      // output stores + 1 exit pinned-reg zero clear.
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "movi v") == 4);
+    }
+
+    {
+      const auto& Lines = DisEnv.CompileAndDisassemble(LoopFaultBeforeVzeroupperNegGuard);
+      CHECK(!HasStackSpill(Lines));
+      const auto Loops = FindBackwardLoops(Lines);
+      REQUIRE(Loops.size() == 1);
+      // Faulting loads precede vzeroupper -> ContextClear must remain inside the loop (never hoisted before faults).
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "stp q0, q0, [x28, #") == 8);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "stp q") == 0);
     }
 
     {
@@ -1375,6 +1410,35 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       // Early exit skips vzeroupper -> ContextClear must remain inside the loop (never hoisted before early exit).
       CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "stp q0, q0, [x28, #") == 8);
       CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "[x28, #") == 0);
+    }
+  }
+
+  // Verify the Ampere PreferZVAForVZero codegen path (compile-only; dc zva clears 4x64B lines).
+  {
+    TestEnv ZvaDisEnv({.O0 = false, .Disassemble = true, .PreferZVAForVZero = true});
+
+    {
+      const auto& Lines = ZvaDisEnv.CompileAndDisassemble(LoopInlinedSparseVzeroupperHoist);
+      const auto Loops = FindBackwardLoops(Lines);
+      REQUIRE(Loops.size() == 1);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "dc zva") == 4);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "dc zva") == 0);
+    }
+
+    {
+      const auto& Lines = ZvaDisEnv.CompileAndDisassemble(LoopFaultBeforeVzeroupperNegGuard);
+      const auto Loops = FindBackwardLoops(Lines);
+      REQUIRE(Loops.size() == 1);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "dc zva") == 0);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "dc zva") == 4);
+    }
+
+    {
+      const auto& Lines = ZvaDisEnv.CompileAndDisassemble(LoopEarlyExitSkipsVzeroupperNegGuard);
+      const auto Loops = FindBackwardLoops(Lines);
+      REQUIRE(Loops.size() == 1);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "dc zva") == 0);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "dc zva") == 4);
     }
   }
 #endif
@@ -1482,8 +1546,8 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
     }
   }
 
-  // Differential check: LoopInlinedSparseVzeroupperHoist and LoopInlinedZeroFoldVzeroupperHoist.
-  for (const auto& Kernel : {LoopInlinedSparseVzeroupperHoist, LoopInlinedZeroFoldVzeroupperHoist}) {
+  // Differential check: LoopInlinedSparseVzeroupperHoist, LoopInlinedZeroFoldVzeroupperHoist, and LoopFaultBeforeVzeroupperNegGuard.
+  for (const auto& Kernel : {LoopInlinedSparseVzeroupperHoist, LoopInlinedZeroFoldVzeroupperHoist, LoopFaultBeforeVzeroupperNegGuard}) {
     FillPatternBytes(RefEnv.PageA(), 256, 0xCAFE'1234'5678'9ABCULL);
     std::memcpy(OptEnv.PageA(), RefEnv.PageA(), 256);
     const uint64_t RefRIP = RefEnv.StageCode(Kernel);
