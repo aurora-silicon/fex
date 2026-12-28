@@ -19,6 +19,83 @@ static bool FitsImmAddSub(int64_t Offset) {
   return Abs <= 0xFFFULL || ((Abs & 0xFFFULL) == 0 && (Abs >> 12) <= 0xFFFULL);
 }
 
+static bool IsImmLogical64(uint64_t Value) {
+  if (Value == 0 || Value == ~0ULL) {
+    return false;
+  }
+  unsigned Size = 64;
+  for (unsigned Half = 32; Half >= 1; Half >>= 1) {
+    const uint64_t Mask = (1ULL << Half) - 1ULL;
+    if (((Value >> Half) & Mask) != (Value & Mask)) {
+      break;
+    }
+    Size = Half;
+    Value &= Mask;
+  }
+  if (Size == 1) {
+    return false;
+  }
+  const uint64_t WidthMask = Size == 64 ? ~0ULL : ((1ULL << Size) - 1ULL);
+  auto IsSingleRun = [](uint64_t X) -> bool {
+    if (X == 0) {
+      return false;
+    }
+    const uint64_t T = (X | (X - 1ULL)) + 1ULL;
+    return (T & (T - 1ULL)) == 0;
+  };
+  return IsSingleRun(Value) || IsSingleRun((~Value) & WidthMask);
+}
+
+static uint32_t MovConstInsnCount64(uint64_t Value) {
+  if (Value == 0 || Value == ~0ULL || IsImmLogical64(Value)) {
+    return 1;
+  }
+  uint32_t NonZero = 0;
+  uint32_t NonOnes = 0;
+  for (unsigned Shift = 0; Shift < 64; Shift += 16) {
+    const uint16_t Chunk = static_cast<uint16_t>(Value >> Shift);
+    NonZero += (Chunk != 0);
+    NonOnes += (Chunk != 0xFFFFU);
+  }
+  return std::min(NonZero, NonOnes);
+}
+
+static uint32_t MovConstInsnCount32(uint32_t Value) {
+  const uint16_t Lo = static_cast<uint16_t>(Value);
+  const uint16_t Hi = static_cast<uint16_t>(Value >> 16);
+  if (Lo == 0 || Hi == 0 || Lo == 0xFFFFU || Hi == 0xFFFFU) {
+    return 1;
+  }
+  return IsImmLogical64((static_cast<uint64_t>(Value) << 32) | Value) ? 1U : 2U;
+}
+
+// Adds a signed constant offset to Base with exact 2-instruction ARM64 lowering for
+// 24-bit non-imm12 offsets (0xFFFF < |Offset| <= 0xFF'FFFF) and negative 64 KiB-aligned
+// 64-bit offsets in [-0xFFFF'0000, -0x100'0000].
+static Ref AddOffset(IREmitter* IREmit, OpSize CalcSize, Ref Base, int64_t Offset) {
+  if (Offset == 0) {
+    return Base;
+  }
+  if (Offset != std::numeric_limits<int64_t>::min()) {
+    const uint64_t Abs = Offset < 0 ? -static_cast<uint64_t>(Offset) : static_cast<uint64_t>(Offset);
+    if (Abs > 0xFFFFULL && Abs <= 0xFF'FFFFULL && (Abs & 0xFFFULL) != 0) {
+      const uint64_t Hi = Abs & ~0xFFFULL;
+      const uint64_t Lo = Abs & 0xFFFULL;
+      if (Offset > 0) {
+        Ref Mid = IREmit->Add(CalcSize, Base, Hi);
+        return IREmit->Add(CalcSize, Mid, Lo);
+      }
+      Ref Mid = IREmit->Sub(CalcSize, Base, Hi);
+      return IREmit->Sub(CalcSize, Mid, Lo);
+    }
+    if (CalcSize == OpSize::i64Bit && Offset < 0 && Abs > 0xFF'FFFFULL && Abs <= 0xFFFF'0000ULL && (Abs & 0xFFFFULL) == 0 &&
+        !IsImmLogical64(static_cast<uint64_t>(Offset))) {
+      return IREmit->Sub(CalcSize, Base, Abs);
+    }
+  }
+  return IREmit->Add(CalcSize, Base, static_cast<uint64_t>(Offset));
+}
+
 // Only called for cacheable, segment-free 64-bit addresses with a real base
 // register and either a real index or no index.
 static AddrBaseCache::AnchorKey MakeAddressAnchorKey(const AddressMode& A, const AddrBaseCache& Cache) {
@@ -92,11 +169,17 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
   const bool HasBase = A.HasBase();
   const bool HasIndex = A.HasIndex();
   const bool IsNonTrivial = (HasBase && HasIndex) || (HasIndex && A.IndexScale != 1) || ((HasBase || HasIndex) && HasSeg);
+  // When a 64-bit guest uses a 32-bit address-size override (0x67), ARM64 32-bit ALU ops
+  // architecturally zero-extend bits [63:32], eliminating a trailing 32-bit BFE whenever
+  // at least one ALU op produces the effective address.
+  const bool Narrow32In64 = (A.AddrSize == OpSize::i32Bit && GPRSize == OpSize::i64Bit);
+  const OpSize CalcSize = Narrow32In64 ? OpSize::i32Bit : GPRSize;
+  const bool CacheNarrow32SIB = Narrow32In64 && !HasSeg && HasBase && HasIndex && A.Offset != 0;
 
   AddrCacheKey Key {};
   const bool UseCache = CacheCtx && CacheCtx->Cache && A.Cacheable && IsNonTrivial;
-  const bool NeedCacheLookup = UseCache && (CacheCtx->Cache->Count != 0) && (A.Offset == 0 || A.AddrSize == GPRSize);
-  const bool NeedCacheInsert = UseCache && A.Offset == 0 && !(AllowUpperGarbage && A.AddrSize < GPRSize);
+  const bool NeedCacheLookup = UseCache && (CacheCtx->Cache->Count != 0) && (A.Offset == 0 || A.AddrSize == GPRSize || CacheNarrow32SIB);
+  const bool NeedCacheInsert = UseCache && ((A.Offset == 0 && !(AllowUpperGarbage && A.AddrSize < GPRSize)) || CacheNarrow32SIB);
   if (NeedCacheLookup || NeedCacheInsert) {
     Key = AddrCacheKey {
       .BaseVer = A.BaseGPR < CacheCtx->Cache->GPRVersion.size() ? CacheCtx->Cache->GPRVersion[A.BaseGPR] : 0U,
@@ -112,7 +195,7 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
 
     if (NeedCacheLookup) {
       if (Ref Hit = CacheCtx->Cache->Lookup(Key, CacheCtx->InstIndex)) {
-        return A.Offset == 0 ? Hit : IREmit->Add(GPRSize, Hit, A.Offset);
+        return A.Offset == 0 ? Hit : AddOffset(IREmit, CalcSize, Hit, A.Offset);
       }
     }
   }
@@ -146,11 +229,16 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
     Index = CacheCtx->LoadGPR(CacheCtx->Ctx, A.IndexGPR, GPRSize);
   }
 
-  // When a 64-bit guest uses a 32-bit address-size override (0x67), ARM64 32-bit ALU ops
-  // architecturally zero-extend bits [63:32], eliminating a trailing 32-bit BFE whenever
-  // at least one ALU op produces the effective address.
-  const bool Narrow32In64 = (A.AddrSize == OpSize::i32Bit && GPRSize == OpSize::i64Bit);
-  const OpSize CalcSize = Narrow32In64 ? OpSize::i32Bit : GPRSize;
+  // Cache the undisplaced 32-bit SIB sum `(uint32_t)(Base + Index*scale)` so subsequent
+  // 0x67-prefixed SIB accesses with different displacements reuse it in a single 32-bit ADD/SUB
+  // while preserving exact 32-bit wraparound and zero-extension of bits [63:32].
+  if (UseCache && CacheNarrow32SIB && Base && Index) {
+    Ref BaseIdx = A.IndexScale != 1 ? IREmit->_AddShift(OpSize::i32Bit, Base, Index, ShiftType::LSL, FEXCore::ilog2(A.IndexScale)) :
+                                      IREmit->Add(OpSize::i32Bit, Base, Index);
+    CacheCtx->Cache->Insert(Key, BaseIdx, CacheCtx->InstIndex);
+    return AddOffset(IREmit, OpSize::i32Bit, BaseIdx, A.Offset);
+  }
+
   bool Emitted32BitALU = false;
   Ref Tmp = Base;
 
@@ -162,8 +250,8 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
         Off &= (1ULL << Bits) - 1ULL;
       }
       if (HasSeg) {
-        // Put the segment base in Src1 so IREmit->Add folds small/negative immediates into ADD/SUB #imm.
-        Ref Result = Off ? IREmit->Add(GPRSize, A.Segment, Off) : A.Segment;
+        // Put the segment base in Src1 so AddOffset folds small/negative/24-bit immediates.
+        Ref Result = Off ? AddOffset(IREmit, GPRSize, A.Segment, static_cast<int64_t>(Off)) : A.Segment;
         if (NeedCacheInsert) {
           CacheCtx->Cache->Insert(Key, Result, CacheCtx->InstIndex);
         }
@@ -173,16 +261,25 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
     }
   } else {
     if (!Tmp && Index && A.IndexScale == 1) {
-      // Put Index in Src1 before adding Offset so IREmit->Add folds immediates instead of Constant + Add.
+      // Put Index in Src1 before adding Offset so AddOffset folds immediates instead of Constant + Add.
       Tmp = Index;
       if (A.Offset) {
-        Tmp = IREmit->Add(CalcSize, Tmp, static_cast<uint64_t>(A.Offset));
+        Tmp = AddOffset(IREmit, CalcSize, Tmp, A.Offset);
         Emitted32BitALU = Narrow32In64;
       }
+    } else if (!Tmp && Index && A.IndexScale != 1 && A.Offset && FitsImmAddSub(A.Offset) &&
+               (CalcSize == OpSize::i32Bit ? MovConstInsnCount32(static_cast<uint32_t>(A.Offset)) :
+                                             MovConstInsnCount64(static_cast<uint64_t>(A.Offset))) > 1) {
+      // For shifted 12-bit immediates that would otherwise require 2 instructions to materialize
+      // as a constant (e.g. +0x12000 or -0x12000), emit `lsl` + `add/sub #imm<<12` (2 insns vs 3).
+      const uint32_t Log2 = FEXCore::ilog2(A.IndexScale);
+      Tmp = IREmit->_Lshl(CalcSize, Index, IREmit->_InlineConstant(Log2));
+      Tmp = IREmit->Add(CalcSize, Tmp, static_cast<uint64_t>(A.Offset));
+      Emitted32BitALU = Narrow32In64;
     } else {
       if (A.Offset) {
         if (Tmp) {
-          Tmp = IREmit->Add(CalcSize, Tmp, static_cast<uint64_t>(A.Offset));
+          Tmp = AddOffset(IREmit, CalcSize, Tmp, A.Offset);
           Emitted32BitALU = Narrow32In64;
         } else {
           const uint64_t Off = Narrow32In64 ? static_cast<uint32_t>(A.Offset) : static_cast<uint64_t>(A.Offset);
@@ -375,6 +472,28 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
         };
       }
 
+      // Next 64 KiB boundary anchor with negative SIMM9 residual in [-256, -1] (valid for both
+      // non-TSO `ldur`/`stur` and LRCPC2 TSO `ldapur`/`stlur`): cuts accesses near the top of a
+      // 64 KiB block (e.g. [0x0048FFF8]) from 3 -> 2 insns with zero wraparound risk.
+      if (LoResidual >= 0xFF00LL && Addr < 0xFFFF'0000U) {
+        const uint32_t NextHiAnchor = HiAnchor + 0x10000U;
+        const int64_t NegResidual = LoResidual - 0x10000LL;
+        if (FitsRawMemImm(NegResidual)) {
+          Ref Anchor = IREmit->Constant(NextHiAnchor);
+          if (CacheCtx && CacheCtx->Cache && A.Cacheable) {
+            AddrBaseCache::AnchorKey Key = BaseKey;
+            Key.AnchorOffset = static_cast<int64_t>(NextHiAnchor);
+            CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
+          }
+          return {
+            .Base = Anchor,
+            .Index = MakeFoldedOffset(NegResidual),
+            .IndexType = MemOffsetType::SXTX,
+            .IndexScale = 1,
+          };
+        }
+      }
+
       // Fallback aligned window anchor (2 insns mov+movk on miss = 0 regression vs baseline,
       // 1-insn hit for all subsequent accesses within the window).
       if (CanUseAnchor && CacheCtx && CacheCtx->Cache && A.Cacheable) {
@@ -397,6 +516,103 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
             .IndexType = MemOffsetType::SXTX,
             .IndexScale = 1,
           };
+        }
+      }
+    }
+  }
+
+  // 64-bit constant absolute addressing (e.g. `mov rax, [qword 0x8888e0000008]`) anchor folding
+  // & caching. Splits off the low 16-bit chunk into the ARM64 load/store immediate whenever the
+  // 64 KiB anchor strictly reduces constant materialization cost (or matches it when cacheable),
+  // cutting single absolute loads/stores by 1 instruction and reusing anchors across nearby accesses.
+  if (!Is32Bit && !A.HasBase() && !A.HasIndex() && !A.Segment && A.Offset != 0 && AccessSize <= OpSize::i128Bit) {
+    const uint64_t Addr = static_cast<uint64_t>(A.Offset);
+    if (Addr >= 0x10000ULL) {
+      const AddrBaseCache::AnchorKey BaseKey {
+        .BaseVer = 0,
+        .BaseGPR = AddressMode::Abs32AnchorGPR,
+        .GPRSize = GPRSize,
+        .AnchorOffset = 0,
+      };
+      const int64_t Target = A.Offset;
+      const bool Cacheable = CacheCtx && CacheCtx->Cache && A.Cacheable;
+      if (Cacheable) {
+        int64_t HitResidual = 0;
+        if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchorInRange(BaseKey, Target, CacheCtx->InstIndex, FitsRawMemImm, HitResidual)) {
+          return {
+            .Base = Anchor,
+            .Index = HitResidual != 0 ? MakeFoldedOffset(HitResidual) : IREmit->Invalid(),
+            .IndexType = MemOffsetType::SXTX,
+            .IndexScale = 1,
+          };
+        }
+      }
+
+      const uint32_t AddrCost = MovConstInsnCount64(Addr);
+      if (AddrCost > 1) {
+        const uint64_t HiAnchor = Addr & ~0xFFFFULL;
+        const int64_t LoResidual = static_cast<int64_t>(Addr & 0xFFFFULL);
+        if (HiAnchor != 0 && FitsRawMemImm(LoResidual)) {
+          const uint32_t AnchorCost = MovConstInsnCount64(HiAnchor);
+          if (AnchorCost < AddrCost || (CanUseAnchor && Cacheable && AnchorCost == AddrCost)) {
+            Ref Anchor = IREmit->Constant(HiAnchor);
+            if (Cacheable) {
+              AddrBaseCache::AnchorKey Key = BaseKey;
+              Key.AnchorOffset = static_cast<int64_t>(HiAnchor);
+              CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
+            }
+            return {
+              .Base = Anchor,
+              .Index = LoResidual != 0 ? MakeFoldedOffset(LoResidual) : IREmit->Invalid(),
+              .IndexType = MemOffsetType::SXTX,
+              .IndexScale = 1,
+            };
+          }
+        }
+
+        if (LoResidual >= 0xFF00LL && HiAnchor != 0xFFFF'FFFF'FFFF'0000ULL && HiAnchor != 0x7FFF'FFFF'FFFF'0000ULL) {
+          const uint64_t NextHiAnchor = HiAnchor + 0x10000ULL;
+          const int64_t NegResidual = LoResidual - 0x10000LL;
+          if (FitsRawMemImm(NegResidual)) {
+            const uint32_t AnchorCost = MovConstInsnCount64(NextHiAnchor);
+            if (AnchorCost < AddrCost || (CanUseAnchor && Cacheable && AnchorCost == AddrCost)) {
+              Ref Anchor = IREmit->Constant(NextHiAnchor);
+              if (Cacheable) {
+                AddrBaseCache::AnchorKey Key = BaseKey;
+                Key.AnchorOffset = static_cast<int64_t>(NextHiAnchor);
+                CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
+              }
+              return {
+                .Base = Anchor,
+                .Index = MakeFoldedOffset(NegResidual),
+                .IndexType = MemOffsetType::SXTX,
+                .IndexScale = 1,
+              };
+            }
+          }
+        }
+
+        if (CanUseAnchor && Cacheable) {
+          uint64_t WindowAnchor = 0;
+          if (!GPRAtomicTSO && (Addr & (AccessSizeAsImm - 1)) == 0) {
+            const uint64_t WindowSize = std::min<uint64_t>(static_cast<uint64_t>(AccessSizeAsImm) * 4096ULL, 0x10000ULL);
+            WindowAnchor = Addr & ~(WindowSize - 1ULL);
+          } else {
+            WindowAnchor = Addr & ~0xFFULL;
+          }
+          const int64_t Residual = static_cast<int64_t>(Addr - WindowAnchor);
+          if (WindowAnchor >= 0x10000ULL && FitsRawMemImm(Residual) && MovConstInsnCount64(WindowAnchor) <= AddrCost) {
+            Ref Anchor = IREmit->Constant(WindowAnchor);
+            AddrBaseCache::AnchorKey Key = BaseKey;
+            Key.AnchorOffset = static_cast<int64_t>(WindowAnchor);
+            CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
+            return {
+              .Base = Anchor,
+              .Index = Residual != 0 ? MakeFoldedOffset(Residual) : IREmit->Invalid(),
+              .IndexType = MemOffsetType::SXTX,
+              .IndexScale = 1,
+            };
+          }
         }
       }
     }
@@ -568,6 +784,33 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
         // TSO accesses within [-256, +255] fold into 1-instruction ldapur/stlur [anc, #imm].
         AnchorOffset = A.Offset;
         Residual = 0;
+      } else if (!Is32Bit && !GPRAtomicTSO && !A.HasIndex() && !A.Segment && MovConstInsnCount64(static_cast<uint64_t>(A.Offset)) > 1) {
+        const uint64_t Abs = A.Offset == std::numeric_limits<int64_t>::min() ?
+                               (1ULL << 63) :
+                               (A.Offset < 0 ? -static_cast<uint64_t>(A.Offset) : static_cast<uint64_t>(A.Offset));
+        if (Abs > 0xFF'FFFFULL && Abs <= 0xFFFF'0000ULL) {
+          // Tier 4b: >16 MiB 64 KiB-aligned anchor (`movz #hi<<16` + `add`/`sub` + `ldr [anc, #res]`
+          // = 3 insns on miss vs baseline 3 insns `movz+movk+ldr [base, xconst]`, and 1 insn per hit).
+          const int64_t HiAnchor = A.Offset & ~0xFFFFLL;
+          const int64_t LoResidual = A.Offset - HiAnchor;
+          if (HiAnchor > 0 && HiAnchor <= 0xFFFF'0000LL && FitsMemImm(LoResidual)) {
+            AnchorOffset = HiAnchor;
+            Residual = LoResidual;
+          } else if (A.Offset < 0 && LoResidual >= 0xFF00LL) {
+            const int64_t NextHiAnchor = HiAnchor + 0x10000LL;
+            const int64_t NegResidual = LoResidual - 0x10000LL;
+            if (NextHiAnchor < -0xFF'FFFFLL && NextHiAnchor >= -0xFFFF'0000LL && FitsMemImm(NegResidual)) {
+              AnchorOffset = NextHiAnchor;
+              Residual = NegResidual;
+            }
+          }
+        } else if (Abs > 0xFFFFULL && Abs <= 0xFF'FFFFULL && (Abs & 0xFFFULL) != 0) {
+          // Tier 4c: unaligned 24-bit offsets missed by Tiers 1-3 (e.g. unaligned 16B XMM
+          // `[rbx + 0x12348], +0x12358`): 2-insn `add/sub #hi<<12; add/sub #lo12` + `ldr [anc]`
+          // = 3 insns on miss (0 regression), 1 insn on subsequent aligned-delta hits.
+          AnchorOffset = A.Offset;
+          Residual = 0;
+        }
       }
 
       if (AnchorOffset != 0) {
@@ -586,7 +829,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
           B.Offset = 0;
           BaseAddr = LoadEffectiveAddress(IREmit, B, GPRSize, true /* AddSegmentBase */, false, CacheCtx);
         }
-        Ref Anchor = IREmit->Add(GPRSize, BaseAddr, static_cast<uint64_t>(AnchorOffset));
+        Ref Anchor = AddOffset(IREmit, GPRSize, BaseAddr, AnchorOffset);
         CacheCtx->Cache->InsertAnchor(Key, Anchor, CacheCtx->InstIndex);
 
         return {
@@ -828,7 +1071,7 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
           B.Offset = 0;
           BaseAddr = LoadEffectiveAddress(IREmit, B, GPRSize, true, false, CacheCtx);
         }
-        Ref Anchor = IREmit->Add(GPRSize, BaseAddr, static_cast<uint64_t>(AnchorOffset));
+        Ref Anchor = AddOffset(IREmit, GPRSize, BaseAddr, AnchorOffset);
         CacheCtx->Cache->InsertAnchor(Key, Anchor, CacheCtx->InstIndex);
         return {
           .Base = Anchor,

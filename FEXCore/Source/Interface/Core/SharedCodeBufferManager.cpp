@@ -108,6 +108,11 @@ void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMCMutationTracker> HotSMC) {
   const size_t GuardSize = GetCodeBufferGuardSize();
   const size_t PMDSize = GetCodeBufferPMDSize();
+#ifndef _WIN32
+  HostPageStep = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+#else
+  HostPageStep = FEXCore::Utils::FEX_PAGE_SIZE;
+#endif
 
   UsableBytes = FEXCore::AlignUp(Size, GuardSize);
   AllocatedSize = UsableBytes + GuardSize;
@@ -306,19 +311,41 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(con
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::PrepareNextCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent) {
-  fextl::shared_ptr<CodeBuffer> Buffer;
+  size_t NextSize = 0;
   {
     std::scoped_lock lk {LatestMutex};
     if (Latest != ExpectedCurrent) {
       return Latest;
     }
-
-    Buffer = CreateCodeBuffer(SizeOfNext());
-    Buffer->LookupCache->CarryPending.store(true, std::memory_order_relaxed);
-    Next = Buffer;
+    if (Next) {
+      return Next;
+    }
+    NextSize = SizeOfNext();
   }
-  OnCodeBufferAllocated(Buffer);
-  return Buffer;
+
+  // Perform VMA/guard/THP/trampoline allocation outside LatestMutex so concurrent GetLatest()
+  // callers and compilers on other threads are never blocked behind kernel allocation.
+  auto Buffer = CreateCodeBuffer(NextSize);
+  Buffer->LookupCache->CarryPending.store(true, std::memory_order_relaxed);
+
+  bool Published = false;
+  fextl::shared_ptr<CodeBuffer> Result;
+  {
+    std::scoped_lock lk {LatestMutex};
+    if (Latest != ExpectedCurrent) {
+      Result = Latest;
+    } else if (Next) {
+      Result = Next;
+    } else {
+      Next = Buffer;
+      Result = Buffer;
+      Published = true;
+    }
+  }
+  if (Published) {
+    OnCodeBufferAllocated(Buffer);
+  }
+  return Result;
 }
 
 void SharedCodeBufferManager::SwitchToNextCodeBuffer() {

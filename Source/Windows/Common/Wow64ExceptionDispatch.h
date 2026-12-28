@@ -59,7 +59,7 @@ struct WineWow64ExcStackLayout {
 };
 
 // Matches Wine ntdll RtlInitializeExtendedContext2() for CONTEXT_I386_ALL (without CONTEXT_I386_XSTATE).
-inline void InitWineWow64EmptyXState(WineContextEx32& ContextEx) {
+inline constexpr void InitWineWow64EmptyXState(WineContextEx32& ContextEx) noexcept {
   constexpr int32_t CtxSize = static_cast<int32_t>(Wow64ExcContextSize);
   ContextEx.All.Offset = -CtxSize;
   ContextEx.All.Length = Wow64ExcContextSize + Wow64ExcContextExSize;
@@ -91,28 +91,31 @@ struct DirectWow64ExceptionDispatchDecision {
   uint32_t TargetEsp {};
 };
 
-inline DirectWow64ExceptionDispatchDecision CheckDirectDispatchWow64GuestException(const DirectWow64ExceptionDispatchParams& P) {
-  if (!P.FirstChance || !P.IsWine || P.BeingDebugged || P.HasNestedExceptionRecord || !P.CanonicalDispatcherFrame) {
+inline constexpr DirectWow64ExceptionDispatchDecision CheckDirectDispatchWow64GuestException(const DirectWow64ExceptionDispatchParams& P) noexcept {
+  if (!P.FirstChance || !P.IsWine || P.BeingDebugged || P.HasNestedExceptionRecord || !P.CanonicalDispatcherFrame) [[unlikely]] {
     return {};
   }
-  if (P.KiUserExceptionDispatcher32 == 0 || P.SuspendDoorbell != 0) {
+  if (P.KiUserExceptionDispatcher32 == 0 || P.SuspendDoorbell != 0) [[unlikely]] {
     return {};
   }
-  if ((P.ExceptionFlags & Wow64ExceptionNoncontinuableFlag) != 0 || P.NumberParameters > Wow64MaxExceptionParameters) {
+  if ((P.ExceptionFlags & Wow64ExceptionNoncontinuableFlag) != 0 || P.NumberParameters > Wow64MaxExceptionParameters) [[unlikely]] {
     return {};
   }
-  if (P.DefaultSs32 == 0 || P.SegSs != P.DefaultSs32) {
+  if (P.DefaultSs32 == 0 || P.SegSs != P.DefaultSs32) [[unlikely]] {
     return {};
   }
-  if (P.StackBase <= P.StackLimit || P.GuestEsp > P.StackBase || P.GuestEsp <= P.StackLimit) {
+  if (P.StackBase <= P.StackLimit || P.GuestEsp > P.StackBase || P.GuestEsp <= P.StackLimit) [[unlikely]] {
     return {};
   }
-  if (P.GuestEsp < Wow64ExcFrameReserve) {
+  constexpr uint32_t MinRequiredBytes = Wow64ExcFrameReserve + Wow64ExcMinStackHeadroom;
+  if ((P.GuestEsp - P.StackLimit) < MinRequiredBytes) [[unlikely]] {
     return {};
   }
 
+  // Since GuestEsp - StackLimit >= Wow64ExcFrameReserve + Wow64ExcMinStackHeadroom (0x2000),
+  // aligning TargetEsp down by at most 3 bytes guarantees TargetEsp >= StackLimit.
   const uint32_t TargetEsp = (P.GuestEsp - Wow64ExcFrameReserve) & ~3U;
-  if (TargetEsp < P.StackLimit || (TargetEsp - P.StackLimit) < Wow64ExcMinStackHeadroom) {
+  if ((TargetEsp - P.StackLimit) < Wow64ExcMinStackHeadroom) [[unlikely]] {
     return {};
   }
 
@@ -133,11 +136,11 @@ struct Wow64ThreadContextCache {
   uint16_t DefaultSs32 {};
 
   [[nodiscard]]
-  bool ShouldRebuildFsGdt(uint16_t SegFs, uint64_t CurrentFsCached) const {
+  constexpr bool ShouldRebuildFsGdt(uint16_t SegFs, uint64_t CurrentFsCached) const noexcept {
     return WowTEB == 0 || CachedFsSelector == InvalidSelector || SegFs != CachedFsSelector || CurrentFsCached != WowTEB;
   }
 
-  void RecordFsGdt(uint16_t SegFs) {
+  constexpr void RecordFsGdt(uint16_t SegFs) noexcept {
     CachedFsSelector = SegFs;
   }
 };

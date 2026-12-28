@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cerrno>
+#include <optional>
 #include <ntstatus.h>
 #include <winternl.h>
 #include <windows.h>
@@ -34,19 +35,54 @@ FILE_INFORMATION_CLASS FileInfoClassToNT(FILE_INFO_BY_HANDLE_CLASS InformationCl
   default: UNIMPLEMENTED();
   }
 }
+
+// Fast stack-allocated ASCII -> UTF-16 converter for ANSI file APIs.
+// Avoids RtlAllocateHeap/RtlFreeHeap round-trips on the process heap for common
+// ASCII paths (<= 263 chars), falling back to ScopedUnicodeString for non-ASCII or long paths.
+class StackAsciiPathW {
+public:
+  static constexpr size_t StackCapacity = 264;
+
+  explicit StackAsciiPathW(LPCSTR AStr) {
+    if (!AStr) {
+      return;
+    }
+    for (size_t i = 0; i < StackCapacity; ++i) {
+      const unsigned char Ch = static_cast<unsigned char>(AStr[i]);
+      if (Ch >= 0x80U) {
+        Fallback.emplace(AStr);
+        Ptr = (*Fallback)->Buffer;
+        return;
+      }
+      Buf[i] = static_cast<WCHAR>(Ch);
+      if (Ch == 0) {
+        Ptr = Buf;
+        return;
+      }
+    }
+    Fallback.emplace(AStr);
+    Ptr = (*Fallback)->Buffer;
+  }
+
+  LPCWSTR Get() const {
+    return Ptr;
+  }
+
+private:
+  WCHAR Buf[StackCapacity];
+  std::optional<ScopedUnicodeString> Fallback;
+  LPCWSTR Ptr {nullptr};
+};
 } // namespace
 
 DLLEXPORT_FUNC(BOOL, RemoveDirectoryA, (LPCSTR lpFileName)) {
-  ScopedUnicodeString FileName {lpFileName};
-  return RemoveDirectoryW(FileName->Buffer);
+  StackAsciiPathW FileName {lpFileName};
+  return RemoveDirectoryW(FileName.Get());
 }
 
 DLLEXPORT_FUNC(BOOL, RemoveDirectoryW, (LPCWSTR lpFileName)) {
-  UNICODE_STRING PathW;
-  RtlInitUnicodeString(&PathW, lpFileName);
-
   ScopedUnicodeString NTPath;
-  if (!RtlDosPathNameToNtPathName_U(PathW.Buffer, &*NTPath, nullptr, nullptr)) {
+  if (!RtlDosPathNameToNtPathName_U(lpFileName, &*NTPath, nullptr, nullptr)) {
     SetLastError(ERROR_PATH_NOT_FOUND);
     return false;
   }
@@ -68,16 +104,13 @@ DLLEXPORT_FUNC(BOOL, RemoveDirectoryW, (LPCWSTR lpFileName)) {
 }
 
 DLLEXPORT_FUNC(BOOL, DeleteFileA, (LPCSTR lpFileName)) {
-  ScopedUnicodeString FileName {lpFileName};
-  return DeleteFileW(FileName->Buffer);
+  StackAsciiPathW FileName {lpFileName};
+  return DeleteFileW(FileName.Get());
 }
 
 DLLEXPORT_FUNC(BOOL, DeleteFileW, (LPCWSTR lpFileName)) {
-  UNICODE_STRING PathW;
-  RtlInitUnicodeString(&PathW, lpFileName);
-
   ScopedUnicodeString NTPath;
-  if (!RtlDosPathNameToNtPathName_U(PathW.Buffer, &*NTPath, nullptr, nullptr)) {
+  if (!RtlDosPathNameToNtPathName_U(lpFileName, &*NTPath, nullptr, nullptr)) {
     SetLastError(ERROR_PATH_NOT_FOUND);
     return false;
   }
@@ -102,19 +135,15 @@ DLLEXPORT_FUNC(HANDLE, CreateFileA,
                (LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes,
                 DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)) {
 
-  ScopedUnicodeString FileName {lpFileName};
-  return CreateFileW(FileName->Buffer, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes,
-                     hTemplateFile);
+  StackAsciiPathW FileName {lpFileName};
+  return CreateFileW(FileName.Get(), dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
 
 DLLEXPORT_FUNC(HANDLE, CreateFileW,
                (LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes,
                 DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)) {
-  UNICODE_STRING PathW;
-  RtlInitUnicodeString(&PathW, lpFileName);
-
   ScopedUnicodeString NTPath;
-  if (!RtlDosPathNameToNtPathName_U(PathW.Buffer, &*NTPath, nullptr, nullptr)) {
+  if (!RtlDosPathNameToNtPathName_U(lpFileName, &*NTPath, nullptr, nullptr)) {
     SetLastError(ERROR_PATH_NOT_FOUND);
     return INVALID_HANDLE_VALUE;
   }
@@ -206,6 +235,12 @@ DLLEXPORT_FUNC(WINBOOL, SetFilePointerEx, (HANDLE hFile, LARGE_INTEGER liDistanc
       return WinAPIReturn(Status);
     }
     BasePos = PositionInfo.CurrentByteOffset.QuadPart;
+    if (liDistanceToMove.QuadPart == 0 && BasePos >= 0) {
+      if (lpNewFilePointer) {
+        *lpNewFilePointer = PositionInfo.CurrentByteOffset;
+      }
+      return true;
+    }
     break;
   }
   case FILE_END: {
@@ -314,11 +349,8 @@ DLLEXPORT_FUNC(WINBOOL, CreateDirectoryA, (LPCSTR lpPathName, LPSECURITY_ATTRIBU
 }
 
 DLLEXPORT_FUNC(WINBOOL, CreateDirectoryW, (LPCWSTR lpPathName, LPSECURITY_ATTRIBUTES lpSecurityAttributes)) {
-  UNICODE_STRING PathW;
-  RtlInitUnicodeString(&PathW, lpPathName);
-
   ScopedUnicodeString NTPath;
-  if (!RtlDosPathNameToNtPathName_U(PathW.Buffer, &*NTPath, nullptr, nullptr)) {
+  if (!RtlDosPathNameToNtPathName_U(lpPathName, &*NTPath, nullptr, nullptr)) {
     SetLastError(ERROR_PATH_NOT_FOUND);
     return false;
   }
@@ -379,8 +411,8 @@ DLLEXPORT_FUNC(DWORD, GetFileAttributesW, (LPCWSTR lpFileName)) {
 }
 
 DLLEXPORT_FUNC(WINBOOL, GetFileAttributesExA, (LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation)) {
-  ScopedUnicodeString FileName {lpFileName};
-  return GetFileAttributesExW(FileName->Buffer, fInfoLevelId, lpFileInformation);
+  StackAsciiPathW FileName {lpFileName};
+  return GetFileAttributesExW(FileName.Get(), fInfoLevelId, lpFileInformation);
 }
 
 DLLEXPORT_FUNC(WINBOOL, GetFileAttributesExW, (LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation)) {

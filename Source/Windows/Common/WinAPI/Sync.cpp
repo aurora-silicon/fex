@@ -58,7 +58,13 @@ struct WinSyncOps {
   }
 
   static void YieldCPU() {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+    // Match FEXCore::Utils::SpinWaitLock: `yield` is a 1-cycle NOP on Apple Silicon,
+    // whereas `isb` pauses the spin pipeline without hammering the shared cache line.
+    __asm__ __volatile__("isb" ::: "memory");
+#else
     YieldProcessor();
+#endif
   }
 
   static uintptr_t CurrentThreadId() {

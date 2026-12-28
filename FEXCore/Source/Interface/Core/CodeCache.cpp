@@ -71,6 +71,27 @@ size_t GetCodeRelocationWriteSize(FEXCore::CPU::RelocationTypes Type) {
   default: return 0;
   }
 }
+const MappedCodeCacheFile* FindMappedCodeBufferEntry(const fextl::vector<const MappedCodeCacheFile*>& Buffers, uintptr_t Address) {
+  const size_t Count = Buffers.size();
+  if (Count <= 4) {
+    for (const auto* Entry : Buffers) {
+      const auto Start = reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
+      if (Address - Start < Entry->CodeBuffer.size_bytes()) {
+        return Entry;
+      }
+    }
+    return nullptr;
+  }
+  auto It = std::upper_bound(Buffers.begin(), Buffers.end(), Address, [](uintptr_t Addr, const MappedCodeCacheFile* Entry) {
+    return Addr < reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
+  });
+  if (It == Buffers.begin()) {
+    return nullptr;
+  }
+  const auto* Entry = *std::prev(It);
+  const auto Start = reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
+  return (Address - Start < Entry->CodeBuffer.size_bytes()) ? Entry : nullptr;
+}
 } // namespace
 
 MappedCodeCacheFile::~MappedCodeCacheFile() {
@@ -91,7 +112,12 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
 }
 
 void AbstractCodeCache::RegisterMappedCodeBuffer(MappedCodeCacheFile& Code) {
-  MappedCodeBuffers.push_back(&Code);
+  const auto Key = std::pair {reinterpret_cast<uintptr_t>(Code.CodeBuffer.data()), Code.CodeBuffer.size_bytes()};
+  auto Pos = std::lower_bound(
+    MappedCodeBuffers.begin(), MappedCodeBuffers.end(), Key, [](const MappedCodeCacheFile* Entry, std::pair<uintptr_t, size_t> Target) {
+      return std::pair {reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data()), Entry->CodeBuffer.size_bytes()} < Target;
+    });
+  MappedCodeBuffers.insert(Pos, &Code);
   // Unregister on destruction of Code
   Code.CacheManager = this;
 }
@@ -105,21 +131,15 @@ bool AbstractCodeCache::IsAddressInMappedCodeBuffer(uintptr_t Address) const {
 }
 
 uintptr_t AbstractCodeCache::FindMappedCodeBufferBase(uintptr_t Address) const {
-  for (const auto* Entry : MappedCodeBuffers) {
-    const auto Start = reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
-    if (Address >= Start && Address < Start + Entry->CodeBuffer.size_bytes()) {
-      return Start;
-    }
+  if (const auto* Entry = FindMappedCodeBufferEntry(MappedCodeBuffers, Address)) {
+    return reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
   }
   return 0;
 }
 
 uintptr_t AbstractCodeCache::FindBlockHeaderInMappedCodeBuffer(uintptr_t Address) const {
-  for (const auto* Entry : MappedCodeBuffers) {
-    const auto Start = reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
-    if (Address >= Start && Address < Start + Entry->CodeBuffer.size_bytes()) {
-      return Entry->FindBlockStart(Address);
-    }
+  if (const auto* Entry = FindMappedCodeBufferEntry(MappedCodeBuffers, Address)) {
+    return Entry->FindBlockStart(Address);
   }
   return 0;
 }
@@ -912,8 +932,12 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
     return nullptr;
   }
 
+  const size_t NumPages = header.CodeBufferSize / Utils::FEX_PAGE_SIZE;
+  fextl::vector<MappedCodeCacheFile::PageRelocationRange> PageRelocationRanges(NumPages, {0, 0});
   auto Relocations = std::span {reinterpret_cast<const FEXCore::CPU::Relocation*>(Cursor), header.NumRelocations};
   uint64_t PrevRelocOffset = 0;
+  size_t CurPage = std::numeric_limits<size_t>::max();
+  size_t CurPageStart = 0;
   for (size_t i = 0; i < Relocations.size(); ++i) {
     const auto& Reloc = Relocations[i];
     const size_t WriteSize = GetCodeRelocationWriteSize(Reloc.Header.Type);
@@ -931,6 +955,24 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
       return nullptr;
     }
     PrevRelocOffset = Reloc.Header.Offset;
+
+    const size_t Page = Reloc.Header.Offset / Utils::FEX_PAGE_SIZE;
+    if (Page != CurPage) {
+      if (CurPage != std::numeric_limits<size_t>::max()) {
+        PageRelocationRanges[CurPage] = {
+          static_cast<uint32_t>(RelocBaseOffset + CurPageStart * sizeof(CPU::Relocation)),
+          static_cast<uint32_t>(i - CurPageStart),
+        };
+      }
+      CurPage = Page;
+      CurPageStart = i;
+    }
+  }
+  if (CurPage != std::numeric_limits<size_t>::max()) {
+    PageRelocationRanges[CurPage] = {
+      static_cast<uint32_t>(RelocBaseOffset + CurPageStart * sizeof(CPU::Relocation)),
+      static_cast<uint32_t>(Relocations.size() - CurPageStart),
+    };
   }
   Cursor += RelocationsBytes;
 
@@ -1025,23 +1067,6 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
   auto CodeBuffer = CodeDataInFile;
 #endif
 
-  // Group relocations by page in a single O(NumRelocations) pass (Relocations are already validated sorted and in-bounds).
-  size_t NumPages = header.CodeBufferSize / Utils::FEX_PAGE_SIZE;
-  fextl::vector<MappedCodeCacheFile::PageRelocationRange> PageRelocationRanges(NumPages, {0, 0});
-  auto RelocIt = Relocations.begin();
-  while (RelocIt != Relocations.end()) {
-    const size_t Page = RelocIt->Header.Offset / Utils::FEX_PAGE_SIZE;
-    auto EndRelocIt = RelocIt + 1;
-    while (EndRelocIt != Relocations.end() && EndRelocIt->Header.Offset / Utils::FEX_PAGE_SIZE == Page) {
-      ++EndRelocIt;
-    }
-    PageRelocationRanges[Page] = {
-      static_cast<uint32_t>(RelocBaseOffset + static_cast<size_t>(RelocIt - Relocations.begin()) * sizeof(CPU::Relocation)),
-      static_cast<uint32_t>(EndRelocIt - RelocIt),
-    };
-    RelocIt = EndRelocIt;
-  }
-
   auto Storage = FEXCore::Allocator::aligned_alloc(alignof(MappedCodeCacheFile), sizeof(MappedCodeCacheFile));
   return fextl::unique_ptr<MappedCodeCacheFile>(
     new (Storage) MappedCodeCacheFile {this, CacheFile, CodeDataInFile, CodeBuffer, BlockListStart, header.NumBlocks, header.NumCodePages,
@@ -1065,9 +1090,12 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
   };
   fextl::vector<LoadedBlock> BlockList;
   fextl::vector<uint64_t> FlatCodePages;
+  BlockList.reserve(Code.NumBlocks);
+  FlatCodePages.reserve(Code.NumBlocks);
   {
-    const uint64_t MinGuest = BinarySection.BeginVA - BinarySection.FileStartVA;
-    const uint64_t MaxGuestExclusive = BinarySection.EndVA - BinarySection.FileStartVA;
+    const uint64_t FileStartVA = BinarySection.FileStartVA;
+    const uint64_t MinGuest = BinarySection.BeginVA - FileStartVA;
+    const uint64_t MaxGuestExclusive = BinarySection.EndVA - FileStartVA;
     auto* Cursor = Code.BlockListInFile;
     uint64_t PrevGuest = 0;
     for (uint32_t i = 0; i < Code.NumBlocks; ++i) {
@@ -1087,12 +1115,10 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
       const size_t PagesBytes = static_cast<size_t>(NumGuestPages) * sizeof(uint64_t);
       if (Guest >= MinGuest && Guest < MaxGuestExclusive) {
         const size_t PagesOffset = FlatCodePages.size();
-        if (NumGuestPages != 0) {
-          FlatCodePages.resize(PagesOffset + static_cast<size_t>(NumGuestPages));
-          ::memcpy(FlatCodePages.data() + PagesOffset, Cursor, PagesBytes);
-          for (size_t p = 0; p < NumGuestPages; ++p) {
-            FlatCodePages[PagesOffset + p] += BinarySection.FileStartVA;
-          }
+        for (size_t p = 0; p < NumGuestPages; ++p) {
+          uint64_t Page {};
+          ::memcpy(&Page, Cursor + p * sizeof(uint64_t), sizeof(Page));
+          FlatCodePages.push_back(Page + FileStartVA);
         }
         BlockList.push_back({Guest, HostCode, PagesOffset, static_cast<size_t>(NumGuestPages)});
       }
@@ -1148,12 +1174,14 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
       memcpy(&NumEntrypoints, Cursor, sizeof(NumEntrypoints));
       Cursor += sizeof(NumEntrypoints);
 
-      Entrypoints.resize(NumEntrypoints);
-      memcpy(Entrypoints.data(), Cursor, std::span {Entrypoints}.size_bytes());
-      Cursor += std::span {Entrypoints}.size_bytes();
-      for (auto& Entrypoint : Entrypoints) {
-        Entrypoint += BinarySection.FileStartVA;
+      Entrypoints.clear();
+      Entrypoints.reserve(NumEntrypoints);
+      for (uint64_t e = 0; e < NumEntrypoints; ++e) {
+        uint64_t Entrypoint {};
+        memcpy(&Entrypoint, Cursor + e * sizeof(uint64_t), sizeof(Entrypoint));
+        Entrypoints.push_back(Entrypoint + BinarySection.FileStartVA);
       }
+      Cursor += static_cast<size_t>(NumEntrypoints) * sizeof(uint64_t);
 
       if (LookupCache.AddBlockExecutableRange(Entrypoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock)) {
         CTX.SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);

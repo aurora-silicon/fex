@@ -68,14 +68,15 @@ struct CodeBuffer {
       size_t WordIdx = Slot >> 6;
       const size_t BitIdx = Slot & 63;
       const uint64_t Mask = ~0ULL >> (63 - BitIdx);
-      uint64_t Word = std::atomic_ref<uint64_t>(Words[WordIdx]).load(std::memory_order_acquire) & Mask;
+      uint64_t Word = std::atomic_ref<uint64_t>(Words[WordIdx]).load(std::memory_order_relaxed) & Mask;
       while (Word == 0) {
         if (WordIdx == 0) {
           return 0;
         }
         --WordIdx;
-        Word = std::atomic_ref<uint64_t>(Words[WordIdx]).load(std::memory_order_acquire);
+        Word = std::atomic_ref<uint64_t>(Words[WordIdx]).load(std::memory_order_relaxed);
       }
+      std::atomic_thread_fence(std::memory_order_acquire);
       const size_t FoundBit = 63 - std::countl_zero(Word);
       const size_t FoundSlot = (WordIdx << 6) | FoundBit;
       return Base + (FoundSlot << GranularityShift);
@@ -89,8 +90,29 @@ struct CodeBuffer {
       const size_t ClampedUsed = std::min(UsedBytes, UsableSize);
       const size_t MaxSlots = (ClampedUsed + Granularity - 1) >> GranularityShift;
       const size_t MaxWords = std::min(WordCount, (MaxSlots + 63) >> 6);
+      if (MaxWords == 0) {
+        return;
+      }
+      const size_t LastWordValidBits = MaxSlots - ((MaxWords - 1) << 6);
+      const uint64_t LastWordMask = LastWordValidBits >= 64 ? ~0ULL : ((1ULL << LastWordValidBits) - 1ULL);
+
+      size_t TotalBits = 0;
       for (size_t WordIdx = 0; WordIdx < MaxWords; ++WordIdx) {
-        uint64_t Word = std::atomic_ref<uint64_t>(Words[WordIdx]).load(std::memory_order_acquire);
+        uint64_t Word = std::atomic_ref<uint64_t>(Words[WordIdx]).load(std::memory_order_relaxed);
+        if (WordIdx + 1 == MaxWords) {
+          Word &= LastWordMask;
+        }
+        TotalBits += static_cast<size_t>(std::popcount(Word));
+      }
+      if (TotalBits == 0) {
+        return;
+      }
+      Out.reserve(TotalBits);
+      for (size_t WordIdx = 0; WordIdx < MaxWords; ++WordIdx) {
+        uint64_t Word = std::atomic_ref<uint64_t>(Words[WordIdx]).load(std::memory_order_relaxed);
+        if (WordIdx + 1 == MaxWords) {
+          Word &= LastWordMask;
+        }
         while (Word != 0) {
           const size_t Bit = std::countr_zero(Word);
           const size_t Slot = (WordIdx << 6) | Bit;
@@ -101,6 +123,7 @@ struct CodeBuffer {
           Word &= Word - 1;
         }
       }
+      std::atomic_thread_fence(std::memory_order_acquire);
     }
 
     [[nodiscard]]
@@ -166,7 +189,12 @@ struct CodeBuffer {
   void TouchNext(size_t Size) {
     uint8_t* const Begin = CodeBufferOffset.load(std::memory_order_relaxed);
     uint8_t* const End = Begin + std::min<size_t>(Size, CodeBufferEnd - Begin);
-    for (auto Byte = Begin; Byte < End; Byte += FEXCore::Utils::FEX_PAGE_SIZE) {
+    if (Begin >= End) {
+      return;
+    }
+    std::atomic_ref<uint8_t>(*Begin).fetch_or(0, std::memory_order_relaxed);
+    const size_t NextPageOffset = FEXCore::AlignDown(static_cast<size_t>(Begin - Ptr), HostPageStep) + HostPageStep;
+    for (auto Byte = Ptr + NextPageOffset; Byte < End; Byte += HostPageStep) {
       std::atomic_ref<uint8_t>(*Byte).fetch_or(0, std::memory_order_relaxed);
     }
   }
@@ -231,6 +259,7 @@ private:
   size_t UsableBytes;
   size_t AllocatedSize; // UsableBytes + trailing guard region; see UsableSize()
   size_t ReservedHeaderBytes {};
+  size_t HostPageStep {FEXCore::Utils::FEX_PAGE_SIZE};
 
   // Code buffer allocation information.
   std::atomic<uint8_t*> CodeBufferOffset {};

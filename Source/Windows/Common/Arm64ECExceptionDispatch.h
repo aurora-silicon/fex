@@ -34,27 +34,24 @@ struct DirectDispatchStackCheck {
 
 inline constexpr DirectDispatchStackCheck CheckDirectDispatchGuestException(bool FirstChance, bool IsWine, bool HasKiUserExceptionDispatcher,
                                                                             bool BeingDebugged, uint32_t SuspendDoorbell, uint64_t GuestSp,
-                                                                            uint64_t StackLimit, uint64_t StackBase) {
-  if (!FirstChance || !IsWine || !HasKiUserExceptionDispatcher || BeingDebugged || SuspendDoorbell != 0) {
+                                                                            uint64_t StackLimit, uint64_t StackBase) noexcept {
+  if (!FirstChance || !IsWine || !HasKiUserExceptionDispatcher || BeingDebugged || SuspendDoorbell != 0) [[unlikely]] {
     return {};
   }
-  if (StackBase <= StackLimit || GuestSp > StackBase) {
+  if (StackBase <= StackLimit || GuestSp > StackBase) [[unlikely]] {
     return {};
   }
+  constexpr uint64_t MinRequiredBytes = WineExcStackLayoutSize + MinDirectDispatchStackHeadroom;
   const uint64_t AlignedSp = GuestSp & ~uint64_t {15};
-  if (AlignedSp < WineExcStackLayoutSize + MinDirectDispatchStackHeadroom) {
+  if (AlignedSp < StackLimit || (AlignedSp - StackLimit) < MinRequiredBytes) [[unlikely]] {
     return {};
   }
-  const uint64_t TargetSp = AlignedSp - WineExcStackLayoutSize;
-  if (TargetSp < StackLimit || (TargetSp - StackLimit) < MinDirectDispatchStackHeadroom) {
-    return {};
-  }
-  return {true, TargetSp};
+  return {true, AlignedSp - WineExcStackLayoutSize};
 }
 
 // Mirrors Wine's context_init_empty_xstate(&stack->context, stack->redzone).
 template<typename ContextExT>
-inline void InitWineEmptyXState(ContextExT& ContextEx, uint32_t ContextSize, int32_t RedzoneOffsetFromContextEx) {
+inline constexpr void InitWineEmptyXState(ContextExT& ContextEx, uint32_t ContextSize, int32_t RedzoneOffsetFromContextEx) noexcept {
   ContextEx.Legacy.Length = ContextSize;
   ContextEx.Legacy.Offset = -static_cast<int32_t>(ContextSize);
   ContextEx.XState.Length = 0;
@@ -72,24 +69,24 @@ struct PendingConsistentExceptionState {
   uint32_t ExceptionCode {};
   bool Active {};
 
-  void Arm(uint64_t GuestPc, uint64_t GuestSp, uint32_t Code) {
+  constexpr void Arm(uint64_t GuestPc, uint64_t GuestSp, uint32_t Code) noexcept {
     Pc = GuestPc;
     Sp = GuestSp;
     ExceptionCode = Code;
     Active = true;
   }
 
-  void Clear() {
+  constexpr void Clear() noexcept {
     Active = false;
   }
 
   // Always disarms on entry so an intervening nested host exception cannot leave stale state.
-  bool ConsumeIfMatch(uint64_t NativePc, uint64_t NativeSp, uint32_t Code) {
-    if (!Active) {
+  constexpr bool ConsumeIfMatch(uint64_t NativePc, uint64_t NativeSp, uint32_t Code) noexcept {
+    if (!Active) [[unlikely]] {
       return false;
     }
     Active = false;
-    return Pc == NativePc && Sp == NativeSp && ExceptionCode == Code;
+    return ((Pc ^ NativePc) | (Sp ^ NativeSp) | static_cast<uint64_t>(ExceptionCode ^ Code)) == 0;
   }
 };
 

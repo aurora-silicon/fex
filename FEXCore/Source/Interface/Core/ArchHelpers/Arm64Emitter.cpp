@@ -416,20 +416,19 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
     StaticFPRegisters = x32::SRAFPR;
     GeneralFPRegisters = x32::RAFPR;
   }
+
+  ARMToX86RegMap.fill(FEXCore::X86State::X86Reg::REG_INVALID);
+  for (size_t i = 0; i < StaticRegisters.size(); ++i) {
+    const uint32_t Idx = StaticRegisters[i].Idx();
+    if (Idx < ARMToX86RegMap.size()) {
+      ARMToX86RegMap[Idx] = static_cast<FEXCore::X86State::X86Reg>(FEXCore::ToUnderlying(FEXCore::X86State::X86Reg::REG_RAX) + i);
+    }
+  }
 }
 
 FEXCore::X86State::X86Reg Arm64Emitter::GetX86RegRelationToARMReg(ARMEmitter::Register Reg) {
-  for (size_t i = 0; i < StaticRegisters.size(); ++i) {
-    const auto& RegI = StaticRegisters[i];
-    if (RegI == Reg) {
-      // X86 Registers are mapped linerally from the StaticRegisters span.
-      // Directly correlating Enum index to span index.
-      return static_cast<FEXCore::X86State::X86Reg>(FEXCore::ToUnderlying(FEXCore::X86State::X86Reg::REG_RAX) + i);
-    }
-  }
-
-  // Unmapped register.
-  return FEXCore::X86State::X86Reg::REG_INVALID;
+  const uint32_t Idx = Reg.Idx();
+  return Idx < ARMToX86RegMap.size() ? ARMToX86RegMap[Idx] : FEXCore::X86State::X86Reg::REG_INVALID;
 }
 
 namespace {
@@ -872,7 +871,17 @@ namespace {
       const uint8_t Chunk = static_cast<uint8_t>(LowBit / 16U);
       const uint16_t Imm16 = static_cast<uint16_t>(Value >> (Chunk * 16U));
       const uint64_t X0 = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
-      for (uint32_t s1 = 1; s1 <= 32U; ++s1) {
+      // Bit LowBit + s1 must be set in Value; if X0 has a second set bit b2, bit b2 + s1 must also
+      // be set in Value (or shifted out >= 64). Prunes ~75% of impossible s1 shifts in O(1).
+      uint64_t CandMask = (Value >> LowBit) & 0x1'FFFF'FFFEULL;
+      const uint64_t X0Rest = X0 & (X0 - 1ULL);
+      if (X0Rest != 0) {
+        const uint32_t Bit2 = static_cast<uint32_t>(std::countr_zero(X0Rest));
+        CandMask &= (Value >> Bit2) | (~0ULL << (64U - Bit2));
+      }
+      while (CandMask != 0) {
+        const uint32_t s1 = static_cast<uint32_t>(std::countr_zero(CandMask));
+        CandMask &= CandMask - 1ULL;
         const uint64_t X1 = X0 | (X0 << s1);
         if ((X1 & ~Value) != 0) {
           continue;
@@ -902,7 +911,11 @@ namespace {
       const uint8_t Chunk = static_cast<uint8_t>(HighBit / 16U);
       const uint16_t Imm16 = static_cast<uint16_t>(Value >> (Chunk * 16U));
       const uint64_t X0 = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
-      for (uint32_t s1 = 1; s1 <= 32U; ++s1) {
+      // Align HighBit to bit 63; bits [62..31] encode whether bit (HighBit - s1) is set in Value for s1 in [1..32].
+      uint64_t TopMask = (Value << (63U - HighBit)) & 0x7FFF'FFFF'8000'0000ULL;
+      while (TopMask != 0) {
+        const uint32_t s1 = static_cast<uint32_t>(std::countl_zero(TopMask));
+        TopMask ^= (1ULL << (63U - s1));
         const uint64_t X1 = X0 | (X0 >> s1);
         if ((X1 & ~Value) != 0) {
           continue;
@@ -934,7 +947,15 @@ namespace {
       const uint8_t Chunk = static_cast<uint8_t>(LowBit / 16U);
       const uint16_t Imm16 = static_cast<uint16_t>(Inv >> (Chunk * 16U));
       const uint64_t X0 = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
-      for (uint32_t s1 = 1; s1 <= 32U; ++s1) {
+      uint64_t CandMask = std::rotr(Inv, static_cast<int>(LowBit)) & 0x1'FFFF'FFFEULL;
+      const uint64_t X0Rest = X0 & (X0 - 1ULL);
+      if (X0Rest != 0) {
+        const uint32_t Bit2 = static_cast<uint32_t>(std::countr_zero(X0Rest));
+        CandMask &= std::rotr(Inv, static_cast<int>(Bit2));
+      }
+      while (CandMask != 0) {
+        const uint32_t s1 = static_cast<uint32_t>(std::countr_zero(CandMask));
+        CandMask &= CandMask - 1ULL;
         const uint64_t X1 = X0 | std::rotl(X0, static_cast<int>(s1));
         if ((X1 & ~Inv) != 0) {
           continue;
@@ -957,6 +978,109 @@ namespace {
       }
     }
 
+    return false;
+  }
+
+  enum class HalfPair3Kind : uint8_t {
+    MovzMovkOrrLsl,
+    MovzMovkOrrLsr,
+    MovnMovkEorLsl32,
+    MovnMovkAndRor,
+  };
+
+  struct HalfPair3Plan {
+    HalfPair3Kind Kind {};
+    uint16_t Imm0 {};
+    uint16_t Imm1 {};
+    uint8_t Shift {};
+  };
+
+  // O(1) 3-instruction synthesis for 64-bit constants whose 32-bit halves repeat, complement, or
+  // shift into each other (e.g. 32-bit splats `Lo32|Lo32<<32`, complemented pairs `Lo32|~Lo32<<32`,
+  // and shifted 32-bit half ORR/AND mirrors), cutting 4-insn movz+movk*3 to 3 instructions.
+  static bool Find32BitHalfPair3Insn(uint64_t Value, HalfPair3Plan& Out) {
+    const uint32_t Lo32 = static_cast<uint32_t>(Value);
+    const uint32_t Hi32 = static_cast<uint32_t>(Value >> 32);
+    const uint16_t Lo0 = static_cast<uint16_t>(Lo32);
+    const uint16_t Lo1 = static_cast<uint16_t>(Lo32 >> 16);
+
+    // 1) Exact 32-bit splat (`movz + movk + orr lsl #32`) and general shifted low-half ORR.
+    if (Lo32 == Hi32) {
+      Out = {HalfPair3Kind::MovzMovkOrrLsl, Lo0, Lo1, 32};
+      return true;
+    }
+    // 2) Exact complemented 32-bit halves (`movn(~Lo0) + movk(Lo1, 16) + eor lsl #32`).
+    if (Hi32 == ~Lo32) {
+      Out = {HalfPair3Kind::MovnMovkEorLsl32, static_cast<uint16_t>(~Lo0), Lo1, 32};
+      return true;
+    }
+    // 3) Shifted 32-bit low-half ORR (`BaseLo | (BaseLo << s) == Value`).
+    if (Lo32 != 0) {
+      const uint64_t BaseLo = static_cast<uint64_t>(Lo32);
+      const uint64_t Rem = Value & ~BaseLo;
+      if (Rem != 0) {
+        const uint32_t HighBit = 63U - static_cast<uint32_t>(std::countl_zero(Value));
+        const uint32_t BaseHiBit = 31U - static_cast<uint32_t>(std::countl_zero(Lo32));
+        const uint32_t RemLow = static_cast<uint32_t>(std::countr_zero(Rem));
+        const uint32_t BaseLoBit = static_cast<uint32_t>(std::countr_zero(Lo32));
+        const uint32_t Cands[2] = {
+          HighBit > BaseHiBit ? HighBit - BaseHiBit : 0U,
+          RemLow > BaseLoBit ? RemLow - BaseLoBit : 0U,
+        };
+        for (uint32_t s : Cands) {
+          if (s > 0 && s < 64U && (BaseLo | (BaseLo << s)) == Value) {
+            Out = {HalfPair3Kind::MovzMovkOrrLsl, Lo0, Lo1, static_cast<uint8_t>(s)};
+            return true;
+          }
+        }
+      }
+    }
+    // 4) Shifted 32-bit high-half ORR (`BaseHi | (BaseHi >> s) == Value`).
+    if (Hi32 != 0) {
+      const uint64_t BaseHi = static_cast<uint64_t>(Hi32) << 32;
+      const uint64_t Rem = Value & ~BaseHi;
+      if (Rem != 0) {
+        const uint32_t LowBit = static_cast<uint32_t>(std::countr_zero(Value));
+        const uint32_t BaseLoBit = 32U + static_cast<uint32_t>(std::countr_zero(Hi32));
+        const uint32_t BaseHiBit = 63U - static_cast<uint32_t>(std::countl_zero(BaseHi));
+        const uint32_t RemHigh = 63U - static_cast<uint32_t>(std::countl_zero(Rem));
+        const uint32_t Cands[2] = {
+          BaseLoBit > LowBit ? BaseLoBit - LowBit : 0U,
+          BaseHiBit > RemHigh ? BaseHiBit - RemHigh : 0U,
+        };
+        for (uint32_t s : Cands) {
+          if (s > 0 && s < 64U && (BaseHi | (BaseHi >> s)) == Value) {
+            Out = {HalfPair3Kind::MovzMovkOrrLsr, static_cast<uint16_t>(Hi32), static_cast<uint16_t>(Hi32 >> 16), static_cast<uint8_t>(s)};
+            return true;
+          }
+        }
+      }
+    }
+    // 5) Inverted shifted 32-bit low-half AND-ROR (`~BaseInv & rotr(~BaseInv, 64 - s) == Value`).
+    {
+      const uint64_t Inv = ~Value;
+      const uint32_t InvLo32 = static_cast<uint32_t>(Inv);
+      if (InvLo32 != 0) {
+        const uint64_t BaseInv = static_cast<uint64_t>(InvLo32);
+        const uint64_t Rem = Inv & ~BaseInv;
+        if (Rem != 0) {
+          const uint32_t HighBit = 63U - static_cast<uint32_t>(std::countl_zero(Inv));
+          const uint32_t BaseHiBit = 31U - static_cast<uint32_t>(std::countl_zero(InvLo32));
+          const uint32_t RemLow = static_cast<uint32_t>(std::countr_zero(Rem));
+          const uint32_t BaseLoBit = static_cast<uint32_t>(std::countr_zero(InvLo32));
+          const uint32_t Cands[2] = {
+            HighBit > BaseHiBit ? HighBit - BaseHiBit : 0U,
+            RemLow > BaseLoBit ? RemLow - BaseLoBit : 0U,
+          };
+          for (uint32_t s : Cands) {
+            if (s > 0 && s < 64U && (BaseInv | std::rotl(BaseInv, static_cast<int>(s))) == Inv) {
+              Out = {HalfPair3Kind::MovnMovkAndRor, static_cast<uint16_t>(~Lo0), Lo1, static_cast<uint8_t>(64U - s)};
+              return true;
+            }
+          }
+        }
+      }
+    }
     return false;
   }
 } // namespace
@@ -1084,6 +1208,7 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
     int Patch1 {};
     ShiftedSelfPlan SelfPlan {};
     TwoLogicalImmPlan TwoImmPlan {};
+    HalfPair3Plan HalfPairPlan {};
     DoublingShiftPlan DoublePlan {};
     if (Is64Bit && FindLogicalImmPlus1Movk(EffConstant, BaseImm, Patch0)) {
       orr(s, Reg, ARMEmitter::Reg::zr, BaseImm);
@@ -1122,6 +1247,30 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
       orr(s, Reg, ARMEmitter::Reg::zr, BaseImm);
       movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch0 * 16)), Patch0 * 16);
       movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch1 * 16)), Patch1 * 16);
+      NumMoves = 3;
+    } else if (Is64Bit && Find32BitHalfPair3Insn(EffConstant, HalfPairPlan)) {
+      switch (HalfPairPlan.Kind) {
+      case HalfPair3Kind::MovzMovkOrrLsl:
+        movz(s, Reg, HalfPairPlan.Imm0, 0);
+        movk(s, Reg, HalfPairPlan.Imm1, 16);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSL, HalfPairPlan.Shift);
+        break;
+      case HalfPair3Kind::MovzMovkOrrLsr:
+        movz(s, Reg, HalfPairPlan.Imm0, 32);
+        movk(s, Reg, HalfPairPlan.Imm1, 48);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSR, HalfPairPlan.Shift);
+        break;
+      case HalfPair3Kind::MovnMovkEorLsl32:
+        movn(s, Reg, HalfPairPlan.Imm0, 0);
+        movk(s, Reg, HalfPairPlan.Imm1, 16);
+        eor(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSL, 32);
+        break;
+      case HalfPair3Kind::MovnMovkAndRor:
+        movn(s, Reg, HalfPairPlan.Imm0, 0);
+        movk(s, Reg, HalfPairPlan.Imm1, 16);
+        and_(s, Reg, Reg, Reg, ARMEmitter::ShiftType::ROR, HalfPairPlan.Shift);
+        break;
+      }
       NumMoves = 3;
     } else if (Is64Bit && FindDoublingShiftOrr3Insn(EffConstant, DoublePlan)) {
       switch (DoublePlan.Kind) {
@@ -1904,6 +2053,10 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
     }
   }
 
+  if (!FPRs) {
+    DynamicFPRs = {};
+  }
+
   const auto GPRSize = AlignUp(DynamicGPRs.size(), 2) * Core::CPUState::GPR_REG_SIZE;
   const auto FPRSize = DynamicFPRs.size() * FPRRegSize;
   const uint64_t SPOffset = AlignUp(GPRSize + FPRSize, 16);
@@ -1934,6 +2087,28 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
       }
       return SPOffset;
     }
+  }
+
+  // Coalesce small dynamic FPR+GPR frames (<= 6 Q-regs, e.g. x64/x32 non-SVE256) into a single
+  // pre-indexed `stp q, q, [sp, #-SPOffset]!` followed by direct SP-relative `stp`/`str` stores.
+  // Saves 1 instruction, avoids microcoded 4-reg `st1`, eliminates the serial TmpReg chain,
+  // preserves exact stack layout, and drops SP before any slot is written (async-signal-safe).
+  if (!CanUseSVE256 && !DynamicFPRs.empty() && DynamicFPRs.size() <= 6 && (DynamicFPRs.size() % 2) == 0 && SPOffset <= 504) {
+    stp<ARMEmitter::IndexType::PRE>(DynamicFPRs[0].Q(), DynamicFPRs[1].Q(), ARMEmitter::Reg::rsp, -static_cast<int32_t>(SPOffset));
+    size_t Offset = 32;
+    for (size_t i = 2; i < DynamicFPRs.size(); i += 2, Offset += 32) {
+      stp<ARMEmitter::IndexType::OFFSET>(DynamicFPRs[i].Q(), DynamicFPRs[i + 1].Q(), ARMEmitter::Reg::rsp, static_cast<int32_t>(Offset));
+    }
+    size_t g = 0;
+    if ((DynamicGPRs.size() % 2) != 0) {
+      str(DynamicGPRs[0].X(), ARMEmitter::Reg::rsp, static_cast<uint32_t>(Offset));
+      g = 1;
+      Offset += 16;
+    }
+    for (; g < DynamicGPRs.size(); g += 2, Offset += 16) {
+      stp<ARMEmitter::IndexType::OFFSET>(DynamicGPRs[g].X(), DynamicGPRs[g + 1].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(Offset));
+    }
+    return SPOffset;
   }
 
   sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, SPOffset);
@@ -1978,6 +2153,10 @@ void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
       DynamicFPRs = x32::PreserveAll_DynamicFPRSVE;
       PreserveSRAFPRMask = x32::PreserveAll_SRAFPRSVEMask;
     }
+  }
+
+  if (!FPRs) {
+    DynamicFPRs = {};
   }
 
   // Fill the static registers.
