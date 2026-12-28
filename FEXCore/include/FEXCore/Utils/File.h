@@ -29,6 +29,8 @@ enum class FileModes : uint32_t {
   WRITE = (1U << 1),
   CREATE = (1U << 2),
   TRUNCATE = (1U << 3),
+  // With CREATE: nobody but the user can access the new file.
+  PRIVATE = (1U << 4),
 };
 
 enum class SeekOp {
@@ -53,7 +55,7 @@ public:
     : Seekable {Seekable} {
 #ifndef _WIN32
     auto Disp = TranslateModes(Modes);
-    Handle = open(Filepath, Disp, DEFAULT_USER_PERMS);
+    Handle = open(Filepath, Disp, (Modes & FileModes::PRIVATE) == FileModes::PRIVATE ? PRIVATE_USER_PERMS : DEFAULT_USER_PERMS);
     IsValidHandle = Handle != -1;
 #else
     auto Disp = TranslateModes(Modes);
@@ -348,6 +350,28 @@ public:
     return IsValidHandle;
   }
 
+#ifndef _WIN32
+  /**
+   * @brief Returns if this is a regular file that only User and root can write to.
+   */
+  static bool IsTrustedBy(const struct stat& Info, uid_t User) {
+    return S_ISREG(Info.st_mode) && (Info.st_uid == User || Info.st_uid == 0) && (Info.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+  }
+#endif
+
+  /**
+   * @brief Returns if no other user can change the contents, so that code in it can run. Always true on Windows, where new files get the
+   * access rights of their directory.
+   */
+  bool IsTrusted() const {
+#ifndef _WIN32
+    struct stat Info;
+    return IsValidHandle && fstat(Handle, &Info) == 0 && IsTrustedBy(Info, geteuid());
+#else
+    return IsValidHandle;
+#endif
+  }
+
   /**
    * @brief Flush the file contents to the output file backing.
    *
@@ -492,6 +516,7 @@ private:
   bool Locked = false;
 #ifndef _WIN32
   static constexpr int DEFAULT_USER_PERMS = S_IRWXU | S_IRWXG | S_IRWXO;
+  static constexpr int PRIVATE_USER_PERMS = S_IRUSR | S_IWUSR;
 
   static uint32_t TranslateModes(FileModes Modes) {
     const auto IsRead = (Modes & FileModes::READ) == FileModes::READ;
