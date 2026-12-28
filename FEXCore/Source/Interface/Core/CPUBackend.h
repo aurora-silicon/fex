@@ -20,6 +20,7 @@ $end_info$
 #include <atomic>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 namespace FEXCore::CPU {
@@ -137,6 +138,9 @@ namespace CPU {
       uint32_t NumberOfPinnedVectorRanges;
       uint32_t OffsetToPinnedVectorRanges;
     };
+    // The compiler leaves padding as it was in the buffer, but the same guest code has to give the same bytes: the caches are compared
+    // with new code to validate them.
+    static_assert(std::has_unique_object_representations_v<JITCodeTail>, "No padding without a name");
 
     // A range of host code that keeps the upper halves of some guest YMM registers in host registers. What the context has for
     // them is out of date in there, see AVXHighPromotion.
