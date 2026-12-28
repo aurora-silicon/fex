@@ -143,6 +143,9 @@ struct Process {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, EnableDiskCache ? "1" : "0");
+    if (EnableDiskCache) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, (Files.Dir / "diskcache").string() + "/");
+    }
     FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLECODECACHINGWIP, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_ENABLELAZYCODECACHINGWIP, EnableLazyCodeCache ? "1" : "0");
 
@@ -526,16 +529,20 @@ TEST_CASE("CodeCacheLoad - JIT restart retry discards stale relocations and shif
   constexpr uint8_t Block0[] {0xB8, 1, 0, 0, 0, 0xC3};
 
   // Block 1 starts with `rep stosb` (tbnz to a PendingOpStub at block end, +-32 KiB range) followed by
-  // 1800 `lea rax, [rip + 0]; add rcx, rax` pairs (> 32 KiB of host code), forcing an EnableFarARM64Jumps
+  // 1800 `lea rax, [rip + disp32]; add rcx, rax` pairs (> 32 KiB of host code), forcing an EnableFarARM64Jumps
   // longjmp restart after emitting 1800 RELOC_GUEST_RIP_MOVE entries on the first attempt.
+  // Stride displacements by 0x1001 so every target address differs by a multiple of 0x100B (never within
+  // +-4 KiB and never 4 KiB-aligned relative to any earlier target), preventing RIP-anchor reuse.
   constexpr size_t NumRIPMoves = 1800;
   std::vector<uint8_t> Block1;
   Block1.reserve(2 + NumRIPMoves * 10 + 1);
   Block1.push_back(0xF3); // rep
   Block1.push_back(0xAA); // stosb
   for (size_t i = 0; i < NumRIPMoves; ++i) {
-    // lea rax, [rip + 0]
-    Block1.insert(Block1.end(), {0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00});
+    const uint32_t Disp = static_cast<uint32_t>(i * 0x1001U);
+    // lea rax, [rip + disp32]
+    Block1.insert(Block1.end(), {0x48, 0x8D, 0x05, static_cast<uint8_t>(Disp & 0xFFU), static_cast<uint8_t>((Disp >> 8) & 0xFFU),
+                                 static_cast<uint8_t>((Disp >> 16) & 0xFFU), static_cast<uint8_t>((Disp >> 24) & 0xFFU)});
     // add rcx, rax
     Block1.insert(Block1.end(), {0x48, 0x01, 0xC1});
   }
