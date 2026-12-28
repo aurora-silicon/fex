@@ -2023,7 +2023,7 @@ void Arm64Emitter::PopDynamicRegs() {
   PopDynamicStackRegs(CanUseSVE256, GeneralFPRegisters, GeneralRegistersNotPreserved);
 }
 
-size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs) {
+size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs, bool FPCR) {
   const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
   const auto FPRRegSize = CanUseSVE256 ? 32 : 16;
 
@@ -2066,6 +2066,7 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
                             .GPRSpillMask = PreserveSRAMask,
                             .FPRSpillMask = PreserveSRAFPRMask,
                             .FPRs = FPRs,
+                            .FPCR = FPCR,
                           });
 
   if (SPOffset == 0) {
@@ -2125,7 +2126,7 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
   return SPOffset;
 }
 
-void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
+void Arm64Emitter::FillForPreserveAllABICall(bool FPRs, bool FPCR) {
   const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
 
   std::span<const ARMEmitter::Register> DynamicGPRs {};
@@ -2164,6 +2165,7 @@ void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
     .GPRFillMask = PreserveSRAMask,
     .FPRFillMask = PreserveSRAFPRMask,
     .FPRs = FPRs,
+    .FPCR = FPCR,
   });
 
   PopDynamicStackRegs(CanUseSVE256, DynamicFPRs, DynamicGPRs);

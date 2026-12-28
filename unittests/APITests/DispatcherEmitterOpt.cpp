@@ -260,13 +260,13 @@ public:
 
   std::span<const uint32_t> EmitSpillPreserveAll(bool FPRs) {
     SetCursorOffset(0);
-    SpillForPreserveAllABICall(FEXCore::CPU::TMP1, FPRs);
+    SpillForPreserveAllABICall(FEXCore::CPU::TMP1, FPRs, true);
     return EmittedWords();
   }
 
   std::span<const uint32_t> EmitFillPreserveAll(bool FPRs) {
     SetCursorOffset(0);
-    FillForPreserveAllABICall(FPRs);
+    FillForPreserveAllABICall(FPRs, true);
     return EmittedWords();
   }
 
