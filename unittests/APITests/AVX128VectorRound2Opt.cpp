@@ -82,7 +82,7 @@ struct JITEnv {
   static constexpr size_t StackBufSize = 4096 * 2;
   static constexpr size_t TotalRegionSize = CodeBufSize + DataBufSize + StackBufSize;
 
-  explicit JITEnv(const ModeSpec& Mode, bool EnableDisasm = false) {
+  explicit JITEnv(const ModeSpec& Mode, bool EnableDisasm = false, bool PreferZVAForVZero = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -108,7 +108,7 @@ struct JITEnv {
     CanExecute = (!Mode.EnableSVE256 || HostFeatures.SupportsSVE256()) &&
                  (!Mode.EnableFlagM || (HostFeatures.SupportsFlagM && HostFeatures.SupportsFlagM2)) &&
                  (!Mode.EnableDotProd || HostFeatures.SupportsDotProd) && (!Mode.EnableI8MM || HostFeatures.SupportsI8MM) &&
-                 (!Mode.EnableAFP || HostFeatures.SupportsAFP);
+                 (!Mode.EnableAFP || HostFeatures.SupportsAFP) && (!PreferZVAForVZero || HostFeatures.SupportsCLZERO);
 #endif
     HostFeatures.ProcessFeatures.SupportsAVX = true;
     if (Mode.EnableSVE256) {
@@ -126,6 +126,7 @@ struct JITEnv {
     HostFeatures.SupportsDotProd = Mode.EnableDotProd;
     HostFeatures.SupportsI8MM = Mode.EnableI8MM;
     HostFeatures.SupportsAFP = Mode.EnableAFP;
+    HostFeatures.PreferZVAForVZero = PreferZVAForVZero;
     UsesSVE256 = HostFeatures.SupportsSVE256();
 
     void* Ptr = ::mmap(nullptr, TotalRegionSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1633,6 +1634,19 @@ TEST_CASE("AVX128 Round-3 clean-zero VZEROUPPER/VZEROALL elision and dirty-write
       }
     }
   }
+
+#ifdef VIXL_DISASSEMBLER
+  // Verify the Ampere PreferZVAForVZero path also elides duplicate vzeroupper (4 dc zva clears, not 8).
+  {
+    JITEnv ZvaEnv(kModes[1], true, /*PreferZVAForVZero=*/true);
+    fextl::vector<uint8_t> Code;
+    AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper
+    AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper (elided)
+    AppendRet(Code);
+    ZvaEnv.CompileOnly(Code);
+    CHECK(CountContaining(ZvaEnv.Capture.Lines, "dc zva") == 4);
+  }
+#endif
 }
 
 TEST_CASE("AVX128 Round-3 VPGATHER all-zero mask and single-half zero mask fault-free paths", "[AVX128VectorRound2Opt]") {

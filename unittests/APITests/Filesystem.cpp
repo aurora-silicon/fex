@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <FEXHeaderUtils/Filesystem.h>
@@ -75,7 +76,20 @@ TEST_CASE("CreatePrivateDirectory") {
 
   SECTION("Special mode bits") {
     REQUIRE(mkdir(Path.c_str(), 0700) == 0);
-    REQUIRE(chmod(Path.c_str(), 02700) == 0);
+    // Restricted sandboxes (e.g. unprivileged user namespaces or syscall filters) may reject or strip
+    // setgid (02700); fall back to the sticky bit (01700), which exercises the same mode check.
+    auto TrySpecialMode = [&Path](mode_t Mode) {
+      if (chmod(Path.c_str(), Mode) != 0) {
+        REQUIRE((errno == EPERM || errno == EINVAL || errno == EOPNOTSUPP || errno == EACCES));
+        return false;
+      }
+      struct stat Stat {};
+      REQUIRE(lstat(Path.c_str(), &Stat) == 0);
+      return (Stat.st_mode & 07000) != 0;
+    };
+    if (!TrySpecialMode(02700) && !TrySpecialMode(01700)) {
+      SKIP("Environment does not permit special mode bits on directories");
+    }
     CHECK_FALSE(Create());
   }
 
