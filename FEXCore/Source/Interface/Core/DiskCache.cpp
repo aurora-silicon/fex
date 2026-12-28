@@ -743,6 +743,8 @@ namespace DiskCache {
       DB->StoreCacheBlob(MetadataKey, ~0, MetadataBlob, IndexEntry, {reinterpret_cast<uint8_t*>(&MetaDataHeader), sizeof(MetaDataHeader)});
     }
 
+    fextl::unique_ptr<IndexedDB> RetiredPreviousDB;
+    fextl::unique_ptr<IndexedDB> RetiredCurrentDB;
     if (RWCacheDB) {
       // CompileBlock holds this shared across Lookup, including reads after dropping shard lock.
       // Fork already takes it exclusively. Never retire an entry under either operation.
@@ -750,14 +752,14 @@ namespace DiskCache {
       AllShardsLock Guard(IndexShards);
       if (PreviousRWCacheDB) {
         RetireGeneration(PreviousRWCacheDB.get());
-        PreviousRWCacheDB.reset();
+        RetiredPreviousDB = std::move(PreviousRWCacheDB);
       }
       if (Generation == RWGeneration + 1) {
         PreviousRWCacheDB = std::move(RWCacheDB);
       } else {
         // Another process advanced by multiple generations.
         RetireGeneration(RWCacheDB.get());
-        RWCacheDB.reset();
+        RetiredCurrentDB = std::move(RWCacheDB);
       }
       RWCacheDB = std::move(DB);
       if (++DBGenerationEpoch == 0) {
@@ -770,6 +772,8 @@ namespace DiskCache {
         DBGenerationEpoch = 1;
       }
     }
+    RetiredPreviousDB.reset();
+    RetiredCurrentDB.reset();
     RWGeneration = Generation;
     CleanUpSteps = RWCacheDB->Size() / CleanUpStep();
     return true;

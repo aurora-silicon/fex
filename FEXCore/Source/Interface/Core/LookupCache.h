@@ -483,6 +483,13 @@ struct GuestToHostMap {
   // Where the function starts that a block belongs to, for blocks that a counted unit goes on to. Only a hint: if the code has changed
   // meanwhile, then the second step translates more than it needs to.
   fextl::robin_map<uint64_t, uint64_t> FunctionStarts;
+  std::atomic<bool> HasFunctionStarts {false};
+
+  void RecordFunctionStart(uint64_t Next, uint64_t Start, const LookupCacheWriteLockToken&) {
+    if (FunctionStarts.try_emplace(Next, Start).second && !HasFunctionStarts.load(std::memory_order_relaxed)) {
+      HasFunctionStarts.store(true, std::memory_order_release);
+    }
+  }
 
   uint64_t FunctionStartOf(uint64_t Address) const {
     const auto It = FunctionStarts.find(Address);
@@ -597,6 +604,9 @@ struct GuestToHostMap {
 
     if (!FunctionStarts.empty()) {
       FunctionStarts.erase(Address);
+      if (FunctionStarts.empty()) {
+        HasFunctionStarts.store(false, std::memory_order_release);
+      }
     }
 
     // Remove from BlockList
@@ -844,6 +854,9 @@ struct GuestToHostMap {
           if (It == EntryMap.end()) {
             if (IsLive && !FunctionStarts.empty()) {
               FunctionStarts.erase(TargetRIP);
+              if (FunctionStarts.empty()) {
+                HasFunctionStarts.store(false, std::memory_order_release);
+              }
             }
             return;
           }
@@ -1972,6 +1985,9 @@ public:
   // Where the function starts that has the code at Address. This is Address itself if that isn't known, or if there is code already that
   // starts there and doesn't count its entries.
   uint64_t FindFunctionStart(uint64_t Address) {
+    if (!Shared->HasFunctionStarts.load(std::memory_order_acquire)) {
+      return Address;
+    }
     auto lk = Shared->AcquireReadLock();
     const auto Start = Shared->FunctionStartOf(Address);
     if (Start == Address) {

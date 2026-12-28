@@ -548,6 +548,7 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   CarriedStorage.reset();
   BlockList.clear();
   FunctionStarts.clear();
+  HasFunctionStarts.store(false, std::memory_order_release);
   Blocks.clear();
   DropReusableBlocks(lk);
   ClearSMCVariantsLocked(lk);
@@ -1039,6 +1040,7 @@ GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockT
   // stubs stay graduated to LiteralLiveSMC/LiveSMCDisp without re-learning after each retirement.
   RetiredTables Tables {std::move(FunctionStarts), std::move(CarriedStorage), std::move(SMCVariants), std::move(SMCVariantCodePages)};
   FunctionStarts.clear();
+  HasFunctionStarts.store(false, std::memory_order_release);
   SMCVariants.clear();
   SMCVariantCodePages.clear();
   return Tables;
