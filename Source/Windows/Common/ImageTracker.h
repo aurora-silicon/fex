@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <map>
 #include <optional>
@@ -70,7 +72,20 @@ private:
     fextl::unique_ptr<FEXCore::MappedCodeCacheFile> CacheFile;
   };
 
+  struct alignas(64) HotCacheSlot {
+    std::atomic<uint64_t> Seq {0};
+    std::atomic<uint64_t> Gen {0};
+    std::atomic<uint64_t> BeginVA {0};
+    std::atomic<uint64_t> EndVA {0};
+    std::atomic<uint64_t> FileStartVA {0};
+    std::atomic<const FEXCore::ExecutableFileInfo*> FileInfo {nullptr};
+  };
+
+  static constexpr size_t HotCacheSize = 4;
+
   void LoadAOTImages(MappedImageInfo& Info);
+  void UpdateMappedBoundsLocked();
+  void PopulateHotCacheLocked(const MappedImageEntry& Entry, uint64_t CurGen);
 
   FEXCore::Context::Context& CTX;
 
@@ -78,6 +93,14 @@ private:
   fextl::unordered_map<fextl::string, FEX::VolatileMetadata::ExtendedVolatileMetadata> ExtendedMetaData;
 
   SharedMutex ImagesLock;
+  // Seqlock generation counter for lock-free LookupExecutableFileSection / HandleImageUnmap fast paths:
+  // even = stable, odd = map/unmap mutation in progress under exclusive ImagesLock.
+  std::atomic<uint64_t> MapGen {0};
+  std::atomic<uint64_t> MinBeginVA {std::numeric_limits<uint64_t>::max()};
+  std::atomic<uint64_t> MaxEndVA {0};
+  std::array<HotCacheSlot, HotCacheSize> HotCache {};
+  std::atomic<uint32_t> NextHotSlot {0};
+
   // Sorted strictly ascending by BeginVA; Info is heap-stable so ExecutableFileSectionInfo::FileInfo references remain valid.
   fextl::vector<MappedImageEntry> MappedImages;
   std::map<fextl::string, AOTImageInfo> AOTImages;

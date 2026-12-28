@@ -21,10 +21,10 @@ struct EmitterOps : Emitter {
 
 private:
   static bool IsADRRange(int64_t Imm) {
-    return Imm >= -1048576 && Imm <= 1048575;
+    return (static_cast<uint64_t>(Imm) + (1ULL << 20)) < (1ULL << 21);
   }
   static bool IsADRPRange(int64_t Imm) {
-    return Imm >= -4294967296 && Imm <= 4294963200;
+    return (static_cast<uint64_t>(Imm) + (1ULL << 32)) <= ((1ULL << 33) - 4096ULL);
   }
   static bool IsADRPAligned(int64_t Imm) {
     return (Imm & 0xFFF) == 0;
@@ -247,7 +247,7 @@ public:
   // Move wide immediate
   void movn(ARMEmitter::Size s, ARMEmitter::Register rd, uint32_t Imm, uint32_t Offset = 0) {
     LOGMAN_THROW_A_FMT((Imm & 0xFFFF0000U) == 0, "Upper bits of move wide not valid");
-    LOGMAN_THROW_A_FMT((Offset % 16) == 0, "Offset must be 16bit aligned");
+    LOGMAN_THROW_A_FMT((Offset & 15) == 0, "Offset must be 16bit aligned");
 
     constexpr uint32_t Op = 0b001'0010'100 << 21;
     DataProcessing_MoveWide(Op, s, rd, Imm, Offset >> 4);
@@ -264,14 +264,14 @@ public:
 
   void movz(ARMEmitter::Size s, ARMEmitter::Register rd, uint32_t Imm, uint32_t Offset = 0) {
     LOGMAN_THROW_A_FMT((Imm & 0xFFFF0000U) == 0, "Upper bits of move wide not valid");
-    LOGMAN_THROW_A_FMT((Offset % 16) == 0, "Offset must be 16bit aligned");
+    LOGMAN_THROW_A_FMT((Offset & 15) == 0, "Offset must be 16bit aligned");
 
     constexpr uint32_t Op = 0b101'0010'100 << 21;
     DataProcessing_MoveWide(Op, s, rd, Imm, Offset >> 4);
   }
   void movk(ARMEmitter::Size s, ARMEmitter::Register rd, uint32_t Imm, uint32_t Offset = 0) {
     LOGMAN_THROW_A_FMT((Imm & 0xFFFF0000U) == 0, "Upper bits of move wide not valid");
-    LOGMAN_THROW_A_FMT((Offset % 16) == 0, "Offset must be 16bit aligned");
+    LOGMAN_THROW_A_FMT((Offset & 15) == 0, "Offset must be 16bit aligned");
 
     constexpr uint32_t Op = 0b111'0010'100 << 21;
     DataProcessing_MoveWide(Op, s, rd, Imm, Offset >> 4);
@@ -332,7 +332,7 @@ public:
 
   void ubfm(ARMEmitter::Size s, ARMEmitter::Register rd, ARMEmitter::Register rn, uint32_t immr, uint32_t imms) {
     constexpr uint32_t Op = 0b0101'0011'00 << 22;
-    DataProcessing_Logical_Imm(Op, s, rd, rn, s == ARMEmitter::Size::i64Bit, immr, imms);
+    DataProcessing_Bitfield(Op, s, rd, rn, immr, imms);
   }
 
   void ubfiz(ARMEmitter::Size s, Register rd, Register rn, uint32_t lsb, uint32_t width) {
@@ -913,11 +913,11 @@ private:
 
   void sbfm(ARMEmitter::Size s, ARMEmitter::Register rd, ARMEmitter::Register rn, uint32_t immr, uint32_t imms) {
     constexpr uint32_t Op = 0b0001'0011'00 << 22;
-    DataProcessing_Logical_Imm(Op, s, rd, rn, s == ARMEmitter::Size::i64Bit, immr, imms);
+    DataProcessing_Bitfield(Op, s, rd, rn, immr, imms);
   }
   void bfm(ARMEmitter::Size s, ARMEmitter::Register rd, ARMEmitter::Register rn, uint32_t immr, uint32_t imms) {
     constexpr uint32_t Op = 0b0011'0011'00 << 22;
-    DataProcessing_Logical_Imm(Op, s, rd, rn, s == ARMEmitter::Size::i64Bit, immr, imms);
+    DataProcessing_Bitfield(Op, s, rd, rn, immr, imms);
   }
   // 4.1.64 - Data processing - Immediate
   void DataProcessing_PCRel_Imm(uint32_t Op, ARMEmitter::Register rd, uint32_t Imm) {
@@ -934,21 +934,18 @@ private:
   }
 
   void DataProcessing_AddSub_Imm(uint32_t Op, ARMEmitter::Size s, ARMEmitter::Register rd, ARMEmitter::Register rn, uint32_t Imm, bool LSL12) {
-    bool TooLarge = (Imm & ~0b1111'1111'1111U) != 0;
-    if (TooLarge && !LSL12 && ((Imm >> 12) & ~0b1111'1111'1111U) == 0) {
-      // We can convert an immediate
-      TooLarge = false;
+    if ((Imm & ~0xFFFU) != 0) [[unlikely]] {
+      LOGMAN_THROW_A_FMT(!LSL12 && ((Imm >> 12) & ~0xFFFU) == 0, "Imm amount too large: 0x{:x}", Imm);
       LSL12 = true;
       Imm >>= 12;
     }
-    LOGMAN_THROW_A_FMT(TooLarge == false, "Imm amount too large: 0x{:x}", Imm);
 
     const uint32_t SF = s == ARMEmitter::Size::i64Bit ? (1U << 31) : 0;
 
     uint32_t Instr = Op;
 
     Instr |= SF;
-    Instr |= LSL12 << 22;
+    Instr |= static_cast<uint32_t>(LSL12) << 22;
     Instr |= Imm << 10;
     Instr |= Encode_rn(rn);
     Instr |= Encode_rd(rd);
@@ -1002,6 +999,20 @@ private:
     dc32(Instr);
   }
 
+  // Bitfield (SF == N)
+  void DataProcessing_Bitfield(uint32_t Op, ARMEmitter::Size s, ARMEmitter::Register rd, ARMEmitter::Register rn, uint32_t immr,
+                               uint32_t imms) {
+    const uint32_t SF_N = s == ARMEmitter::Size::i64Bit ? ((1U << 31) | (1U << 22)) : 0;
+
+    uint32_t Instr = Op | SF_N;
+    Instr |= immr << 16;
+    Instr |= imms << 10;
+    Instr |= Encode_rn(rn);
+    Instr |= Encode_rd(rd);
+
+    dc32(Instr);
+  }
+
   void xbfiz_helper(bool is_signed, ARMEmitter::Size s, Register rd, Register rn, uint32_t lsb, uint32_t width) {
     const auto lsb_p_width = lsb + width;
     const auto reg_size_bits = RegSizeInBits(s);
@@ -1021,16 +1032,12 @@ private:
 
   void DataProcessing_Extract(uint32_t Op, ARMEmitter::Size s, ARMEmitter::Register rd, ARMEmitter::Register rn, ARMEmitter::Register rm,
                               uint32_t Imm) {
-    const uint32_t SF = s == ARMEmitter::Size::i64Bit ? (1U << 31) : 0;
-
     // Current ARMv8 spec hardcodes SF == N for this class of instructions.
-    // Anythign else is undefined behaviour.
-    const uint32_t N = s == ARMEmitter::Size::i64Bit ? (1U << 22) : 0;
+    // Anything else is undefined behaviour.
+    const uint32_t SF_N = s == ARMEmitter::Size::i64Bit ? ((1U << 31) | (1U << 22)) : 0;
 
-    uint32_t Instr = Op;
+    uint32_t Instr = Op | SF_N;
 
-    Instr |= SF;
-    Instr |= N;
     Instr |= Encode_rm(rm);
     Instr |= Imm << 10;
     Instr |= Encode_rn(rn);

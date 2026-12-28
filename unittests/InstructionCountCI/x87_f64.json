@@ -421,7 +421,7 @@
       ]
     },
     "fcom st0, st0": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "0xd8 11b 0xd0 /2"
       ],
@@ -432,12 +432,11 @@
         "mrs x20, nzcv",
         "fcmp d2, d2",
         "cset x21, vs",
-        "cset x22, lt",
-        "csinc w23, w21, wzr, ne",
+        "mov w22, #0x1",
         "msr nzcv, x20",
-        "strh w22, [x28, #1048]",
+        "strh w21, [x28, #1048]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]"
+        "strb w22, [x28, #1054]"
       ]
     },
     "fcom st0, st1": {
@@ -609,7 +608,7 @@
       ]
     },
     "fcomp st0, st0": {
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "0xd8 11b 0xd8 /3"
       ],
@@ -620,12 +619,11 @@
         "mrs x21, nzcv",
         "fcmp d2, d2",
         "cset x22, vs",
-        "cset x23, lt",
-        "csinc w24, w22, wzr, ne",
+        "mov w23, #0x1",
         "msr nzcv, x21",
-        "strh w23, [x28, #1048]",
+        "strh w22, [x28, #1048]",
         "strb w22, [x28, #1050]",
-        "strb w24, [x28, #1054]",
+        "strb w23, [x28, #1054]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",
@@ -2232,7 +2230,7 @@
       ]
     },
     "fxtract": {
-      "ExpectedInstructionCount": 33,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xd9 11b 0xf4 /6"
       ],
@@ -2245,26 +2243,24 @@
         "add v5.2d, v4.2d, v4.2d",
         "orr v5.8b, v5.8b, v4.8b",
         "fneg v6.2d, v5.2d",
-        "ushr v7.2d, v3.2d, #52",
-        "ushr v8.2d, v4.2d, #52",
-        "sub v7.2d, v7.2d, v8.2d",
+        "sub v7.2d, v3.2d, v4.2d",
+        "sshr v7.2d, v7.2d, #52",
         "scvtf d7, d7",
-        "bic v8.8b, v2.8b, v5.8b",
-        "orr v4.8b, v8.8b, v4.8b",
+        "bif v4.8b, v2.8b, v5.8b",
         "cmeq d8, d3, #0",
         "cmgt d9, d5, d3",
-        "bic v9.8b, v9.8b, v8.8b",
+        "bic v10.8b, v9.8b, v8.8b",
         "cmgt d3, d3, d5",
-        "bif v4.8b, v2.8b, v9.8b",
+        "bsl v10.8b, v4.8b, v2.8b",
+        "bsl v8.8b, v6.8b, v7.8b",
         "bsl v3.8b, v2.8b, v5.8b",
-        "bsl v9.8b, v7.8b, v3.8b",
-        "bsl v8.8b, v6.8b, v9.8b",
+        "bsl v9.8b, v8.8b, v3.8b",
         "add w20, w20, #0x7 (7)",
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
         "add x22, x28, x20, lsl #4",
-        "str d4, [x22, #1056]",
-        "str d8, [x21, #1056]",
+        "str d10, [x22, #1056]",
+        "str d9, [x21, #1056]",
         "ldrb w21, [x28, #1202]",
         "mov w22, #0x303",
         "lsl w20, w22, w20",
@@ -5935,7 +5931,7 @@
       ]
     },
     "fucom st0": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "0xdd 11b 0xe0 /4"
       ],
@@ -5946,12 +5942,11 @@
         "mrs x20, nzcv",
         "fcmp d2, d2",
         "cset x21, vs",
-        "cset x22, lt",
-        "csinc w23, w21, wzr, ne",
+        "mov w22, #0x1",
         "msr nzcv, x20",
-        "strh w22, [x28, #1048]",
+        "strh w21, [x28, #1048]",
         "strb w21, [x28, #1050]",
-        "strb w23, [x28, #1054]"
+        "strb w22, [x28, #1054]"
       ]
     },
     "fucom st1": {
@@ -6123,7 +6118,7 @@
       ]
     },
     "fucomp st0": {
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "0xdd 11b 0xe8 /5"
       ],
@@ -6134,12 +6129,11 @@
         "mrs x21, nzcv",
         "fcmp d2, d2",
         "cset x22, vs",
-        "cset x23, lt",
-        "csinc w24, w22, wzr, ne",
+        "mov w23, #0x1",
         "msr nzcv, x21",
-        "strh w23, [x28, #1048]",
+        "strh w22, [x28, #1048]",
         "strb w22, [x28, #1050]",
-        "strb w24, [x28, #1054]",
+        "strb w23, [x28, #1054]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
         "strb w21, [x28, #1051]",

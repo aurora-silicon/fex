@@ -3,8 +3,11 @@
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/IR/IREmitter.h"
 
+#include <CodeEmitter/Emitter.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
@@ -12,6 +15,7 @@
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
@@ -20,8 +24,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -1043,4 +1049,468 @@ TEST_CASE("X87CompareOpt - Execution: FXAM all classes (64-bit & 80-bit) and SSE
     }
   }
 }
+
+TEST_CASE("X87F64 R5 - Execution: self-compare FCOM/FCOMP/FUCOM/FUCOMP st0, st0 and FXTRACT bit-exactness") {
+  for (bool EnableFlagM : ExecutableFlagMModes()) {
+    for (bool EnableAPFLG : ExecutableAPFLGModes()) {
+      if (EnableAPFLG && !EnableFlagM) {
+        continue;
+      }
+      DYNAMIC_SECTION("FlagM=" << EnableFlagM << " APFLG=" << EnableAPFLG) {
+        X87ExecEnv Env(/*ReducedPrecision=*/true, EnableFlagM, EnableAPFLG);
+        auto& State = Env.Thread->CurrentFrame->State;
+
+        const uint64_t FcomSelfRIP = Env.EmitSlot(0, {0xD8, 0xD0, 0xC3});   // fcom st0, st0; ret
+        const uint64_t FcompSelfRIP = Env.EmitSlot(1, {0xD8, 0xD8, 0xC3});  // fcomp st0, st0; ret
+        const uint64_t FucomSelfRIP = Env.EmitSlot(2, {0xDD, 0xE0, 0xC3});  // fucom st0; ret
+        const uint64_t FucompSelfRIP = Env.EmitSlot(3, {0xDD, 0xE8, 0xC3}); // fucomp st0; ret
+        const uint64_t FxtractRIP = Env.EmitSlot(4, {0xD9, 0xF4, 0xC3});    // fxtract; ret
+
+        struct SelfCmpCase {
+          const char* Name;
+          uint64_t Bits;
+          bool IsNaN;
+        };
+        const std::array<SelfCmpCase, 9> SelfCases {{
+          {"pos_zero", kPosZeroBits, false},
+          {"neg_zero", kNegZeroBits, false},
+          {"normal_pos", std::bit_cast<uint64_t>(3.141592653589793), false},
+          {"normal_neg", std::bit_cast<uint64_t>(-42.5), false},
+          {"subnormal", 0x0000'0000'0000'0001ULL, false},
+          {"pos_inf", kPosInfBits, false},
+          {"neg_inf", kNegInfBits, false},
+          {"qnan", kQNaNBits, true},
+          {"snan", kSNaNBits, true},
+        }};
+
+        struct SelfOpDesc {
+          const char* Name;
+          uint64_t RIP;
+          bool Pop;
+        };
+        const std::array<SelfOpDesc, 4> SelfOps {{
+          {"fcom st0, st0", FcomSelfRIP, false},
+          {"fcomp st0, st0", FcompSelfRIP, true},
+          {"fucom st0", FucomSelfRIP, false},
+          {"fucomp st0", FucompSelfRIP, true},
+        }};
+
+        for (const auto& Op : SelfOps) {
+          for (size_t i = 0; i < SelfCases.size(); ++i) {
+            const auto& C = SelfCases[i];
+            const uint8_t Top = static_cast<uint8_t>((3 + i) & 7U);
+            Env.ResetX87State(Top, 0xFFU);
+            Env.SetSTFromDoubleBits(Top, 0, C.Bits);
+            Env.Run(Op.RIP, kArithFlagsMask);
+
+            INFO(Op.Name << " " << C.Name);
+            const uint8_t ExpUnord = C.IsNaN ? 1U : 0U;
+            CHECK(State.flags[FEXCore::X86State::X87FLAG_C0_LOC] == ExpUnord);
+            CHECK(State.flags[FEXCore::X86State::X87FLAG_C1_LOC] == 0U);
+            CHECK(State.flags[FEXCore::X86State::X87FLAG_C2_LOC] == ExpUnord);
+            CHECK(State.flags[FEXCore::X86State::X87FLAG_C3_LOC] == 1U);
+            CHECK((Env.CTX->ReconstructCompactedEFLAGS(Env.Thread, 0, nullptr, 0) & kArithFlagsMask) == kArithFlagsMask);
+            CHECK(State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] == ((Top + (Op.Pop ? 1U : 0U)) & 7U));
+            const uint8_t ExpFTW = Op.Pop ? static_cast<uint8_t>(0xFFU & ~(1U << Top)) : 0xFFU;
+            CHECK(State.AbridgedFTW == ExpFTW);
+          }
+        }
+
+        // FXTRACT bit-exactness across zeros, infinities, NaNs, normals, powers of 2, subnormals, extremes.
+        struct FxtractCase {
+          const char* Name;
+          uint64_t InBits;
+          uint64_t ExpExpBits;
+          uint64_t ExpSigBits;
+        };
+        const std::array<FxtractCase, 16> FxCases {{
+          {"pos_zero", kPosZeroBits, kNegInfBits, kPosZeroBits},
+          {"neg_zero", kNegZeroBits, kNegInfBits, kNegZeroBits},
+          {"pos_inf", kPosInfBits, kPosInfBits, kPosInfBits},
+          {"neg_inf", kNegInfBits, kPosInfBits, kNegInfBits},
+          {"pos_qnan", kQNaNBits, kQNaNBits, kQNaNBits},
+          {"neg_qnan", kNegQNaNBits, kNegQNaNBits, kNegQNaNBits},
+          {"pos_snan", kSNaNBits, kSNaNBits, kSNaNBits},
+          {"neg_snan", kNegSNaNBits, kNegSNaNBits, kNegSNaNBits},
+          {"one", std::bit_cast<uint64_t>(1.0), std::bit_cast<uint64_t>(0.0), std::bit_cast<uint64_t>(1.0)},
+          {"neg_one", std::bit_cast<uint64_t>(-1.0), std::bit_cast<uint64_t>(0.0), std::bit_cast<uint64_t>(-1.0)},
+          {"six_point_five", std::bit_cast<uint64_t>(6.5), std::bit_cast<uint64_t>(2.0), std::bit_cast<uint64_t>(1.625)},
+          {"neg_quarter", std::bit_cast<uint64_t>(-0.375), std::bit_cast<uint64_t>(-2.0), std::bit_cast<uint64_t>(-1.5)},
+          {"dbl_min", 0x0010'0000'0000'0000ULL, std::bit_cast<uint64_t>(-1022.0), std::bit_cast<uint64_t>(1.0)},
+          {"dbl_max", 0x7FEF'FFFF'FFFF'FFFFULL, std::bit_cast<uint64_t>(1023.0), 0x3FFF'FFFF'FFFF'FFFFULL},
+          {"min_subnormal", 0x0000'0000'0000'0001ULL, std::bit_cast<uint64_t>(-1023.0), 0x3FF0'0000'0000'0001ULL},
+          {"max_neg_subnormal", 0x800F'FFFF'FFFF'FFFFULL, std::bit_cast<uint64_t>(-1023.0), 0xBFFF'FFFF'FFFF'FFFFULL},
+        }};
+
+        for (size_t i = 0; i < FxCases.size(); ++i) {
+          const auto& C = FxCases[i];
+          const uint8_t Top = static_cast<uint8_t>((4 + i) & 7U);
+          Env.ResetX87State(Top, static_cast<uint8_t>(1U << Top));
+          Env.SetSTFromDoubleBits(Top, 0, C.InBits);
+          Env.Run(FxtractRIP, kArithFlagsMask);
+
+          const uint8_t NewTop = static_cast<uint8_t>((Top - 1U) & 7U);
+          INFO("fxtract " << C.Name);
+          CHECK(State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] == NewTop);
+          CHECK(State.mm[NewTop][0] == C.ExpSigBits);
+          CHECK(State.mm[Top][0] == C.ExpExpBits);
+          CHECK((Env.CTX->ReconstructCompactedEFLAGS(Env.Thread, 0, nullptr, 0) & kArithFlagsMask) == kArithFlagsMask);
+        }
+      }
+    }
+  }
+}
 #endif
+
+TEST_CASE("X87F64 R5 - ARM64 disassembly: repeated fld1, self-compare FCOM/FCOMP, FXTRACT sshr+bsl") {
+  RequireDisassembly();
+
+  DisasmCompileEnv Env(/*ReducedPrecision=*/true, /*EnableFlagM=*/true, /*EnableFlagM2=*/true);
+
+  SECTION("Repeated fld1 in one block fuses every push to fmov d, #1.0 with zero GPR literal builds") {
+    // fld1; fld1; faddp st1, st0; ud2
+    const auto Lines = Env.CompileBytes({0xD9, 0xE8, 0xD9, 0xE8, 0xDE, 0xC1, 0x0F, 0x0B});
+    CHECK(CountContaining(Lines, "fmov d") == 2);
+    CHECK(CountContaining(Lines, "#0x70 (1.0000)") == 2);
+    // Zero GPR->FPR fmov (no GPR 0x3ff0... build + fmov d, x).
+    const size_t GprToFprFmov = static_cast<size_t>(std::ranges::count_if(
+      Lines, [](const auto& Line) { return Line.find("fmov d") != fextl::string::npos && Line.find(", x") != fextl::string::npos; }));
+    CHECK(GprToFprFmov == 0);
+  }
+
+  SECTION("Repeated fldpi separated by >64 IR ops reuses FPR materialization") {
+    // fldpi; 20x (fld1; faddp st1, st0); fldpi; faddp st1, st0; ud2
+    fextl::vector<uint8_t> Code {0xD9, 0xEB}; // fldpi
+    for (int i = 0; i < 20; ++i) {
+      Code.push_back(0xD9);
+      Code.push_back(0xE8); // fld1
+      Code.push_back(0xDE);
+      Code.push_back(0xC1); // faddp st1, st0
+    }
+    Code.push_back(0xD9);
+    Code.push_back(0xEB); // fldpi
+    Code.push_back(0xDE);
+    Code.push_back(0xC1); // faddp st1, st0
+    Code.push_back(0x0F);
+    Code.push_back(0x0B); // ud2
+
+    REQUIRE(Code.size() <= DisasmCompileEnv::CodeBufSize);
+    {
+      auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      Env.CTX->InvalidateCodeBuffersCodeRange(reinterpret_cast<uint64_t>(Env.CodeBuf), DisasmCompileEnv::CodeBufSize);
+      Env.CTX->InvalidateThreadCachedCodeRange(Env.Thread, reinterpret_cast<uint64_t>(Env.CodeBuf), DisasmCompileEnv::CodeBufSize);
+    }
+    std::memcpy(Env.CodeBuf, Code.data(), Code.size());
+    Env.Capture.Compile(*Env.CTX, Env.Thread, reinterpret_cast<uint64_t>(Env.CodeBuf));
+    // All 20 fld1 ops fuse directly to fmov d, #1.0, and the second fldpi reuses the single GPR->FPR materialization of pi.
+    CHECK(CountContaining(Env.Capture.Lines, "#0x70 (1.0000)") == 20);
+    CHECK(CountContaining(Env.Capture.Lines, "fmov d2, x") + CountContaining(Env.Capture.Lines, "fmov d3, x") +
+            CountContaining(Env.Capture.Lines, "fmov d4, x") ==
+          1);
+    CHECK(CountContaining(Env.Capture.Lines, "movk x20, #0x4009, lsl #48") == 1);
+  }
+
+  SECTION("Self-compare fcom/fcomp st0, st0 eliminates cset lt and csinc ne") {
+    // fcom st0, st0; ud2
+    const auto FcomSelf = Env.CompileBytes({0xD8, 0xD0, 0x0F, 0x0B});
+    CHECK(CountContaining(FcomSelf, ", vs") == 1);
+    CHECK(CountContaining(FcomSelf, ", lt") == 0);
+    CHECK(CountContaining(FcomSelf, "csinc ") == 0);
+
+    // fcomp st0, st0; ud2
+    const auto FcompSelf = Env.CompileBytes({0xD8, 0xD8, 0x0F, 0x0B});
+    CHECK(CountContaining(FcompSelf, ", vs") == 1);
+    CHECK(CountContaining(FcompSelf, ", lt") == 0);
+    CHECK(CountContaining(FcompSelf, "csinc ") == 0);
+  }
+
+  SECTION("FXTRACT uses sshr (Abs - One) >> 52, in-place bif for SigNZ, and zero ushr bias shifts") {
+    // fxtract; ud2
+    const auto FxLines = Env.CompileBytes({0xD9, 0xF4, 0x0F, 0x0B});
+    CHECK(CountContaining(FxLines, "sshr ") == 1);
+    CHECK(CountContaining(FxLines, "ushr ") == 0);
+    CHECK(CountContaining(FxLines, "bif ") == 1);
+    CHECK(CountContaining(FxLines, "bsl ") == 4);
+  }
+}
+
+TEST_CASE("SuspendAnalysis R5 - 1-block self-loops, duplicate condjump targets, and epoch-reused call cycles") {
+  using namespace FEXCore::IR;
+  using FEXCore::CPU::AnalyzeMultiblockSuspend;
+  using FEXCore::CPU::MultiblockSuspendAnalysis;
+
+  FEXCore::Utils::PooledAllocatorMalloc Alloc;
+  IREmitter Emit(Alloc, false);
+  fextl::vector<uint32_t> BlockOrder;
+  MultiblockSuspendAnalysis Out;
+
+  auto MakeBlocks = [&](uint64_t Entry, std::initializer_list<std::pair<bool, uint64_t>> Specs) {
+    Emit.ReownOrClaimBuffer();
+    auto Header = Emit._IRHeader(Emit.Invalid(), Entry, 0, static_cast<uint32_t>(Specs.size()) * 2, 0, 0);
+    fextl::vector<Ref> Blocks;
+    Ref Prev {};
+    uint32_t ID = 0;
+    for (const auto& [IsEntry, GuestOff] : Specs) {
+      auto B = Emit.CreateCodeNode(IsEntry, GuestOff);
+      B.first->ID = ID++;
+      if (Prev) {
+        Emit.LinkCodeBlocks(Prev, B);
+      }
+      Prev = B;
+      Blocks.push_back(B);
+    }
+    if (!Blocks.empty()) {
+      Header.first->Blocks = Emit.WrapNode(Blocks[0]);
+    }
+    return Blocks;
+  };
+
+  auto NoNativeEC = [](uint64_t) {
+    return false;
+  };
+
+  SECTION("Single-block self-loop via OP_JUMP sets back-edge and call-loop flags cleanly") {
+    auto Blocks = MakeBlocks(0x10000, {{true, 0}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    Emit._Jump(Blocks[0]);
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, NoNativeEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    REQUIRE(Out.IsBackEdgeTarget.size() == 1);
+    CHECK(Out.IsBackEdgeTarget[0] == 1);
+    CHECK(Out.IsCallLoopBackEdgeTarget[0] == 0);
+    CHECK(BlockOrder == fextl::vector<uint32_t> {0});
+    Emit.DelayedDisownBuffer();
+  }
+
+  SECTION("Single-block self-loop with inlined call via OP_CONDJUMP marks IsCallLoopBackEdgeTarget") {
+    auto Blocks = MakeBlocks(0x20000, {{true, 0}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    auto Cond = Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Emit._CondJump(Cond, Emit._InlineConstant(0), Blocks[0], Blocks[0], CondClass::NEQ, OpSize::i64Bit);
+    Emit.GetOpHeader(Emit.WrapNode(Blocks[0]))->CW<IROp_CodeBlock>()->HasInlinedCall = true;
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x20000, false, false, false, NoNativeEC, BlockOrder, Out);
+    CHECK_FALSE(Out.IsPureLeafRetDAG);
+    REQUIRE(Out.IsBackEdgeTarget.size() == 1);
+    CHECK(Out.IsBackEdgeTarget[0] == 1);
+    CHECK(Out.IsCallLoopBackEdgeTarget[0] == 1);
+    Emit.DelayedDisownBuffer();
+  }
+
+  SECTION("Single-block pure indirect return is a leaf RET DAG") {
+    auto Blocks = MakeBlocks(0x30000, {{true, 0}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    auto RetTarget = Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Emit._ExitFunction(OpSize::i64Bit, RetTarget, BranchHint::Return, Emit.Invalid(), Emit.Invalid());
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x30000, false, false, false, NoNativeEC, BlockOrder, Out);
+    CHECK(Out.IsPureLeafRetDAG);
+    CHECK(Out.IsBackEdgeTarget[0] == 0);
+    CHECK(Out.IsCallLoopBackEdgeTarget[0] == 0);
+    Emit.DelayedDisownBuffer();
+  }
+
+  SECTION("Multi-block CondJump with duplicate targets deduplicates edge and preserves DAG classification") {
+    // B0 -> CondJump(B1, B1), B1 -> Return
+    auto Blocks = MakeBlocks(0x40000, {{true, 0}, {false, 0x10}});
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    auto Cond = Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Emit._CondJump(Cond, Emit._InlineConstant(0), Blocks[1], Blocks[1], CondClass::NEQ, OpSize::i64Bit);
+    Emit.SetCurrentCodeBlock(Blocks[1]);
+    auto RetTarget = Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Emit._ExitFunction(OpSize::i64Bit, RetTarget, BranchHint::Return, Emit.Invalid(), Emit.Invalid());
+    auto IR = Emit.ViewIR();
+
+    AnalyzeMultiblockSuspend(&IR, 0x40000, false, false, false, NoNativeEC, BlockOrder, Out);
+    CHECK(Out.IsPureLeafRetDAG);
+    CHECK(Out.IsBackEdgeTarget == fextl::vector<uint8_t> {0, 0});
+    Emit.DelayedDisownBuffer();
+  }
+
+  SECTION("Multi-block self-loop short-circuits acyclicity and repeated analyses reuse VisitEpoch without stale state") {
+    // Run 1: B0 -> B1 (call + self-loop back to B1) + exit B2 -> Return.
+    for (int Round = 0; Round < 4; ++Round) {
+      const bool WithCall = (Round % 2) == 0;
+      auto Blocks = MakeBlocks(0x50000 + Round * 0x1000, {{true, 0}, {false, 0x10}, {false, 0x20}});
+      Emit.SetCurrentCodeBlock(Blocks[0]);
+      Emit._Jump(Blocks[1]);
+      Emit.SetCurrentCodeBlock(Blocks[1]);
+      auto Cond = Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Emit._CondJump(Cond, Emit._InlineConstant(0), Blocks[1], Blocks[2], CondClass::NEQ, OpSize::i64Bit);
+      Emit.GetOpHeader(Emit.WrapNode(Blocks[1]))->CW<IROp_CodeBlock>()->HasInlinedCall = WithCall;
+      Emit.SetCurrentCodeBlock(Blocks[2]);
+      auto RetTarget = Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Emit._ExitFunction(OpSize::i64Bit, RetTarget, BranchHint::Return, Emit.Invalid(), Emit.Invalid());
+      auto IR = Emit.ViewIR();
+
+      AnalyzeMultiblockSuspend(&IR, 0x50000 + Round * 0x1000, false, false, false, NoNativeEC, BlockOrder, Out);
+      CHECK_FALSE(Out.IsPureLeafRetDAG);
+      CHECK(Out.IsBackEdgeTarget == fextl::vector<uint8_t> {0, 1, 0});
+      CHECK(Out.IsCallLoopBackEdgeTarget == fextl::vector<uint8_t> {0, static_cast<uint8_t>(WithCall ? 1 : 0), 0});
+      Emit.DelayedDisownBuffer();
+    }
+  }
+}
+
+TEST_CASE("CodeEmitter R5 - Bit-exact encodings for Buffer::Align, ALUOps, LoadstoreOps, and ASIMDOps") {
+  alignas(64) std::array<uint8_t, 512> Storage {};
+  ARMEmitter::Emitter Emit(Storage.data(), Storage.size());
+
+  auto EmitSingle = [&](auto&& Fn) -> uint32_t {
+    Emit.SetBuffer(Storage.data(), Storage.size());
+    Fn();
+    REQUIRE(Emit.GetCursorOffset() == 4);
+    uint32_t Word {};
+    std::memcpy(&Word, Storage.data(), sizeof(Word));
+    return Word;
+  };
+
+  SECTION("Buffer::Align zero-pads small aligned gaps and large/odd gaps accurately") {
+    std::memset(Storage.data(), 0xAA, Storage.size());
+    Emit.SetBuffer(Storage.data(), Storage.size());
+    Emit.dc32(0x11223344U);
+    Emit.Align(16);
+    CHECK(Emit.GetCursorOffset() == 16);
+    for (size_t i = 4; i < 16; ++i) {
+      CHECK(Storage[i] == 0);
+    }
+    // Already aligned is a no-op.
+    Emit.Align(16);
+    CHECK(Emit.GetCursorOffset() == 16);
+    // Non-multiple-of-4 pad and >16 pad fall back cleanly.
+    Emit.dc8(0x55);
+    Emit.Align(8);
+    CHECK(Emit.GetCursorOffset() == 24);
+    for (size_t i = 17; i < 24; ++i) {
+      CHECK(Storage[i] == 0);
+    }
+    Emit.dc32(0x66778899U);
+    Emit.Align(64);
+    CHECK(Emit.GetCursorOffset() == 64);
+    for (size_t i = 28; i < 64; ++i) {
+      CHECK(Storage[i] == 0);
+    }
+  }
+
+  SECTION("ASIMD movi 64-bit SWAR encoding matches exact bit-by-bit reference across all 256 byte masks") {
+    for (uint32_t Mask = 0; Mask < 256; ++Mask) {
+      uint64_t Imm = 0;
+      for (uint32_t b = 0; b < 8; ++b) {
+        if ((Mask >> b) & 1U) {
+          Imm |= 0xFFULL << (b * 8);
+        }
+      }
+      const uint32_t ExpectedQ = (1U << 30) | (0b0010'1111'0000'0000'1110'01 << 10) | ((Mask & 0xE0U) << 11) | ((Mask & 0x1FU) << 5) | 3U;
+      const uint32_t ExpectedD = (0U << 30) | (0b0010'1111'0000'0000'1110'01 << 10) | ((Mask & 0xE0U) << 11) | ((Mask & 0x1FU) << 5) | 5U;
+
+      const uint32_t ActualQ = EmitSingle([&] { Emit.movi(ARMEmitter::SubRegSize::i64Bit, ARMEmitter::VReg::v3.Q(), Imm); });
+      const uint32_t ActualD = EmitSingle([&] { Emit.movi(ARMEmitter::SubRegSize::i64Bit, ARMEmitter::VReg::v5.D(), Imm); });
+      CHECK(ActualQ == ExpectedQ);
+      CHECK(ActualD == ExpectedD);
+    }
+  }
+
+  SECTION("ASIMDShiftByImm unified immhb matches ARM64 spec encodings for sshr/ushr/shl/scvtf/fcvtzs") {
+    // sshr v2.2d, v3.2d, #52 -> Q=1, U=0, immhb = 128 - 52 = 76 = 0b1001100
+    const uint32_t SshrQ =
+      EmitSingle([&] { Emit.sshr(ARMEmitter::SubRegSize::i64Bit, ARMEmitter::VReg::v2.Q(), ARMEmitter::VReg::v3.Q(), 52); });
+    CHECK(SshrQ == ((1U << 30) | (0b0000'1111'0U << 23) | (76U << 16) | (0b000001U << 10) | (3U << 5) | 2U));
+
+    // sshr v2.2s, v3.2s, #17 -> Q=0, U=0, immhb = 64 - 17 = 47 = 0b0101111
+    const uint32_t SshrD =
+      EmitSingle([&] { Emit.sshr(ARMEmitter::SubRegSize::i32Bit, ARMEmitter::VReg::v2.D(), ARMEmitter::VReg::v3.D(), 17); });
+    CHECK(SshrD == ((0b0000'1111'0U << 23) | (47U << 16) | (0b000001U << 10) | (3U << 5) | 2U));
+
+    // ushr v4.4s, v5.4s, #17 -> Q=1, U=1, immhb = 64 - 17 = 47 = 0b0101111
+    const uint32_t UshrQ =
+      EmitSingle([&] { Emit.ushr(ARMEmitter::SubRegSize::i32Bit, ARMEmitter::VReg::v4.Q(), ARMEmitter::VReg::v5.Q(), 17); });
+    CHECK(UshrQ == ((1U << 30) | (0b0010'1111'0U << 23) | (47U << 16) | (0b000001U << 10) | (5U << 5) | 4U));
+
+    // shl v6.2d, v7.2d, #32 -> Q=1, U=0, immhb = 64 + 32 = 96 = 0b1100000
+    const uint32_t ShlQ =
+      EmitSingle([&] { Emit.shl(ARMEmitter::SubRegSize::i64Bit, ARMEmitter::VReg::v6.Q(), ARMEmitter::VReg::v7.Q(), 32); });
+    CHECK(ShlQ == ((1U << 30) | (0b0000'1111'0U << 23) | (96U << 16) | (0b010101U << 10) | (7U << 5) | 6U));
+  }
+
+  SECTION("ALUOps add/sub immediate LSL12, bitfield ubfm/sbfm/bfm, extr, and adr/adrp boundaries") {
+    // add x1, x2, #0x123
+    const uint32_t AddSmall = EmitSingle([&] { Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::r2, 0x123); });
+    CHECK(AddSmall == (0x9100'0000U | (0x123U << 10) | (2U << 5) | 1U));
+
+    // add x1, x2, #0x45000 (auto LSL12)
+    const uint32_t AddShift = EmitSingle([&] { Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::r2, 0x45000); });
+    CHECK(AddShift == (0x9100'0000U | (1U << 22) | (0x45U << 10) | (2U << 5) | 1U));
+
+    // ubfm x3, x4, #52, #62 (64-bit -> SF=1, N=1)
+    const uint32_t Ubfm64 = EmitSingle([&] { Emit.ubfm(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r3, ARMEmitter::Reg::r4, 52, 62); });
+    CHECK(Ubfm64 == ((1U << 31) | (0b0101'0011'00U << 22) | (1U << 22) | (52U << 16) | (62U << 10) | (4U << 5) | 3U));
+
+    // ubfm w3, w4, #8, #15 (32-bit -> SF=0, N=0)
+    const uint32_t Ubfm32 = EmitSingle([&] { Emit.ubfm(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r3, ARMEmitter::Reg::r4, 8, 15); });
+    CHECK(Ubfm32 == ((0b0101'0011'00U << 22) | (8U << 16) | (15U << 10) | (4U << 5) | 3U));
+
+    // extr x5, x6, x7, #19 (64-bit -> SF=1, N=1)
+    const uint32_t Extr64 =
+      EmitSingle([&] { Emit.extr(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r5, ARMEmitter::Reg::r6, ARMEmitter::Reg::r7, 19); });
+    CHECK(Extr64 == ((1U << 31) | (0b0001'0011'100U << 21) | (1U << 22) | (7U << 16) | (19U << 10) | (6U << 5) | 5U));
+
+    // adr boundary checks: [-1048576, +1048575] valid, out-of-range handled cleanly via signed encoding.
+    const uint32_t AdrMin = EmitSingle([&] { Emit.adr(ARMEmitter::Reg::r0, -1048576); });
+    CHECK((AdrMin & 0x9F00'001FU) == 0x1000'0000U);
+    const uint32_t AdrMax = EmitSingle([&] { Emit.adr(ARMEmitter::Reg::r0, 1048575); });
+    CHECK((AdrMax & 0x9F00'001FU) == 0x1000'0000U);
+  }
+
+  SECTION("LoadstoreOps ExtendedMemOperand fast paths: scaled offset, unaligned/negative ldur, pre/post, reg-offset") {
+    // ldr x1, [x2, #16] -> scaled unsigned offset (imm12 = 2)
+    const uint32_t LdrScaled = EmitSingle(
+      [&] { Emit.ldr(ARMEmitter::XReg::x1, ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x2, ARMEmitter::IndexType::OFFSET, 16)); });
+    CHECK(LdrScaled == (0xF940'0000U | (2U << 10) | (2U << 5) | 1U));
+
+    // ldr x1, [x2, #3] -> unaligned falls back to ldur x1, [x2, #3]
+    const uint32_t LdurUnaligned = EmitSingle(
+      [&] { Emit.ldr(ARMEmitter::XReg::x1, ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x2, ARMEmitter::IndexType::OFFSET, 3)); });
+    CHECK(LdurUnaligned == (0xF840'0000U | (3U << 12) | (2U << 5) | 1U));
+
+    // ldr x1, [x2, #-8] -> negative falls back to ldur x1, [x2, #-8]
+    const uint32_t LdurNeg = EmitSingle(
+      [&] { Emit.ldr(ARMEmitter::XReg::x1, ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x2, ARMEmitter::IndexType::OFFSET, -8)); });
+    CHECK(LdurNeg == (0xF840'0000U | ((static_cast<uint32_t>(-8) & 0x1FFU) << 12) | (2U << 5) | 1U));
+
+    // ldr x1, [x2, #16]! (pre-index) and ldr x1, [x2], #-8 (post-index)
+    const uint32_t LdrPre = EmitSingle(
+      [&] { Emit.ldr(ARMEmitter::XReg::x1, ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x2, ARMEmitter::IndexType::PRE, 16)); });
+    CHECK(LdrPre == (0xF840'0C00U | (16U << 12) | (2U << 5) | 1U));
+    const uint32_t LdrPost = EmitSingle(
+      [&] { Emit.ldr(ARMEmitter::XReg::x1, ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x2, ARMEmitter::IndexType::POST, -8)); });
+    CHECK(LdrPost == (0xF840'0400U | ((static_cast<uint32_t>(-8) & 0x1FFU) << 12) | (2U << 5) | 1U));
+
+    // str q4, [x5, #32] -> scaled unsigned offset (imm12 = 2)
+    const uint32_t StrQScaled = EmitSingle(
+      [&] { Emit.str(ARMEmitter::QReg::q4, ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x5, ARMEmitter::IndexType::OFFSET, 32)); });
+    CHECK(StrQScaled == (0x3D80'0000U | (2U << 10) | (5U << 5) | 4U));
+
+    // str q4, [x5, #8] -> unaligned 16-byte falls back to stur q4, [x5, #8]
+    const uint32_t SturQUnaligned = EmitSingle(
+      [&] { Emit.str(ARMEmitter::QReg::q4, ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x5, ARMEmitter::IndexType::OFFSET, 8)); });
+    CHECK(SturQUnaligned == (0x3C80'0000U | (8U << 12) | (5U << 5) | 4U));
+
+    // ldr d6, [x7, x8, lsl #3] -> extended register offset
+    const uint32_t LdrDReg = EmitSingle([&] {
+      Emit.ldr(ARMEmitter::DReg::d6,
+               ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x7, ARMEmitter::XReg::x8, ARMEmitter::ExtendedType::LSL_64, 3));
+    });
+    CHECK(LdrDReg == (0xFC60'0800U | (8U << 16) | (0b011U << 13) | (1U << 12) | (7U << 5) | 6U));
+
+    // ldr d6, [x7, xzr] -> r31 fallback emits unsigned offset 0
+    const uint32_t LdrDZr = EmitSingle([&] {
+      Emit.ldr(ARMEmitter::DReg::d6,
+               ARMEmitter::ExtendedMemOperand(ARMEmitter::XReg::x7, ARMEmitter::XReg::zr, ARMEmitter::ExtendedType::LSL_64, 0));
+    });
+    CHECK(LdrDZr == (0xFD40'0000U | (7U << 5) | 6U));
+  }
+}

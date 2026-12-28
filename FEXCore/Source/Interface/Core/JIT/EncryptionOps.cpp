@@ -143,182 +143,94 @@ DEF_OP(VSha1H) {
   sha1h(Dst.S(), Src.S());
 }
 
+// Emit a destructive 2-operand vector op `Op(Acc, Src2)` where `Dst` receives `Op(Src1, Src2)`.
+// When `Dst == Src2` and `Dst != Src1`, move the aliased input into VTMP1 before writing `Dst`
+// so both register moves execute in parallel ahead of the crypto op (zero post-op serial copy).
+template<typename EmitFn>
+static void
+EmitDestructiveCrypto2(Arm64Emitter& Emit, ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2, EmitFn&& Op) {
+  if (Dst == Src1) {
+    Op(Dst, Src2);
+  } else if (Dst != Src2) {
+    Emit.mov(Dst.Q(), Src1.Q());
+    Op(Dst, Src2);
+  } else {
+    Emit.mov(VTMP1.Q(), Src2.Q());
+    Emit.mov(Dst.Q(), Src1.Q());
+    Op(Dst, VTMP1);
+  }
+}
+
+// Emit a destructive 3-operand vector op `Op(Acc, Src2, Src3)` where `Dst` receives `Op(Src1, Src2, Src3)`.
+// When `Dst != Src1` aliases `Src2` and/or `Src3`, save the aliased non-accumulator input into VTMP1
+// and copy `Src1` directly into `Dst` ahead of the op so no serial move follows the crypto unit.
+template<typename EmitFn>
+static void EmitDestructiveCrypto3(Arm64Emitter& Emit, ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2,
+                                   ARMEmitter::VRegister Src3, EmitFn&& Op) {
+  if (Dst == Src1) {
+    Op(Dst, Src2, Src3);
+  } else if (Dst != Src2 && Dst != Src3) {
+    Emit.mov(Dst.Q(), Src1.Q());
+    Op(Dst, Src2, Src3);
+  } else {
+    Emit.mov(VTMP1.Q(), Dst.Q());
+    Emit.mov(Dst.Q(), Src1.Q());
+    Op(Dst, Dst == Src2 ? VTMP1 : Src2, Dst == Src3 ? VTMP1 : Src3);
+  }
+}
+
 DEF_OP(VSha1C) {
   auto Op = IROp->C<IR::IROp_VSha1C>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-  const auto Src3 = GetVReg(Op->Src3);
-
-  if (Dst == Src1) {
-    sha1c(Dst, Src2.S(), Src3);
-  } else if (Dst != Src2 && Dst != Src3) {
-    mov(Dst.Q(), Src1.Q());
-    sha1c(Dst, Src2.S(), Src3);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha1c(VTMP1, Src2.S(), Src3);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto3(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2), GetVReg(Op->Src3),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2, ARMEmitter::VRegister S3) { sha1c(D, S2.S(), S3); });
 }
 
 DEF_OP(VSha1M) {
   auto Op = IROp->C<IR::IROp_VSha1M>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-  const auto Src3 = GetVReg(Op->Src3);
-
-  if (Dst == Src1) {
-    sha1m(Dst, Src2.S(), Src3);
-  } else if (Dst != Src2 && Dst != Src3) {
-    mov(Dst.Q(), Src1.Q());
-    sha1m(Dst, Src2.S(), Src3);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha1m(VTMP1, Src2.S(), Src3);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto3(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2), GetVReg(Op->Src3),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2, ARMEmitter::VRegister S3) { sha1m(D, S2.S(), S3); });
 }
 
 DEF_OP(VSha1P) {
   auto Op = IROp->C<IR::IROp_VSha1P>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-  const auto Src3 = GetVReg(Op->Src3);
-
-  if (Dst == Src1) {
-    sha1p(Dst, Src2.S(), Src3);
-  } else if (Dst != Src2 && Dst != Src3) {
-    mov(Dst.Q(), Src1.Q());
-    sha1p(Dst, Src2.S(), Src3);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha1p(VTMP1, Src2.S(), Src3);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto3(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2), GetVReg(Op->Src3),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2, ARMEmitter::VRegister S3) { sha1p(D, S2.S(), S3); });
 }
 
 DEF_OP(VSha1SU0) {
   auto Op = IROp->C<IR::IROp_VSha1SU0>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-  const auto Src3 = GetVReg(Op->Src3);
-
-  if (Dst == Src1) {
-    sha1su0(Dst, Src2, Src3);
-  } else if (Dst != Src2 && Dst != Src3) {
-    mov(Dst.Q(), Src1.Q());
-    sha1su0(Dst, Src2, Src3);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha1su0(VTMP1, Src2, Src3);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto3(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2), GetVReg(Op->Src3),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2, ARMEmitter::VRegister S3) { sha1su0(D, S2, S3); });
 }
 
 DEF_OP(VSha1SU1) {
   auto Op = IROp->C<IR::IROp_VSha1SU1>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-
-  if (Dst == Src1) {
-    sha1su1(Dst, Src2);
-  } else if (Dst != Src2) {
-    mov(Dst.Q(), Src1.Q());
-    sha1su1(Dst, Src2);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha1su1(VTMP1, Src2);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto2(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2) { sha1su1(D, S2); });
 }
 
 DEF_OP(VSha256H) {
   auto Op = IROp->C<IR::IROp_VSha256H>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-  const auto Src3 = GetVReg(Op->Src3);
-
-  if (Dst == Src1) {
-    sha256h(Dst, Src2, Src3);
-  } else if (Dst != Src2 && Dst != Src3) {
-    mov(Dst.Q(), Src1.Q());
-    sha256h(Dst, Src2, Src3);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha256h(VTMP1, Src2, Src3);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto3(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2), GetVReg(Op->Src3),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2, ARMEmitter::VRegister S3) { sha256h(D, S2, S3); });
 }
 
 DEF_OP(VSha256H2) {
   auto Op = IROp->C<IR::IROp_VSha256H2>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-  const auto Src3 = GetVReg(Op->Src3);
-
-  if (Dst == Src1) {
-    sha256h2(Dst, Src2, Src3);
-  } else if (Dst != Src2 && Dst != Src3) {
-    mov(Dst.Q(), Src1.Q());
-    sha256h2(Dst, Src2, Src3);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha256h2(VTMP1, Src2, Src3);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto3(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2), GetVReg(Op->Src3),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2, ARMEmitter::VRegister S3) { sha256h2(D, S2, S3); });
 }
 
 DEF_OP(VSha256U0) {
   auto Op = IROp->C<IR::IROp_VSha256U0>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-
-  if (Dst == Src1) {
-    sha256su0(Dst, Src2);
-  } else if (Dst != Src2) {
-    mov(Dst.Q(), Src1.Q());
-    sha256su0(Dst, Src2);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha256su0(VTMP1, Src2);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto2(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->Src2),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister S2) { sha256su0(D, S2); });
 }
 
 DEF_OP(VSha256U1) {
   auto Op = IROp->C<IR::IROp_VSha256U1>();
-
-  const auto Dst = GetVReg(Node);
-  const auto Src1 = GetVReg(Op->Src1);
-  const auto Src2 = GetVReg(Op->Src2);
-  const auto SrcPrev = GetVReg(Op->SrcPrev);
-
-  if (Dst == Src1) {
-    sha256su1(Dst, SrcPrev, Src2);
-  } else if (Dst != SrcPrev && Dst != Src2) {
-    mov(Dst.Q(), Src1.Q());
-    sha256su1(Dst, SrcPrev, Src2);
-  } else {
-    mov(VTMP1.Q(), Src1.Q());
-    sha256su1(VTMP1, SrcPrev, Src2);
-    mov(Dst.Q(), VTMP1.Q());
-  }
+  EmitDestructiveCrypto3(*this, GetVReg(Node), GetVReg(Op->Src1), GetVReg(Op->SrcPrev), GetVReg(Op->Src2),
+                         [this](ARMEmitter::VRegister D, ARMEmitter::VRegister SPrev, ARMEmitter::VRegister S2) { sha256su1(D, SPrev, S2); });
 }
 
 DEF_OP(PCLMUL) {
