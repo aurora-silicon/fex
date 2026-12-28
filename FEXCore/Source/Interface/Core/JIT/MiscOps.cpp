@@ -38,6 +38,7 @@ namespace {
     case IR::OP_STORECONTEXT:
     case IR::OP_LOADCONTEXTPAIR:
     case IR::OP_STORECONTEXTPAIR:
+    case IR::OP_CONTEXTCLEAR:
     case IR::OP_LOADREGISTER:
     case IR::OP_STOREREGISTER:
     case IR::OP_LOADNAMEDVECTORCONSTANT:
@@ -46,22 +47,59 @@ namespace {
     case IR::OP_ADD:
     case IR::OP_SUB:
     case IR::OP_AND:
+    case IR::OP_ANDN:
     case IR::OP_OR:
     case IR::OP_XOR:
+    case IR::OP_ADDSHIFT:
+    case IR::OP_SUBSHIFT:
+    case IR::OP_ANDSHIFT:
+    case IR::OP_XORSHIFT:
+    case IR::OP_XORNSHIFT:
+    case IR::OP_ORLSHL:
+    case IR::OP_ORLSHR:
+    case IR::OP_ORNROR:
     case IR::OP_LSHL:
     case IR::OP_LSHR:
     case IR::OP_ASHR:
+    case IR::OP_ROR:
+    case IR::OP_EXTR:
     case IR::OP_BFE:
     case IR::OP_SBFE:
     case IR::OP_BFI:
+    case IR::OP_BFXIL:
+    case IR::OP_NOT:
+    case IR::OP_REV:
+    case IR::OP_RBIT:
+    case IR::OP_MUL:
+    case IR::OP_UMUL:
+    case IR::OP_UMULL:
+    case IR::OP_SMULL:
+    case IR::OP_MULADD:
+    case IR::OP_MULSUB:
     case IR::OP_VMOV:
     case IR::OP_VAND:
+    case IR::OP_VANDN:
     case IR::OP_VOR:
     case IR::OP_VXOR:
+    case IR::OP_VNOT:
+    case IR::OP_VBSL:
+    case IR::OP_VCASTFROMGPR:
+    case IR::OP_VDUPFROMGPR:
+    case IR::OP_VLOADTWOGPRS:
+    case IR::OP_VECTORIMM:
     case IR::OP_VZIP:
     case IR::OP_VZIP2:
+    case IR::OP_VUNZIP:
+    case IR::OP_VUNZIP2:
     case IR::OP_VTRN:
     case IR::OP_VTRN2:
+    case IR::OP_VREV32:
+    case IR::OP_VREV64:
+    case IR::OP_VUSHR:
+    case IR::OP_VSSHR:
+    case IR::OP_VSHLI:
+    case IR::OP_VUSHRI:
+    case IR::OP_VSSHRI:
     case IR::OP_VEXTR:
     case IR::OP_VINSELEMENT:
     case IR::OP_VINSGPR:
@@ -683,6 +721,9 @@ DEF_OP(Break) {
 }
 
 DEF_OP(SetRoundingMode) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_SetRoundingMode>();
 
   // Remap x86 rounding mode (RN=00, RM=01, RP=10, RZ=11) to ARM64 FPCR.RMode

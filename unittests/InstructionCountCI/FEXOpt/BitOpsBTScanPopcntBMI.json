@@ -450,7 +450,7 @@
     },
     "popcnt eax, ebx + js (SF live, must test popcount)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "popcnt eax, ebx",
         "js .taken",
@@ -463,7 +463,6 @@
         "cnt v0.8b, v0.8b",
         "addv b0, v0.8b",
         "umov w4, v0.b[0]",
-        "tbnz w4, #31, #+0x8",
         "add w5, w5, #0x1 (1)",
         "negs w26, wzr",
         "mov w12, #0x0"

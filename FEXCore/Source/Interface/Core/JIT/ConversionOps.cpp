@@ -315,10 +315,31 @@ bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref Co
     if (IsInlineConstant(Op->Src) || IR::PhysicalRegister(Op->Src) != ConstReg || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
       return false;
     }
+    const auto Dst = GetVReg(ConsumerNode);
     if (HostSupportsSVE256 && ConsumerOp->Size == IR::OpSize::i256Bit) {
-      return TryEmitSVEConstDupZ(*this, Op->Header.ElementSize, GetVReg(ConsumerNode), ConstVal, Emit);
+      if (TryEmitSVEConstDupZ(*this, Op->Header.ElementSize, Dst, ConstVal, Emit)) {
+        return true;
+      }
+    } else if (TryEmitAdvSIMDConstDupQ(*this, Op->Header.ElementSize, Dst, ConstVal, Emit)) {
+      return true;
     }
-    return TryEmitAdvSIMDConstDupQ(*this, Op->Header.ElementSize, GetVReg(ConsumerNode), ConstVal, Emit);
+    if (Op->Header.ElementSize < IR::OpSize::i64Bit) {
+      const unsigned ElemBits = IR::OpSizeAsBits(Op->Header.ElementSize);
+      const uint64_t Masked = ConstVal & ((1ULL << ElemBits) - 1ULL);
+      if ((ConstVal >> ElemBits) != 0 && CountLoadConstBasicInsns(Masked, 32U) < CountLoadConstBasicInsns(ConstVal, 64U)) {
+        if (Emit) {
+          LoadConstant(ARMEmitter::Size::i32Bit, TMP1, Masked);
+          const auto SubEmitSize = ConvertSubRegSize8(ConsumerOp);
+          if (HostSupportsSVE256 && ConsumerOp->Size == IR::OpSize::i256Bit) {
+            dup(SubEmitSize, Dst.Z(), TMP1);
+          } else {
+            dup(SubEmitSize, Dst.Q(), TMP1);
+          }
+        }
+        return true;
+      }
+    }
+    return false;
   }
   case IR::OP_VLOADTWOGPRS: {
     const auto* Op = ConsumerOp->C<IR::IROp_VLoadTwoGPRs>();
@@ -375,14 +396,27 @@ bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref Co
   }
   case IR::OP_VINSGPR: {
     const auto* Op = ConsumerOp->C<IR::IROp_VInsGPR>();
-    if (ConstVal != 0 || IsInlineConstant(Op->Src) || IR::PhysicalRegister(Op->Src) != ConstReg ||
-        !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+    if (IsInlineConstant(Op->Src) || IR::PhysicalRegister(Op->Src) != ConstReg || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
       return false;
     }
-    if (Emit) {
-      EmitVInsGPR(ConsumerOp, ConsumerNode, ARMEmitter::Reg::zr);
+    const unsigned ElemBits = IR::OpSizeAsBits(Op->Header.ElementSize);
+    const uint64_t ElemMask = Op->Header.ElementSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << ElemBits) - 1ULL);
+    const uint64_t Masked = ConstVal & ElemMask;
+    if (Masked == 0) {
+      if (Emit) {
+        EmitVInsGPR(ConsumerOp, ConsumerNode, ARMEmitter::Reg::zr);
+      }
+      return true;
     }
-    return true;
+    if (Op->Header.ElementSize < IR::OpSize::i64Bit && (ConstVal >> ElemBits) != 0 &&
+        CountLoadConstBasicInsns(Masked, 32U) < CountLoadConstBasicInsns(ConstVal, 64U)) {
+      if (Emit) {
+        LoadConstant(ARMEmitter::Size::i32Bit, TMP1, Masked);
+        EmitVInsGPR(ConsumerOp, ConsumerNode, TMP1.R());
+      }
+      return true;
+    }
+    return false;
   }
   case IR::OP_FLOAT_FROMGPR_S: {
     const auto* Op = ConsumerOp->C<IR::IROp_Float_FromGPR_S>();
@@ -407,6 +441,49 @@ bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref Co
         fmov(ScalarSize, Dst, static_cast<float>(SignedVal));
       }
       return true;
+    }
+    // Exact IEEE 754 integer bit-pattern materialization when the FP bit pattern takes strictly
+    // fewer instructions than ConstVal, avoiding SCVTF latency and LazyAFP activation.
+    if (SignedVal != 0 && (DstSize == IR::OpSize::i32Bit || DstSize == IR::OpSize::i64Bit)) {
+      const uint64_t AbsVal = SignedVal < 0 ? (0ULL - static_cast<uint64_t>(SignedVal)) : static_cast<uint64_t>(SignedVal);
+      const unsigned SigBits = 64U - static_cast<unsigned>(std::countl_zero(AbsVal)) - static_cast<unsigned>(std::countr_zero(AbsVal));
+      const unsigned OrigInsns = CountLoadConstBasicInsns(ConstVal, 64U);
+      if (DstSize == IR::OpSize::i32Bit && SigBits <= 24U) {
+        const uint32_t FBits = std::bit_cast<uint32_t>(static_cast<float>(SignedVal));
+        if (CountLoadConstBasicInsns(FBits, 32U) < OrigInsns) {
+          if (Emit) {
+            LoadConstant(ARMEmitter::Size::i32Bit, TMP1, FBits);
+            fmov(ARMEmitter::Size::i32Bit, Dst.S(), TMP1);
+          }
+          return true;
+        }
+      } else if (DstSize == IR::OpSize::i64Bit && SigBits <= 53U) {
+        const uint64_t DBits = std::bit_cast<uint64_t>(static_cast<double>(SignedVal));
+        if (CountLoadConstBasicInsns(DBits, 64U) < OrigInsns) {
+          if (Emit) {
+            LoadConstant(ARMEmitter::Size::i64Bit, TMP1, DBits);
+            fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP1);
+          }
+          return true;
+        }
+      }
+    }
+    if (Op->SrcElementSize == IR::OpSize::i32Bit && (ConstVal >> 32) != 0 &&
+        (DstSize == IR::OpSize::i16Bit || DstSize == IR::OpSize::i32Bit || DstSize == IR::OpSize::i64Bit)) {
+      const uint32_t V32 = static_cast<uint32_t>(ConstVal);
+      if (CountLoadConstBasicInsns(V32, 32U) < CountLoadConstBasicInsns(ConstVal, 64U)) {
+        if (Emit) {
+          EnsureAFPActive();
+          LoadConstant(ARMEmitter::Size::i32Bit, TMP1, V32);
+          switch (DstSize) {
+          case IR::OpSize::i16Bit: scvtf(ARMEmitter::Size::i32Bit, Dst.H(), TMP1); break;
+          case IR::OpSize::i32Bit: scvtf(ARMEmitter::Size::i32Bit, Dst.S(), TMP1); break;
+          case IR::OpSize::i64Bit: scvtf(ARMEmitter::Size::i32Bit, Dst.D(), TMP1); break;
+          default: break;
+          }
+        }
+        return true;
+      }
     }
     return false;
   }

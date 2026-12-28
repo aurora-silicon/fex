@@ -2661,7 +2661,7 @@
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
         "ubfx w26, w20, #2, #1",
-        "ubfx x20, x27, #6, #2",
+        "ubfx x20, x4, #14, #2",
         "bfi w21, w20, #30, #2",
         "msr nzcv, x21"
       ]
@@ -3963,13 +3963,12 @@
       ]
     },
     "stc": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "0xf9",
       "ExpectedArm64ASM": [
-        "mov w20, #0x0",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "mrs x20, nzcv",
+        "and w20, w20, #0xdfffffff",
+        "msr nzcv, x20"
       ]
     },
     "cli": {

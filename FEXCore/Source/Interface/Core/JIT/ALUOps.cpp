@@ -711,6 +711,11 @@ bool Arm64JITCore::IsRegDeadAfter(IR::Ref ProducerNode, IR::Ref AfterNode, IR::P
   if (IR::GetHasDest(AfterOp->Op) && IR::PhysicalRegister(AfterNode) == Reg) {
     return true;
   }
+  if ((AfterOp->Op == IR::OP_DIV || AfterOp->Op == IR::OP_UDIV) &&
+      ((AfterOp->Args[3].IsImmediate() && IR::PhysicalRegister(AfterOp->Args[3]) == Reg) ||
+       (AfterOp->Args[4].IsImmediate() && IR::PhysicalRegister(AfterOp->Args[4]) == Reg))) {
+    return true;
+  }
 
   for (IR::OrderedNodeWrapper CurWrap = AfterNode->Header.Next; !CurWrap.IsInvalid();) {
     IR::Ref CurNode = IR->GetNode(CurWrap);
@@ -2105,6 +2110,764 @@ bool Arm64JITCore::TryFuseDeadConstantALUOp(IR::Ref ConstNode, IR::Ref ConsumerN
     return true;
   }
 
+  case IR::OP_LSHL:
+  case IR::OP_LSHR:
+  case IR::OP_ROR:
+  case IR::OP_ASHR: {
+    const bool IsAshr = ConsumerOp->Op == IR::OP_ASHR;
+    const auto Src1Wrap = ConsumerOp->Args[0];
+    const auto Src2Wrap = ConsumerOp->Args[1];
+    const bool Src1IsConst = !IsInlineConstant(Src1Wrap) && IR::PhysicalRegister(Src1Wrap) == ConstReg;
+    const bool Src2IsConst = !IsInlineConstant(Src2Wrap) && IR::PhysicalRegister(Src2Wrap) == ConstReg;
+    if (Src1IsConst == Src2IsConst || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    const auto Dst = GetReg(ConsumerNode);
+    if (Src2IsConst) {
+      if (IsInlineConstant(Src1Wrap)) {
+        return false;
+      }
+      const auto Src1 = GetReg(Src1Wrap);
+      if (IsAshr && OpSize < IR::OpSize::i32Bit) {
+        if (Emit) {
+          const unsigned NarrowBits = IR::OpSizeAsBits(OpSize);
+          const unsigned Shift = static_cast<unsigned>(ConstVal) & 31U;
+          if (Shift == 0U) {
+            ubfx(EmitSize, Dst, Src1, 0, NarrowBits);
+          } else if (Shift < NarrowBits) {
+            sbfx(EmitSize, Dst, Src1, Shift, NarrowBits - Shift);
+            ubfx(EmitSize, Dst, Dst, 0, NarrowBits);
+          } else {
+            sbfx(EmitSize, Dst, Src1, NarrowBits - 1U, 1);
+            ubfx(EmitSize, Dst, Dst, 0, NarrowBits);
+          }
+        }
+        return true;
+      }
+      const unsigned Shift = static_cast<unsigned>(ConstVal) & (Bits - 1U);
+      if (Emit) {
+        if (Shift == 0U) {
+          EmitMovOrNop(Dst, Src1);
+        } else if (ConsumerOp->Op == IR::OP_LSHL) {
+          lsl(EmitSize, Dst, Src1, Shift);
+        } else if (ConsumerOp->Op == IR::OP_LSHR) {
+          lsr(EmitSize, Dst, Src1, Shift);
+        } else if (ConsumerOp->Op == IR::OP_ROR) {
+          ror(EmitSize, Dst, Src1, Shift);
+        } else {
+          asr(EmitSize, Dst, Src1, Shift);
+        }
+      }
+      return true;
+    }
+    // Src1 is dead constant 0: shift/rotate of 0 is always 0.
+    const uint64_t WidthMask = OpSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(OpSize)) - 1ULL);
+    if ((ConstVal & WidthMask) != 0ULL || IsInlineConstant(Src2Wrap)) {
+      return false;
+    }
+    if (Emit) {
+      mov(EmitSize, Dst, ARMEmitter::Reg::zr);
+    }
+    return true;
+  }
+
+  case IR::OP_ORNROR: {
+    const auto* Op = ConsumerOp->C<IR::IROp_Ornror>();
+    bool Src1IsConst = false;
+    ARMEmitter::Register Other = ARMEmitter::Reg::zr;
+    if (!MatchBinaryOther(Op->Src1, Op->Src2, Src1IsConst, Other)) {
+      return false;
+    }
+    const auto Dst = GetReg(ConsumerNode);
+    if (Src1IsConst) {
+      if (C == 0) {
+        if (Emit) {
+          orn(EmitSize, Dst, ARMEmitter::Reg::zr, Other, ARMEmitter::ShiftType::ROR, Op->BitShift);
+        }
+        return true;
+      }
+      if (C == Mask) {
+        if (Emit) {
+          LoadConstant(EmitSize, Dst, Mask);
+        }
+        return true;
+      }
+      return false;
+    }
+    const unsigned Shift = Op->BitShift & (Bits - 1U);
+    const uint64_t Eff = Shift == 0U ? C : (((C >> Shift) | (C << (Bits - Shift))) & Mask);
+    const uint64_t InvEff = (~Eff) & Mask;
+    if (InvEff == 0) {
+      EmitMovOrNop(Dst, Other);
+      return true;
+    }
+    if (InvEff == Mask) {
+      if (Emit) {
+        LoadConstant(EmitSize, Dst, Mask);
+      }
+      return true;
+    }
+    if (ARMEmitter::Emitter::IsImmLogical(InvEff, Bits)) {
+      if (Emit) {
+        orr(EmitSize, Dst, Other, InvEff);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  case IR::OP_UDIV:
+  case IR::OP_DIV: {
+    if (OpSize < IR::OpSize::i32Bit) {
+      return false;
+    }
+    const bool IsSigned = ConsumerOp->Op == IR::OP_DIV;
+    const auto LowerWrap = ConsumerOp->Args[0];
+    const auto UpperWrap = ConsumerOp->Args[1];
+    const auto DivisorWrap = ConsumerOp->Args[2];
+    if (!UpperWrap.IsInvalid() || IsInlineConstant(DivisorWrap) || IsInlineConstant(LowerWrap)) {
+      return false;
+    }
+    if (IR::PhysicalRegister(DivisorWrap) != ConstReg || IR::PhysicalRegister(LowerWrap) == ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (C == 0 || !std::has_single_bit(C)) {
+      return false;
+    }
+    const unsigned Shift = static_cast<unsigned>(std::countr_zero(C));
+    if (IsSigned && Shift > Bits - 2U) {
+      return false;
+    }
+    const auto Quotient = GetReg(ConsumerOp->Args[3]);
+    const auto Remainder = GetReg(ConsumerOp->Args[4]);
+    if (Quotient == Remainder) {
+      return false;
+    }
+    const auto Lower = GetReg(LowerWrap);
+    if (Emit) {
+      if (Shift == 0U) {
+        EmitMovOrNop(Quotient, Lower);
+        mov(EmitSize, Remainder, ARMEmitter::Reg::zr);
+      } else if (!IsSigned) {
+        const uint64_t RemMask = C - 1ULL;
+        if (Quotient == Lower) {
+          and_(EmitSize, Remainder, Lower, RemMask);
+          lsr(EmitSize, Quotient, Lower, Shift);
+        } else {
+          lsr(EmitSize, Quotient, Lower, Shift);
+          and_(EmitSize, Remainder, Lower, RemMask);
+        }
+      } else {
+        if (Shift == 1U) {
+          add(EmitSize, TMP1, Lower, Lower, ARMEmitter::ShiftType::LSR, Bits - 1U);
+        } else {
+          asr(EmitSize, TMP1, Lower, Bits - 1U);
+          add(EmitSize, TMP1, Lower, TMP1, ARMEmitter::ShiftType::LSR, Bits - Shift);
+        }
+        if (Quotient != Lower) {
+          asr(EmitSize, Quotient, TMP1, Shift);
+          sub(EmitSize, Remainder, Lower, Quotient, ARMEmitter::ShiftType::LSL, Shift);
+        } else {
+          asr(EmitSize, TMP1, TMP1, Shift);
+          sub(EmitSize, Remainder, Lower, TMP1, ARMEmitter::ShiftType::LSL, Shift);
+          mov(EmitSize, Quotient, TMP1);
+        }
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_STOREREGISTER: {
+    const auto Reg = IR::PhysicalRegister(ConsumerNode);
+    if (Reg.AsRegClass() != IR::RegClass::GPRFixed) {
+      return false;
+    }
+    const auto* Op = ConsumerOp->C<IR::IROp_StoreRegister>();
+    if (IsInlineConstant(Op->Value) || IR::PhysicalRegister(Op->Value) != ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      LoadConstant(ARMEmitter::Size::i64Bit, GetReg(Reg), ConstVal);
+    }
+    return true;
+  }
+
+  case IR::OP_STOREPF:
+  case IR::OP_STOREAF: {
+    const auto ValWrap = ConsumerOp->Args[0];
+    if (IsInlineConstant(ValWrap) || IR::PhysicalRegister(ValWrap) != ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      const auto Dst = StaticRegisters[StaticRegisters.size() - (ConsumerOp->Op == IR::OP_STOREPF ? 2 : 1)];
+      LoadConstant(ARMEmitter::Size::i64Bit, Dst, ConstVal);
+    }
+    return true;
+  }
+
+  case IR::OP_PUSH: {
+    const auto* Op = ConsumerOp->C<IR::IROp_Push>();
+    const uint64_t WidthMask = Op->ValueSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(Op->ValueSize)) - 1ULL);
+    if ((ConstVal & WidthMask) != 0ULL || IsInlineConstant(Op->Value) || IR::PhysicalRegister(Op->Value) != ConstReg ||
+        IR::PhysicalRegister(Op->Addr) == ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      const auto ValueSize = IR::OpSizeToSize(Op->ValueSize);
+      const auto AddrSrc = GetReg(Op->Addr);
+      const auto Dst = GetReg(ConsumerNode);
+      const auto AddrOpSize = OpSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+      if (Dst != AddrSrc) {
+        mov(AddrOpSize, Dst, AddrSrc);
+      }
+      switch (ValueSize) {
+      case 1: strb<ARMEmitter::IndexType::PRE>(ARMEmitter::Reg::zr.W(), Dst, -ValueSize); break;
+      case 2: strh<ARMEmitter::IndexType::PRE>(ARMEmitter::Reg::zr.W(), Dst, -ValueSize); break;
+      case 4: str<ARMEmitter::IndexType::PRE>(ARMEmitter::Reg::zr.W(), Dst, -ValueSize); break;
+      case 8: str<ARMEmitter::IndexType::PRE>(ARMEmitter::Reg::zr.X(), Dst, -ValueSize); break;
+      default: LOGMAN_MSG_A_FMT("Unhandled Push size: {}", ValueSize); break;
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_PUSHTWO: {
+    const auto* Op = ConsumerOp->C<IR::IROp_PushTwo>();
+    const uint64_t WidthMask = Op->ValueSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(Op->ValueSize)) - 1ULL);
+    if ((ConstVal & WidthMask) != 0ULL || IR::PhysicalRegister(Op->Addr) == ConstReg) {
+      return false;
+    }
+    const bool V1IsConst = !IsInlineConstant(Op->Value1) && IR::PhysicalRegister(Op->Value1) == ConstReg;
+    const bool V2IsConst = !IsInlineConstant(Op->Value2) && IR::PhysicalRegister(Op->Value2) == ConstReg;
+    const uint32_t Uses = (V1IsConst ? 1U : 0U) + (V2IsConst ? 1U : 0U);
+    if (Uses == 0 || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, Uses)) {
+      return false;
+    }
+    if (Emit) {
+      const auto ValueSize = IR::OpSizeToSize(Op->ValueSize);
+      const auto Src1 = V1IsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Value1);
+      const auto Src2 = V2IsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Value2);
+      const auto Dst = GetReg(Op->Addr);
+      switch (ValueSize) {
+      case 4: stp<ARMEmitter::IndexType::PRE>(Src1.W(), Src2.W(), Dst, -2 * ValueSize); break;
+      case 8: stp<ARMEmitter::IndexType::PRE>(Src1.X(), Src2.X(), Dst, -2 * ValueSize); break;
+      default: LOGMAN_MSG_A_FMT("Unhandled PushTwo size: {}", ValueSize); break;
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_STOREMEM: {
+    const auto* Op = ConsumerOp->C<IR::IROp_StoreMem>();
+    if (Op->Class != IR::RegClass::GPR || OpSize > IR::OpSize::i64Bit) {
+      return false;
+    }
+    const uint64_t WidthMask = OpSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(OpSize)) - 1ULL);
+    if ((ConstVal & WidthMask) != 0ULL || IsInlineConstant(Op->Value) || IR::PhysicalRegister(Op->Value) != ConstReg ||
+        IR::PhysicalRegister(Op->Addr) == ConstReg) {
+      return false;
+    }
+    if (!Op->Offset.IsInvalid() && !IsInlineConstant(Op->Offset) && IR::PhysicalRegister(Op->Offset) == ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      const auto MemSrc = GenerateMemOperand(OpSize, GetReg(Op->Addr), Op->Offset, Op->OffsetType, Op->OffsetScale);
+      switch (OpSize) {
+      case IR::OpSize::i8Bit: strb(ARMEmitter::Reg::zr, MemSrc); break;
+      case IR::OpSize::i16Bit: strh(ARMEmitter::Reg::zr, MemSrc); break;
+      case IR::OpSize::i32Bit: str(ARMEmitter::Reg::zr.W(), MemSrc); break;
+      case IR::OpSize::i64Bit: str(ARMEmitter::Reg::zr.X(), MemSrc); break;
+      default: LOGMAN_MSG_A_FMT("Unhandled StoreMem size: {}", OpSize); break;
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_STOREMEMTSO: {
+    const auto* Op = ConsumerOp->C<IR::IROp_StoreMemTSO>();
+    if (Op->Class != IR::RegClass::GPR || OpSize > IR::OpSize::i64Bit) {
+      return false;
+    }
+    const uint64_t WidthMask = OpSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(OpSize)) - 1ULL);
+    if ((ConstVal & WidthMask) != 0ULL || IsInlineConstant(Op->Value) || IR::PhysicalRegister(Op->Value) != ConstReg ||
+        IR::PhysicalRegister(Op->Addr) == ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      const auto MemReg = GetReg(Op->Addr);
+      if (CTX->HostFeatures.SupportsTSOImm9) {
+        uint64_t Offset = 0;
+        if (!Op->Offset.IsInvalid()) {
+          const bool IsInline = IsInlineConstant(Op->Offset, &Offset);
+          LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
+        }
+        if (OpSize == IR::OpSize::i8Bit) {
+          stlurb(ARMEmitter::Reg::zr, MemReg, Offset);
+        } else {
+          nop();
+          switch (OpSize) {
+          case IR::OpSize::i16Bit: stlurh(ARMEmitter::Reg::zr, MemReg, Offset); break;
+          case IR::OpSize::i32Bit: stlur(ARMEmitter::Reg::zr.W(), MemReg, Offset); break;
+          case IR::OpSize::i64Bit: stlur(ARMEmitter::Reg::zr.X(), MemReg, Offset); break;
+          default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
+          }
+        }
+      } else {
+        if (OpSize == IR::OpSize::i8Bit) {
+          stlrb(ARMEmitter::Reg::zr, MemReg);
+        } else {
+          nop();
+          switch (OpSize) {
+          case IR::OpSize::i16Bit: stlrh(ARMEmitter::Reg::zr, MemReg); break;
+          case IR::OpSize::i32Bit: stlr(ARMEmitter::Reg::zr.W(), MemReg); break;
+          case IR::OpSize::i64Bit: stlr(ARMEmitter::Reg::zr.X(), MemReg); break;
+          default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_STOREMEMPAIR: {
+    const auto* Op = ConsumerOp->C<IR::IROp_StoreMemPair>();
+    if (Op->Class != IR::RegClass::GPR || (OpSize != IR::OpSize::i32Bit && OpSize != IR::OpSize::i64Bit)) {
+      return false;
+    }
+    if (C != 0 || IR::PhysicalRegister(Op->Addr) == ConstReg) {
+      return false;
+    }
+    const bool V1IsConst = !IsInlineConstant(Op->Value1) && IR::PhysicalRegister(Op->Value1) == ConstReg;
+    const bool V2IsConst = !IsInlineConstant(Op->Value2) && IR::PhysicalRegister(Op->Value2) == ConstReg;
+    const uint32_t Uses = (V1IsConst ? 1U : 0U) + (V2IsConst ? 1U : 0U);
+    if (Uses == 0 || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, Uses)) {
+      return false;
+    }
+    if (Emit) {
+      const auto Src1 = V1IsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Value1);
+      const auto Src2 = V2IsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Value2);
+      const auto Addr = GetReg(Op->Addr);
+      if (OpSize == IR::OpSize::i32Bit) {
+        stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), Addr, Op->Offset);
+      } else {
+        stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), Addr, Op->Offset);
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_STORECONTEXT: {
+    const auto* Op = ConsumerOp->C<IR::IROp_StoreContext>();
+    if (Op->Class != IR::RegClass::GPR || OpSize > IR::OpSize::i64Bit) {
+      return false;
+    }
+    const uint64_t WidthMask = OpSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(OpSize)) - 1ULL);
+    if ((ConstVal & WidthMask) != 0ULL || IsInlineConstant(Op->Value) || IR::PhysicalRegister(Op->Value) != ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      switch (OpSize) {
+      case IR::OpSize::i8Bit: strb(ARMEmitter::Reg::zr, STATE, Op->Offset); break;
+      case IR::OpSize::i16Bit: strh(ARMEmitter::Reg::zr, STATE, Op->Offset); break;
+      case IR::OpSize::i32Bit: str(ARMEmitter::Reg::zr.W(), STATE, Op->Offset); break;
+      case IR::OpSize::i64Bit: str(ARMEmitter::Reg::zr.X(), STATE, Op->Offset); break;
+      default: LOGMAN_MSG_A_FMT("Unhandled StoreContext size: {}", OpSize); break;
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_STORECONTEXTPAIR: {
+    const auto* Op = ConsumerOp->C<IR::IROp_StoreContextPair>();
+    if (Op->Class != IR::RegClass::GPR || (OpSize != IR::OpSize::i32Bit && OpSize != IR::OpSize::i64Bit)) {
+      return false;
+    }
+    if (C != 0) {
+      return false;
+    }
+    const bool V1IsConst = !IsInlineConstant(Op->Value1) && IR::PhysicalRegister(Op->Value1) == ConstReg;
+    const bool V2IsConst = !IsInlineConstant(Op->Value2) && IR::PhysicalRegister(Op->Value2) == ConstReg;
+    const uint32_t Uses = (V1IsConst ? 1U : 0U) + (V2IsConst ? 1U : 0U);
+    if (Uses == 0 || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, Uses)) {
+      return false;
+    }
+    if (Emit) {
+      const auto Src1 = V1IsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Value1);
+      const auto Src2 = V2IsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Value2);
+      if (OpSize == IR::OpSize::i32Bit) {
+        stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), STATE, Op->Offset);
+      } else {
+        stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), STATE, Op->Offset);
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_STORECONTEXTINDEXED: {
+    const auto* Op = ConsumerOp->C<IR::IROp_StoreContextIndexed>();
+    if (Op->Class != IR::RegClass::GPR || OpSize > IR::OpSize::i64Bit ||
+        (Op->Stride != 1 && Op->Stride != 2 && Op->Stride != 4 && Op->Stride != 8)) {
+      return false;
+    }
+    const uint64_t WidthMask = OpSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(OpSize)) - 1ULL);
+    if ((ConstVal & WidthMask) != 0ULL || IsInlineConstant(Op->Value) || IR::PhysicalRegister(Op->Value) != ConstReg ||
+        IR::PhysicalRegister(Op->Index) == ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      add(ARMEmitter::Size::i64Bit, TMP1, STATE, GetReg(Op->Index), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(Op->Stride));
+      switch (OpSize) {
+      case IR::OpSize::i8Bit: strb(ARMEmitter::Reg::zr, TMP1, Op->BaseOffset); break;
+      case IR::OpSize::i16Bit: strh(ARMEmitter::Reg::zr, TMP1, Op->BaseOffset); break;
+      case IR::OpSize::i32Bit: str(ARMEmitter::Reg::zr.W(), TMP1, Op->BaseOffset); break;
+      case IR::OpSize::i64Bit: str(ARMEmitter::Reg::zr.X(), TMP1, Op->BaseOffset); break;
+      default: LOGMAN_MSG_A_FMT("Unhandled StoreContextIndexed size: {}", OpSize); break;
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_ATOMICSWAP:
+  case IR::OP_ATOMICFETCHADD:
+  case IR::OP_ATOMICFETCHSUB:
+  case IR::OP_ATOMICFETCHAND:
+  case IR::OP_ATOMICFETCHCLR:
+  case IR::OP_ATOMICFETCHOR:
+  case IR::OP_ATOMICFETCHXOR: {
+    const auto ValWrap = ConsumerOp->Args[0];
+    const auto AddrWrap = ConsumerOp->Args[1];
+    if (IsInlineConstant(ValWrap) || IR::PhysicalRegister(ValWrap) != ConstReg || IR::PhysicalRegister(AddrWrap) == ConstReg) {
+      return false;
+    }
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    const unsigned WidthBits = IR::OpSizeAsBits(OpSize);
+    const uint64_t WidthMask = OpSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << WidthBits) - 1ULL);
+    const uint64_t Masked = ConstVal & WidthMask;
+    const auto SubEmitSize = ConvertSubRegSize8(OpSize);
+    const auto MemSrc = GetReg(AddrWrap);
+    const auto Dst = GetReg(ConsumerNode);
+
+    if (CTX->HostFeatures.SupportsAtomics) {
+      if (ConsumerOp->Op == IR::OP_ATOMICFETCHSUB) {
+        if (Masked == 0) {
+          if (Emit) {
+            ldaddal(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc);
+          }
+          return true;
+        }
+        const uint64_t NegMasked = (0ULL - Masked) & Mask;
+        if (CountLoadConstInsns(NegMasked, Bits) <= CountLoadConstInsns(ConstVal, 64U)) {
+          if (Emit) {
+            LoadConstant(EmitSize, TMP2, NegMasked);
+            ldaddal(SubEmitSize, TMP2, Dst, MemSrc);
+          }
+          return true;
+        }
+        return false;
+      }
+      if (ConsumerOp->Op == IR::OP_ATOMICFETCHAND) {
+        if (Masked == WidthMask) {
+          if (Emit) {
+            ldclral(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc);
+          }
+          return true;
+        }
+        const uint64_t InvNarrow = (~Masked) & WidthMask;
+        const uint64_t InvWide = (~Masked) & Mask;
+        const uint64_t BestInv = CountLoadConstInsns(InvNarrow, Bits) <= CountLoadConstInsns(InvWide, Bits) ? InvNarrow : InvWide;
+        if (CountLoadConstInsns(BestInv, Bits) <= CountLoadConstInsns(ConstVal, 64U)) {
+          if (Emit) {
+            LoadConstant(EmitSize, TMP2, BestInv);
+            ldclral(SubEmitSize, TMP2, Dst, MemSrc);
+          }
+          return true;
+        }
+        return false;
+      }
+      if (Masked != 0) {
+        return false;
+      }
+      if (Emit) {
+        switch (ConsumerOp->Op) {
+        case IR::OP_ATOMICSWAP: ldswpal(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc); break;
+        case IR::OP_ATOMICFETCHADD: ldaddal(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc); break;
+        case IR::OP_ATOMICFETCHCLR: ldclral(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc); break;
+        case IR::OP_ATOMICFETCHOR: ldsetal(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc); break;
+        case IR::OP_ATOMICFETCHXOR: ldeoral(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc); break;
+        default: break;
+        }
+      }
+      return true;
+    }
+
+    // LLSC immediate folding when !SupportsAtomics.
+    enum class LLSCKind : uint8_t { None, StoreZero, StoreOld, AddImm, SubImm, AndImm, OrrImm, EorImm };
+    LLSCKind Kind = LLSCKind::None;
+    uint64_t ImmVal = 0;
+
+    if (ConsumerOp->Op == IR::OP_ATOMICSWAP) {
+      if (Masked == 0) {
+        Kind = LLSCKind::StoreZero;
+      }
+    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHADD || ConsumerOp->Op == IR::OP_ATOMICFETCHSUB) {
+      const bool IsSub = ConsumerOp->Op == IR::OP_ATOMICFETCHSUB;
+      const uint64_t NegW = (0ULL - Masked) & WidthMask;
+      if (Masked == 0) {
+        Kind = LLSCKind::StoreOld;
+      } else if (ARMEmitter::IsImmAddSub(Masked)) {
+        Kind = IsSub ? LLSCKind::SubImm : LLSCKind::AddImm;
+        ImmVal = Masked;
+      } else if (ARMEmitter::IsImmAddSub(NegW)) {
+        Kind = IsSub ? LLSCKind::AddImm : LLSCKind::SubImm;
+        ImmVal = NegW;
+      }
+    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHAND || ConsumerOp->Op == IR::OP_ATOMICFETCHCLR) {
+      const uint64_t KeepMask = ConsumerOp->Op == IR::OP_ATOMICFETCHAND ? Masked : ((~Masked) & WidthMask);
+      if (KeepMask == 0) {
+        Kind = LLSCKind::StoreZero;
+      } else if (KeepMask == WidthMask) {
+        Kind = LLSCKind::StoreOld;
+      } else if (ARMEmitter::Emitter::IsImmLogical(KeepMask, Bits)) {
+        Kind = LLSCKind::AndImm;
+        ImmVal = KeepMask;
+      } else if (WidthBits < Bits && ARMEmitter::Emitter::IsImmLogical(KeepMask | ((~WidthMask) & Mask), Bits)) {
+        Kind = LLSCKind::AndImm;
+        ImmVal = KeepMask | ((~WidthMask) & Mask);
+      }
+    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHOR) {
+      if (Masked == 0) {
+        Kind = LLSCKind::StoreOld;
+      } else if (ARMEmitter::Emitter::IsImmLogical(Masked, Bits)) {
+        Kind = LLSCKind::OrrImm;
+        ImmVal = Masked;
+      }
+    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHXOR) {
+      if (Masked == 0) {
+        Kind = LLSCKind::StoreOld;
+      } else if (ARMEmitter::Emitter::IsImmLogical(Masked, Bits)) {
+        Kind = LLSCKind::EorImm;
+        ImmVal = Masked;
+      }
+    }
+
+    if (Kind == LLSCKind::None) {
+      return false;
+    }
+    if (Emit) {
+      auto LoadDst = (Dst != MemSrc) ? Dst : TMP2.R();
+      ARMEmitter::BackwardLabel LoopTop;
+      (void)Bind(&LoopTop);
+      ldaxr(SubEmitSize, LoadDst, MemSrc);
+      ARMEmitter::Register StoreReg = TMP3.R();
+      switch (Kind) {
+      case LLSCKind::StoreZero: StoreReg = ARMEmitter::Reg::zr; break;
+      case LLSCKind::StoreOld: StoreReg = LoadDst; break;
+      case LLSCKind::AddImm: add(EmitSize, TMP3, LoadDst, ImmVal); break;
+      case LLSCKind::SubImm: sub(EmitSize, TMP3, LoadDst, ImmVal); break;
+      case LLSCKind::AndImm: and_(EmitSize, TMP3, LoadDst, ImmVal); break;
+      case LLSCKind::OrrImm: orr(EmitSize, TMP3, LoadDst, ImmVal); break;
+      case LLSCKind::EorImm: eor(EmitSize, TMP3, LoadDst, ImmVal); break;
+      default: break;
+      }
+      stlxr(SubEmitSize, TMP4, StoreReg, MemSrc);
+      (void)cbnz(EmitSize, TMP4, &LoopTop);
+      if (LoadDst != Dst) {
+        mov(EmitSize, Dst, LoadDst);
+      }
+    }
+    return true;
+  }
+
+  case IR::OP_CAS: {
+    const auto* Op = ConsumerOp->C<IR::IROp_CAS>();
+    const bool ExpIsConst = !IsInlineConstant(Op->Expected) && IR::PhysicalRegister(Op->Expected) == ConstReg;
+    const bool DesIsConst = !IsInlineConstant(Op->Desired) && IR::PhysicalRegister(Op->Desired) == ConstReg;
+    const bool AddrIsConst = !IsInlineConstant(Op->Addr) && IR::PhysicalRegister(Op->Addr) == ConstReg;
+    const uint32_t Uses = (ExpIsConst ? 1U : 0U) + (DesIsConst ? 1U : 0U);
+    if (AddrIsConst || Uses == 0 || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, Uses)) {
+      return false;
+    }
+    const uint64_t WidthMask = OpSize == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(OpSize)) - 1ULL);
+    const uint64_t Masked = ConstVal & WidthMask;
+    const auto SubEmitSize = ConvertSubRegSize8(OpSize);
+    const auto MemSrc = GetReg(Op->Addr);
+    const auto Dst = GetReg(ConsumerNode);
+
+    if (CTX->HostFeatures.SupportsAtomics) {
+      if (DesIsConst && !ExpIsConst) {
+        if (Masked != 0 || Dst == MemSrc) {
+          return false;
+        }
+        if (Emit) {
+          const auto Expected = GetReg(Op->Expected);
+          if (Dst == Expected) {
+            casal(SubEmitSize, Dst, ARMEmitter::Reg::zr, MemSrc);
+          } else {
+            mov(ARMEmitter::Size::i64Bit, Dst, Expected);
+            casal(SubEmitSize, Dst, ARMEmitter::Reg::zr, MemSrc);
+          }
+        }
+        return true;
+      }
+      if (ExpIsConst && (!DesIsConst || Masked == 0)) {
+        const auto Desired = DesIsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Desired);
+        const bool SavesInsn =
+          (Dst != GetReg(ConstNode)) || DesIsConst || (CountLoadConstInsns(Masked, Bits) < CountLoadConstInsns(ConstVal, 64U));
+        if (Dst != MemSrc && Dst != Desired && SavesInsn && CountLoadConstInsns(Masked, Bits) <= CountLoadConstInsns(ConstVal, 64U)) {
+          if (Emit) {
+            LoadConstant(EmitSize, Dst, Masked);
+            casal(SubEmitSize, Dst, Desired, MemSrc);
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // LLSC CAS immediate folding when !SupportsAtomics.
+    const bool CanFuseExp = ExpIsConst && ARMEmitter::IsImmAddSub(Masked);
+    const bool CanFuseDes = DesIsConst && Masked == 0;
+    if ((ExpIsConst && !CanFuseExp) || (DesIsConst && !CanFuseDes)) {
+      return false;
+    }
+    if (Emit) {
+      const auto Desired = DesIsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Desired);
+      const auto Expected = ExpIsConst ? ARMEmitter::Reg::zr : GetReg(Op->Expected);
+      const bool DirectDst = Dst != MemSrc && (ExpIsConst || Dst != Expected) && (DesIsConst || Dst != Desired);
+      const auto LoadDst = DirectDst ? Dst : TMP2.R();
+      ARMEmitter::BackwardLabel LoopTop;
+      ARMEmitter::ForwardLabel LoopNotExpected;
+      ARMEmitter::ForwardLabel LoopExpected;
+      (void)Bind(&LoopTop);
+      ldaxr(SubEmitSize, LoadDst, MemSrc);
+      if (ExpIsConst) {
+        cmp(EmitSize, LoadDst, Masked);
+      } else if (OpSize == IR::OpSize::i8Bit) {
+        cmp(EmitSize, LoadDst, Expected, ARMEmitter::ExtendedType::UXTB, 0);
+      } else if (OpSize == IR::OpSize::i16Bit) {
+        cmp(EmitSize, LoadDst, Expected, ARMEmitter::ExtendedType::UXTH, 0);
+      } else {
+        cmp(EmitSize, LoadDst, Expected);
+      }
+      (void)b(ARMEmitter::Condition::CC_NE, &LoopNotExpected);
+      stlxr(SubEmitSize, TMP3, Desired, MemSrc);
+      (void)cbnz(EmitSize, TMP3, &LoopTop);
+      if (LoadDst != Dst) {
+        mov(EmitSize, Dst, LoadDst);
+      }
+      (void)b(&LoopExpected);
+      (void)Bind(&LoopNotExpected);
+      if (LoadDst != Dst) {
+        mov(EmitSize, Dst, LoadDst);
+      }
+      clrex();
+      (void)Bind(&LoopExpected);
+    }
+    return true;
+  }
+
+  case IR::OP_SETROUNDINGMODE: {
+    const auto* Op = ConsumerOp->C<IR::IROp_SetRoundingMode>();
+    if (!Op->SetDAZ) {
+      return false;
+    }
+    const bool RMIsConst = !IsInlineConstant(Op->RoundMode) && IR::PhysicalRegister(Op->RoundMode) == ConstReg;
+    const bool MXCSRIsConst = !Op->MXCSR.IsInvalid() && !IsInlineConstant(Op->MXCSR) && IR::PhysicalRegister(Op->MXCSR) == ConstReg;
+    const uint32_t Uses = (RMIsConst ? 1U : 0U) + (MXCSRIsConst ? 1U : 0U);
+    if (Uses == 0 || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, Uses)) {
+      return false;
+    }
+    if (Emit) {
+      auto& Stub = AddOpStub(&Arm64JITCore::EmitSetRoundingModeStub, ConsumerOp, ConsumerNode);
+      uint64_t InlineRM = 0;
+      const bool HasRMConst = RMIsConst || IsInlineConstant(Op->RoundMode, &InlineRM);
+      const uint64_t ConstRM = RMIsConst ? ConstVal : InlineRM;
+
+      if (HasRMConst) {
+        mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+        if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+          const uint32_t ArmBits = static_cast<uint32_t>((ConstRM & 4ULL) | ((ConstRM & 1ULL) << 1) | ((ConstRM >> 1) & 1ULL));
+          if (ArmBits == 0) {
+            and_(ARMEmitter::Size::i32Bit, TMP3, TMP1, 7U << 22);
+          } else if (ArmBits == 5) {
+            eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, 4U << 22);
+            eor(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 22);
+            and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+          } else {
+            eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, static_cast<uint64_t>(ArmBits) << 22);
+            and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+          }
+        } else {
+          if ((ConstRM & 4ULL) != 0) {
+            eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, 1U << 24);
+            and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 24);
+          } else {
+            and_(ARMEmitter::Size::i32Bit, TMP3, TMP1, 1U << 24);
+          }
+        }
+      } else {
+        auto Src = GetReg(Op->RoundMode);
+        if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+          rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
+          bfxil(ARMEmitter::Size::i32Bit, TMP2, Src, 2, 1);
+          mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+          eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, TMP2, ARMEmitter::ShiftType::ROR, 8);
+          and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+        } else {
+          mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+          eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, Src, ARMEmitter::ShiftType::LSL, 22);
+          and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 24);
+        }
+      }
+      if (HostSupportsAFP) {
+        uint64_t InlineMXCSR = 0;
+        const bool HasMXCSRConst = MXCSRIsConst || IsInlineConstant(Op->MXCSR, &InlineMXCSR);
+        const uint64_t ConstMXCSR = MXCSRIsConst ? ConstVal : InlineMXCSR;
+        if (HasMXCSRConst) {
+          if ((ConstMXCSR & (1ULL << 6)) != 0) {
+            eor(ARMEmitter::Size::i32Bit, TMP2, TMP1, 1);
+            bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0, 1);
+          } else {
+            bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP1, 0, 1);
+          }
+        } else {
+          auto MXCSR = GetReg(Op->MXCSR);
+          eor(ARMEmitter::Size::i32Bit, TMP2, TMP1, MXCSR, ARMEmitter::ShiftType::LSR, 6);
+          bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0, 1);
+        }
+      }
+      cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP3, &Stub.ColdLabel);
+      BindOrRestart(&Stub.ResumeLabel);
+    }
+    return true;
+  }
+
   default: return false;
   }
 }
@@ -2148,25 +2911,28 @@ bool Arm64JITCore::IsConstantFusedWithNext(IR::Ref ConstNode) {
     }                                                                                                                              \
   }
 
-#define DEF_SHIFTOP_WITH_CONSTANT(FEXOp, VarOp, ConstOp)                                       \
-  DEF_OP(FEXOp) {                                                                              \
-    auto Op = IROp->C<IR::IROp_##FEXOp>();                                                     \
-    const auto EmitSize = ConvertSize(IROp);                                                   \
-    const auto Dst = GetReg(Node);                                                             \
-                                                                                               \
-    uint64_t Const;                                                                            \
-    if (IsInlineConstant(Op->Src2, &Const)) {                                                  \
-      const auto Src1 = GetReg(Op->Src1);                                                      \
-      if ((static_cast<uint32_t>(Const) & (ARMEmitter::RegSizeInBits(EmitSize) - 1U)) == 0U) { \
-        if (EmitSize != ARMEmitter::Size::i64Bit || Dst != Src1) {                             \
-          mov(EmitSize, Dst, Src1);                                                            \
-        }                                                                                      \
-      } else {                                                                                 \
-        ConstOp(EmitSize, Dst, Src1, Const);                                                   \
-      }                                                                                        \
-    } else {                                                                                   \
-      VarOp(EmitSize, Dst, GetZeroableReg(Op->Src1), GetReg(Op->Src2));                        \
-    }                                                                                          \
+#define DEF_SHIFTOP_WITH_CONSTANT(FEXOp, VarOp, ConstOp)                                                                           \
+  DEF_OP(FEXOp) {                                                                                                                  \
+    if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) { \
+      return;                                                                                                                      \
+    }                                                                                                                              \
+    auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                         \
+    const auto EmitSize = ConvertSize(IROp);                                                                                       \
+    const auto Dst = GetReg(Node);                                                                                                 \
+                                                                                                                                   \
+    uint64_t Const;                                                                                                                \
+    if (IsInlineConstant(Op->Src2, &Const)) {                                                                                      \
+      const auto Src1 = GetReg(Op->Src1);                                                                                          \
+      if ((static_cast<uint32_t>(Const) & (ARMEmitter::RegSizeInBits(EmitSize) - 1U)) == 0U) {                                     \
+        if (EmitSize != ARMEmitter::Size::i64Bit || Dst != Src1) {                                                                 \
+          mov(EmitSize, Dst, Src1);                                                                                                \
+        }                                                                                                                          \
+      } else {                                                                                                                     \
+        ConstOp(EmitSize, Dst, Src1, Const);                                                                                       \
+      }                                                                                                                            \
+    } else {                                                                                                                       \
+      VarOp(EmitSize, Dst, GetZeroableReg(Op->Src1), GetReg(Op->Src2));                                                            \
+    }                                                                                                                              \
   }
 
 DEF_BINOP_WITH_CONSTANT(Add, add, add)
@@ -2902,6 +3668,9 @@ DEF_OP(Orlshr) {
 }
 
 DEF_OP(Ornror) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_Ornror>();
 
   const auto Dst = GetReg(Node);
@@ -2992,6 +3761,9 @@ DEF_OP(XornShift) {
 }
 
 DEF_OP(Ashr) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_Ashr>();
   const auto OpSize = IROp->Size;
   const auto EmitSize = ConvertSize(IROp);
@@ -3723,6 +4495,9 @@ void Arm64JITCore::FillNZCV() {
 
 // The outputs can be the registers of the guest. At a fault, every division leaves them as they were.
 DEF_OP(Div) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_Div>();
   const auto OpSize = IROp->Size;
 
@@ -3831,6 +4606,9 @@ void Arm64JITCore::EmitDiv128Stub(const IR::IROp_Header* IROp, IR::Ref Node) {
 }
 
 DEF_OP(UDiv) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_UDiv>();
   const auto OpSize = IROp->Size;
 

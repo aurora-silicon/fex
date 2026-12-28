@@ -26,6 +26,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -159,7 +160,7 @@ struct ExecEnv {
   static constexpr size_t DataMemSize = PageSize * 4;
   uint64_t SentinelStopRIP {0x0000'7FFF'DEAD'0000ULL};
 
-  explicit ExecEnv(bool DisableOpts) {
+  explicit ExecEnv(bool DisableOpts, bool SupportsAtomics = true) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -182,6 +183,7 @@ struct ExecEnv {
     HostFeatures.SupportsRPRES = false;
     HostFeatures.SupportsRCPC = true;
     HostFeatures.SupportsTSOImm9 = true;
+    HostFeatures.SupportsAtomics = SupportsAtomics;
     HostFeatures.ProcessFeatures.SupportsSVE128 = false;
     HostFeatures.ProcessFeatures.SupportsSVE256 = false;
     HostFeatures.ProcessFeatures.SupportsAVX = true;
@@ -996,5 +998,529 @@ TEST_CASE("ConstPropAndDeadStore - End-to-end x86-64 codegen and O0 vs Opt VIXL 
       CheckSnapshotsEqual(SnapO0, SnapOpt, EnvO0.StackPtr(), EnvOpt.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
                           reinterpret_cast<uint64_t>(EnvOpt.ScratchBase()), Mask);
     }
+  }
+}
+
+TEST_CASE("ConstPropAndDeadStore - Round 2 KnownBits, bitfields, bit-ops, shifted ALU, and multiply folds") {
+  SECTION("KnownOne/KnownZero CondJump folding, stale CodeBlock NumUses pruning, and Select/bitwise simplification") {
+    DirectIRHarness H;
+    auto* Entry = H.AddBlock(true, 0);
+    auto* PopTaken = H.AddBlock(false, 64);
+    auto* PopNotTaken = H.AddBlock(false, 128);
+    auto* OrTaken = H.AddBlock(false, 192);
+    auto* OrNotTaken = H.AddBlock(false, 256);
+    H.Emit.LinkCodeBlocks(Entry, PopTaken);
+    H.Emit.LinkCodeBlocks(PopTaken, PopNotTaken);
+    H.Emit.LinkCodeBlocks(PopNotTaken, OrTaken);
+    H.Emit.LinkCodeBlocks(OrTaken, OrNotTaken);
+
+    H.Emit.SetCurrentCodeBlock(Entry);
+    auto X = H.Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    // Popcount(i32Bit, x) is in [0..32], so bit 31 is provably 0 -> TSTNZ bit 31 always false.
+    auto Pop = H.Emit._Popcount(OpSize::i32Bit, X);
+    H.StoreReg(Pop, 2, RegClass::GPRFixed, OpSize::i64Bit);
+    H.Emit._CondJump(Pop, H.Emit._InlineConstant(31), PopTaken, PopNotTaken, CondClass::TSTNZ, OpSize::i32Bit);
+
+    H.Emit.SetCurrentCodeBlock(PopTaken);
+    H.Exit(0x1111);
+
+    H.Emit.SetCurrentCodeBlock(PopNotTaken);
+    auto X2 = H.Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    auto Y2 = H.Emit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    // Or(x, 0x8) has bit 3 KnownOne -> EQ with 0 is provably false; Or(Or(x, 0xF), 0x3) -> Or(x, 0xF);
+    // Andn(And(x, 0xF), 0xF0) -> And(x, 0xF); Select(EQ, Or(x, 1), 0, X, Y) -> Y.
+    auto Or8 = H.Emit._Or(OpSize::i64Bit, X2, H.Emit._InlineConstant(0x8));
+    auto OrF = H.Emit._Or(OpSize::i64Bit, X2, H.Emit._InlineConstant(0xF));
+    auto RedundantOr = H.Emit._Or(OpSize::i64Bit, OrF, H.Emit._InlineConstant(0x3));
+    H.StoreReg(RedundantOr, 3, RegClass::GPRFixed, OpSize::i64Bit);
+    auto AndF = H.Emit._And(OpSize::i64Bit, X2, H.Emit._InlineConstant(0xF));
+    auto RedundantAndn = H.Emit._Andn(OpSize::i64Bit, AndF, H.Emit._Constant(0xF0));
+    H.StoreReg(RedundantAndn, 4, RegClass::GPRFixed, OpSize::i64Bit);
+    auto Or1 = H.Emit._Or(OpSize::i64Bit, X2, H.Emit._InlineConstant(1));
+    auto SelFalse = H.Emit._Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Or1, H.Emit._InlineConstant(0), X2, Y2);
+    H.StoreReg(SelFalse, 5, RegClass::GPRFixed, OpSize::i64Bit);
+    H.Emit._CondJump(Or8, H.Emit._InlineConstant(0), OrTaken, OrNotTaken, CondClass::EQ, OpSize::i64Bit);
+
+    H.Emit.SetCurrentCodeBlock(OrTaken);
+    H.Exit(0x2222);
+
+    H.Emit.SetCurrentCodeBlock(OrNotTaken);
+    H.Exit(0x3333);
+
+    // Simulate SetJumpTarget leaving stale OP_CODEBLOCK::NumUses != 2 on dead blocks.
+    PopTaken->NumUses = 7;
+    OrTaken->NumUses = 5;
+
+    H.RunPass();
+
+    CHECK(H.CountOp(OP_CONDJUMP) == 0);
+    CHECK(H.CountOp(OP_SELECT) == 0);
+    CHECK(H.CountOp(OP_ANDN) == 0);
+    CHECK(H.CountBlocks() == 3);
+    CHECK(!H.HasInlineConstantVal(0x1111));
+    CHECK(!H.HasInlineConstantVal(0x2222));
+    CHECK(H.HasInlineConstantVal(0x3333));
+    Validation::CreateIRValidation()->Run(&H.Emit);
+  }
+
+  SECTION("Bitfield fusions, involutions, 16/64-bit Rev/CLZ/CTZ, and algebraic normalizations") {
+    DirectIRHarness H;
+    auto* Block = H.AddBlock(true, 0);
+    H.Emit.SetCurrentCodeBlock(Block);
+
+    auto X = H.Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    auto Y = H.Emit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+
+    // And(Lshr(x, 5), 0xFF) -> Bfe(x, 5, 8)
+    auto AndLshr = H.Emit._And(OpSize::i64Bit, H.Emit._Lshr(OpSize::i64Bit, X, H.Emit._InlineConstant(5)), H.Emit._InlineConstant(0xFF));
+    H.StoreReg(AndLshr, 2, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // And(Bfe(x, 4, 16), 0xFF) -> Bfe(x, 4, 8)
+    auto AndBfe = H.Emit._And(OpSize::i64Bit, H.Emit._Bfe(OpSize::i64Bit, 16, 4, X), H.Emit._InlineConstant(0xFF));
+    H.StoreReg(AndBfe, 3, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // Lshr(Lshl(x, 16), 24) -> Bfe(x, 8, 40)
+    auto ShiftBfe = H.Emit._Lshr(OpSize::i64Bit, H.Emit._Lshl(OpSize::i64Bit, X, H.Emit._InlineConstant(16)), H.Emit._InlineConstant(24));
+    H.StoreReg(ShiftBfe, 4, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // Ashr(Lshl(x, 48), 48) -> Sbfe(x, 0, 16)
+    auto ShiftSbfe = H.Emit._Ashr(OpSize::i64Bit, H.Emit._Lshl(OpSize::i64Bit, X, H.Emit._InlineConstant(48)), H.Emit._InlineConstant(48));
+    H.StoreReg(ShiftSbfe, 5, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // Sbfe(And(x, 0x7F), 0, 8) -> sign bit provably 0 and upper bits zero -> elides Sbfe
+    auto NonNeg = H.Emit._And(OpSize::i64Bit, X, H.Emit._InlineConstant(0x7F));
+    auto RedundantSbfe = H.Emit._Sbfe(OpSize::i64Bit, 8, 0, NonNeg);
+    H.StoreReg(RedundantSbfe, 6, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // Involutions: Rev(Rev(x)), Rbit(Rbit(x)), Not(Not(x)), Neg(Neg(x))
+    Ref Inv = H.Emit._Rev(OpSize::i64Bit, H.Emit._Rev(OpSize::i64Bit, X));
+    Inv = H.Emit._Rbit(OpSize::i64Bit, H.Emit._Rbit(OpSize::i64Bit, Inv));
+    Inv = H.Emit._Not(OpSize::i64Bit, H.Emit._Not(OpSize::i64Bit, Inv));
+    Inv = H.Emit._Neg(OpSize::i64Bit, H.Emit._Neg(OpSize::i64Bit, Inv));
+    H.StoreReg(Inv, 7, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // Constant Rev(i16Bit), CountLeadingZeroes(i16Bit & i64Bit), FindTrailingZeroes(i16Bit & i64Bit)
+    auto Rev16 = H.Emit._Rev(OpSize::i16Bit, H.Emit._Constant(0x1234));
+    auto Clz16 = H.Emit._CountLeadingZeroes(OpSize::i16Bit, H.Emit._Constant(0x0010));
+    auto Ctz16 = H.Emit._FindTrailingZeroes(OpSize::i16Bit, H.Emit._Constant(0x0010));
+    auto Clz64 = H.Emit._CountLeadingZeroes(OpSize::i64Bit, H.Emit._Constant(0x0001'0000ULL));
+    auto Ctz64 = H.Emit._FindTrailingZeroes(OpSize::i64Bit, H.Emit._Constant(0x0001'0000ULL));
+    H.StoreReg(Rev16, 8, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(Clz16, 9, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(Ctz16, 10, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(Clz64, 11, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(Ctz64, 12, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // Xor(x, -1) -> Not(x); And(x, Not(y)) -> Andn(x, y); Add(x, Neg(y)) -> Sub(x, y); Extr(x, x, 0) -> x
+    auto XorM1 = H.Emit._Xor(OpSize::i64Bit, X, H.Emit._Constant(static_cast<int64_t>(-1)));
+    auto AndNot = H.Emit._And(OpSize::i64Bit, X, H.Emit._Not(OpSize::i64Bit, Y));
+    auto AddNeg = H.Emit._Add(OpSize::i64Bit, X, H.Emit._Neg(OpSize::i64Bit, Y));
+    auto ExtrSelf = H.Emit._Extr(OpSize::i64Bit, X, X, 0);
+    H.StoreReg(XorM1, 13, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(AndNot, 14, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(AddNeg, 15, RegClass::GPRFixed, OpSize::i64Bit);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, ExtrSelf, 1000);
+
+    H.Exit(0x4444);
+    H.RunPass();
+
+    CHECK(H.CountOp(OP_LSHL) == 0);
+    CHECK(H.CountOp(OP_LSHR) == 0);
+    CHECK(H.CountOp(OP_ASHR) == 0);
+    CHECK(H.CountOp(OP_BFE) == 3);
+    CHECK(H.CountOp(OP_SBFE) == 1);
+    CHECK(H.CountOp(OP_REV) == 0);
+    CHECK(H.CountOp(OP_RBIT) == 0);
+    CHECK(H.CountOp(OP_COUNTLEADINGZEROES) == 0);
+    CHECK(H.CountOp(OP_FINDTRAILINGZEROES) == 0);
+    CHECK(H.CountOp(OP_EXTR) == 0);
+    CHECK(H.CountOp(OP_XOR) == 0);
+    CHECK(H.CountOp(OP_ADD) == 0);
+    CHECK(H.CountOp(OP_ANDN) == 1);
+    CHECK(H.CountOp(OP_SUB) == 1);
+    CHECK(H.HasConstantVal(0x3412));
+    CHECK(H.HasConstantVal(11));
+    CHECK(H.HasConstantVal(4));
+    CHECK(H.HasConstantVal(47));
+    CHECK(H.HasConstantVal(16));
+    Validation::CreateIRValidation()->Run(&H.Emit);
+  }
+
+  SECTION("Shifted ALU and multiply family constant/identity folds") {
+    DirectIRHarness H;
+    auto* Block = H.AddBlock(true, 0);
+    H.Emit.SetCurrentCodeBlock(Block);
+
+    auto X = H.Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    auto Acc = H.Emit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+
+    // Shifted ALU folds
+    auto ASConst = H.Emit._AddShift(OpSize::i64Bit, H.Emit._Constant(10), H.Emit._Constant(3), ShiftType::LSL, 2);         // 10 + 12 = 22
+    auto ASVar = H.Emit._AddShift(OpSize::i64Bit, X, H.Emit._Constant(5), ShiftType::LSL, 2);                              // Add(x, 20)
+    auto SSZero = H.Emit._SubShift(OpSize::i64Bit, X, H.Emit._Constant(0), ShiftType::LSL, 3);                             // x
+    auto AndSZero = H.Emit._AndShift(OpSize::i64Bit, X, H.Emit._Constant(0), ShiftType::LSR, 1);                           // 0
+    auto OrLshlZero = H.Emit._Orlshl(OpSize::i64Bit, X, H.Emit._Constant(0), 4);                                           // x
+    auto OrLshrConst = H.Emit._Orlshr(OpSize::i64Bit, H.Emit._Constant(0x100), H.Emit._Constant(0xF0), 4);                 // 0x10F
+    auto OrnRorConst = H.Emit._Ornror(OpSize::i64Bit, H.Emit._Constant(0), H.Emit._Constant(static_cast<int64_t>(-1)), 4); // 0
+
+    // Multiply family folds
+    auto MAZero = H.Emit._MulAdd(OpSize::i64Bit, X, H.Emit._Constant(0), Acc);
+    auto MAOne = H.Emit._MulAdd(OpSize::i64Bit, X, H.Emit._Constant(1), Acc);
+    auto MSOne = H.Emit._MulSub(OpSize::i64Bit, X, H.Emit._Constant(1), Acc);
+    auto MAConst = H.Emit._MulAdd(OpSize::i64Bit, H.Emit._Constant(6), H.Emit._Constant(7), H.Emit._Constant(5)); // 47
+    auto UMullC = H.Emit._UMull(H.Emit._Constant(0x10000ULL), H.Emit._Constant(0x10000ULL));                      // 1 << 32
+    auto SMullC = H.Emit._SMull(H.Emit._Constant(static_cast<int64_t>(-3)), H.Emit._Constant(9));                 // -27
+    auto UMulHZero = H.Emit._UMulH(OpSize::i64Bit, X, H.Emit._Constant(0));
+    auto MulHOne = H.Emit._MulH(OpSize::i64Bit, X, H.Emit._Constant(1)); // Ashr(x, 63)
+
+    H.StoreReg(ASConst, 2, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(ASVar, 3, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(SSZero, 4, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(AndSZero, 5, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(OrLshlZero, 6, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(OrLshrConst, 7, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(OrnRorConst, 8, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(MAZero, 9, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(MAOne, 10, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(MSOne, 11, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(MAConst, 12, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(UMullC, 13, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(SMullC, 14, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(UMulHZero, 15, RegClass::GPRFixed, OpSize::i64Bit);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, MulHOne, 1000);
+
+    H.Exit(0x5555);
+    H.RunPass();
+
+    CHECK(H.CountOp(OP_ADDSHIFT) == 0);
+    CHECK(H.CountOp(OP_SUBSHIFT) == 0);
+    CHECK(H.CountOp(OP_ANDSHIFT) == 0);
+    CHECK(H.CountOp(OP_ORLSHL) == 0);
+    CHECK(H.CountOp(OP_ORLSHR) == 0);
+    CHECK(H.CountOp(OP_ORNROR) == 0);
+    CHECK(H.CountOp(OP_MULADD) == 0);
+    CHECK(H.CountOp(OP_MULSUB) == 0);
+    CHECK(H.CountOp(OP_UMULL) == 0);
+    CHECK(H.CountOp(OP_SMULL) == 0);
+    CHECK(H.CountOp(OP_UMULH) == 0);
+    CHECK(H.CountOp(OP_MULH) == 0);
+    CHECK(H.CountOp(OP_ASHR) == 1);
+    CHECK(H.HasConstantVal(22));
+    CHECK(H.HasInlineConstantVal(20));
+    CHECK(H.HasConstantVal(0x10F));
+    CHECK(H.HasConstantVal(47));
+    CHECK(H.HasConstantVal(1ULL << 32));
+    CHECK(H.HasConstantVal(static_cast<uint64_t>(-27LL)));
+    Validation::CreateIRValidation()->Run(&H.Emit);
+  }
+}
+
+TEST_CASE("ConstPropAndDeadStore - Round 2 Flags, Memory, Atomics, Context, and >64-slot DCSE") {
+  SECTION("SubNZCV(x, x) known flags, NZCVSelectIncrement, conditional Neg, Adc/Sbb, and dead CondAdd/SubNZCV") {
+    DirectIRHarness H;
+    auto* Block = H.AddBlock(true, 0);
+    H.Emit.SetCurrentCodeBlock(Block);
+
+    auto X = H.Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    auto Y = H.Emit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+
+    // Dead CondAddNZCV / CondSubNZCV overwritten before any flag read -> eliminated.
+    H.Emit._CondAddNZCV(OpSize::i64Bit, X, Y, CondClass::EQ, 0);
+    H.Emit._CondSubNZCV(OpSize::i64Bit, X, Y, CondClass::NEQ, 0);
+
+    // SubNZCV(x, x) -> known NZCV: N=0, Z=1, C=1, V=0.
+    H.Emit._SubNZCV(OpSize::i64Bit, X, X);
+
+    // NZCVSelectIncrement(EQ, X, Y) -> X; NZCVSelectIncrement(NEQ, X, Y) -> Add(Y, 1)
+    auto SelIncT = H.Emit._NZCVSelectIncrement(OpSize::i64Bit, CondClass::EQ, X, Y);
+    auto SelIncF = H.Emit._NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, X, Y);
+    // Conditional Neg: EQ -> Neg(X, AL); NEQ -> X
+    auto NegT = H.Emit._Neg(OpSize::i64Bit, X, CondClass::EQ);
+    auto NegF = H.Emit._Neg(OpSize::i64Bit, X, CondClass::NEQ);
+    // Known C=1: Sbb(X, Y) -> Sub(X, Y); AdcZero(X) -> Add(X, 1)
+    auto SbbKnown = H.Emit._Sbb(OpSize::i64Bit, X, Y);
+    auto AdcZeroC1 = H.Emit._AdcZero(OpSize::i64Bit, X);
+    // Select(EQ, X, X, X, Y) -> X
+    auto SelfSel = H.Emit._Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, X, X, X, Y);
+
+    // AddNZCV(0, 0) -> known C=0: Adc(X, Y) -> Add(X, Y); AdcZero(X) -> X
+    H.Emit._AddNZCV(OpSize::i64Bit, H.Emit._Constant(0), H.Emit._Constant(0));
+    auto AdcC0 = H.Emit._Adc(OpSize::i64Bit, X, Y);
+    auto AdcZeroC0 = H.Emit._AdcZero(OpSize::i64Bit, X);
+
+    H.StoreReg(SelIncT, 2, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(SelIncF, 3, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(NegT, 4, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(NegF, 5, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(SbbKnown, 6, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(AdcZeroC1, 7, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(SelfSel, 8, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(AdcC0, 9, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(AdcZeroC0, 10, RegClass::GPRFixed, OpSize::i64Bit);
+
+    H.Exit(0x6666);
+    H.RunPass();
+
+    CHECK(H.CountOp(OP_CONDADDNZCV) == 0);
+    CHECK(H.CountOp(OP_CONDSUBNZCV) == 0);
+    CHECK(H.CountOp(OP_NZCVSELECTINCREMENT) == 0);
+    CHECK(H.CountOp(OP_SELECT) == 0);
+    CHECK(H.CountOp(OP_SBB) == 0);
+    CHECK(H.CountOp(OP_ADC) == 0);
+    CHECK(H.CountOp(OP_ADCZERO) == 0);
+    CHECK(H.CountOp(OP_NEG) == 1);
+    CHECK(H.CountOp(OP_SUB) == 1);
+    CHECK(H.CountOp(OP_ADD) == 3);
+    Validation::CreateIRValidation()->Run(&H.Emit);
+  }
+
+  SECTION("Memory address folding, 32-bit guard, atomics, Push/SetRoundingMode guards, indexed context, and >64-slot DCSE") {
+    DirectIRHarness H;
+    auto* Block = H.AddBlock(true, 0);
+    H.Emit.SetCurrentCodeBlock(Block);
+
+    auto Base = H.Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    auto SP = H.Emit._LoadRegister(4, RegClass::GPR, OpSize::i64Bit);
+    auto Exp = H.Emit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+
+    // 64-bit Add(Base, 16) folded into LoadMem(Offset=8) -> Offset=24, LoadMemSigned, StoreMem(0), Prefetch.
+    auto Base16 = H.Emit._Add(OpSize::i64Bit, Base, H.Emit._InlineConstant(16));
+    auto LM = H.Emit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base16, H.Emit._InlineConstant(8), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+    auto LMS = H.Emit._LoadMemSigned(OpSize::i64Bit, OpSize::i32Bit, Base16, H.Emit.Invalid(), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+    auto Zero = H.Emit._Constant(0);
+    auto SM = H.Emit._StoreMem(RegClass::GPR, OpSize::i64Bit, Zero, Base16, H.Emit.Invalid(), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+    auto PF = H.Emit._Prefetch(false, false, 1, Base16, H.Emit.Invalid(), MemOffsetType::SXTX, 1);
+    // Negative guard: OP_PREFETCH must not fold negative displacements into prfum.
+    auto BaseNeg = H.Emit._Sub(OpSize::i64Bit, Base, H.Emit._InlineConstant(256));
+    auto PFNeg = H.Emit._Prefetch(false, false, 1, BaseNeg, H.Emit.Invalid(), MemOffsetType::SXTX, 1);
+
+    // Negative guard: 32-bit Add(Base, 16) must NOT fold into 64-bit LoadMem offset.
+    auto Base32 = H.Emit._Add(OpSize::i32Bit, Base, H.Emit._InlineConstant(16));
+    auto LM32 = H.Emit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base32, H.Emit.Invalid(), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+
+    // Atomics: Sub(16)->Add(-16), And(~0xFF)->CLR(0xFF), CAS(Desired=0)->InlineConstant(0).
+    auto ASub = H.Emit._AtomicFetchSub(OpSize::i64Bit, H.Emit._Constant(16), Base);
+    auto AAnd = H.Emit._AtomicFetchAnd(OpSize::i64Bit, H.Emit._Constant(static_cast<int64_t>(~0xFFULL)), Base);
+    auto CasZ = H.Emit._CAS(OpSize::i64Bit, Exp, H.Emit._Constant(0), Base);
+
+    // Push(0) must preserve OP_CONSTANT (never OP_INLINECONSTANT) for TryPostRAMerge safety.
+    auto PushZ = H.Emit._Push(OpSize::i64Bit, OpSize::i64Bit, H.Emit._Constant(0), SP);
+
+    // LoadContextIndexed / StoreContextIndexed with constant index -> direct LoadContext / StoreContext,
+    // except when the folded offset lands inside CPUState::xmm (which must stay indexed).
+    auto CIdx = H.Emit._Constant(2);
+    auto SafeCtxLoad = H.Emit._LoadContextIndexed(CIdx, OpSize::i64Bit, 1000, 8, RegClass::GPR);
+    H.Emit._StoreContextIndexed(LM, CIdx, OpSize::i64Bit, 1000, 8, RegClass::GPR);
+    auto XmmCtxLoad = H.Emit._LoadContextIndexed(
+      CIdx, OpSize::i64Bit, static_cast<uint32_t>(offsetof(FEXCore::Core::CPUState, xmm.avx.data[0])) - 16U, 8, RegClass::GPR);
+
+    // SetRoundingMode: SetDAZ=true inlines constants; SetDAZ=false preserves register operand.
+    auto SRMTrue = H.Emit._SetRoundingMode(H.Emit._Constant(0), true, H.Emit._Constant(0));
+    auto SRMFalse = H.Emit._SetRoundingMode(H.Emit._Constant(0), false, H.Emit.Invalid());
+
+    // StoreAPFLG inlines constant PF/AF.
+    auto SAP = H.Emit._StoreAPFLG(H.Emit._Constant(0), H.Emit._Constant(0), 3);
+
+    H.StoreReg(LMS, 2, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(LM32, 3, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(PushZ, 4, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(ASub, 5, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(AAnd, 6, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(CasZ, 7, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(SafeCtxLoad, 8, RegClass::GPRFixed, OpSize::i64Bit);
+    H.StoreReg(XmmCtxLoad, 9, RegClass::GPRFixed, OpSize::i64Bit);
+
+    // >64-slot DCSE: write 70 distinct fixed context offsets (starting at 1200) and overwrite #0 and #68.
+    for (uint32_t Slot = 0; Slot < 70; ++Slot) {
+      H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Base, 1200 + Slot * 8);
+    }
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Exp, 1200 + 0 * 8);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Exp, 1200 + 68 * 8);
+
+    H.Exit(0x7777);
+    H.RunPass();
+
+    auto View = H.Emit.ViewIR();
+    CHECK(View.GetNode(LM.first->Addr) == Base);
+    CHECK(View.GetOp<IROp_InlineConstant>(LM.first->Offset)->Constant == 24);
+    CHECK(View.GetNode(LMS.first->Addr) == Base);
+    CHECK(View.GetOp<IROp_InlineConstant>(LMS.first->Offset)->Constant == 16);
+    CHECK(View.GetNode(SM.first->Addr) == Base);
+    CHECK(View.GetOp<IROp_Header>(SM.first->Value)->Op == OP_INLINECONSTANT);
+    CHECK(View.GetNode(PF.first->Addr) == Base);
+    CHECK(View.GetOp<IROp_InlineConstant>(PF.first->Offset)->Constant == 16);
+    CHECK(View.GetNode(PFNeg.first->Addr) == BaseNeg);
+    CHECK(PFNeg.first->Offset.IsInvalid());
+    CHECK(View.GetNode(LM32.first->Addr) == Base32);
+    CHECK(H.CountOp(OP_ATOMICFETCHSUB) == 0);
+    CHECK(H.CountOp(OP_ATOMICFETCHADD) == 1);
+    CHECK(H.CountOp(OP_ATOMICFETCHAND) == 0);
+    CHECK(H.CountOp(OP_ATOMICFETCHCLR) == 1);
+    CHECK(View.GetOp<IROp_Header>(CasZ.first->Expected)->Op != OP_INLINECONSTANT);
+    CHECK(View.GetOp<IROp_Header>(CasZ.first->Desired)->Op == OP_INLINECONSTANT);
+    CHECK(View.GetOp<IROp_Header>(PushZ.first->Value)->Op == OP_CONSTANT);
+    CHECK(H.CountOp(OP_LOADCONTEXTINDEXED) == 1);
+    CHECK(H.CountOp(OP_STORECONTEXTINDEXED) == 0);
+    CHECK(View.GetOp<IROp_Header>(SRMTrue.first->RoundMode)->Op == OP_INLINECONSTANT);
+    CHECK(View.GetOp<IROp_Header>(SRMTrue.first->MXCSR)->Op == OP_INLINECONSTANT);
+    CHECK(View.GetOp<IROp_Header>(SRMFalse.first->RoundMode)->Op == OP_CONSTANT);
+    CHECK(View.GetOp<IROp_Header>(SAP.first->PF)->Op == OP_INLINECONSTANT);
+    CHECK(View.GetOp<IROp_Header>(SAP.first->AF)->Op == OP_INLINECONSTANT);
+    // 1 StoreContext from folded StoreContextIndexed(1016) + 70 unique + 1 kept duplicate (#68 beyond 64-slot tracking) = 72
+    // (slot #0's earlier dead StoreContext at 1200 was eliminated even with >64 total slots!).
+    CHECK(H.CountOp(OP_STORECONTEXT) == 72);
+    Validation::CreateIRValidation()->Run(&H.Emit);
+  }
+}
+
+TEST_CASE("ConstPropAndDeadStore - Round 2 End-to-end JIT codegen and O0 vs Opt VIXL differential verification") {
+  ExecEnv EnvO0(true, true);
+  ExecEnv EnvOptLSE(false, true);
+  ExecEnv EnvOptLLSC(false, false);
+
+  std::array<uint64_t, 16> BaseGPRs {};
+  std::array<std::array<uint64_t, 2>, 16> BaseXMMs {};
+  std::array<uint8_t, 256> BaseScratch {};
+  for (size_t i = 0; i < 16; ++i) {
+    BaseGPRs[i] = 0x1357'9BDF'2468'ACE0ULL + i * 0x0123'4567'89AB'CDEFULL;
+    BaseXMMs[i][0] = 0x1122'3344'5566'7788ULL ^ (i * 0x0F0F'0F0F'0F0F'0F0FULL);
+    BaseXMMs[i][1] = 0x99AA'BBCC'DDEE'FF00ULL ^ (i * 0x0102'0304'0506'0708ULL);
+  }
+  for (size_t i = 0; i < BaseScratch.size(); ++i) {
+    BaseScratch[i] = static_cast<uint8_t>((i * 53U + 11U) & 0xFFU);
+  }
+
+  // Case 1: Double push 0 (TryPostRAMerge -> OP_PUSHTWO + dead-const stp xzr), mov reg imm64, zero StoreMem + address folding
+  {
+    fextl::vector<uint8_t> Code;
+    // push 0; push 0; pop rax; pop rcx
+    EmitPushBytes(Code, {0x6A, 0x00, 0x6A, 0x00, 0x58, 0x59});
+    // mov r8, 0x123456789ABCDEF0; lea rdx, [rdi + 32]; mov qword [rdx], 0; mov qword [rdx + 8], 0; mov [rdx + 16], r8
+    EmitPushBytes(Code, {0x49, 0xB8, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12});
+    EmitPushBytes(Code, {0x48, 0x8D, 0x57, 0x20, 0x48, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00});
+    EmitPushBytes(Code, {0x48, 0xC7, 0x42, 0x08, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x89, 0x42, 0x10});
+    // sub rdx, rdi; ret
+    EmitPushBytes(Code, {0x48, 0x29, 0xFA, 0xC3});
+
+    auto SnapO0 = EnvO0.Run(Code, BaseGPRs, BaseXMMs, BaseScratch, 0);
+    auto SnapOpt = EnvOptLSE.Run(Code, BaseGPRs, BaseXMMs, BaseScratch, 0);
+    CheckSnapshotsEqual(SnapO0, SnapOpt, EnvO0.StackPtr(), EnvOptLSE.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
+                        reinterpret_cast<uint64_t>(EnvOptLSE.ScratchBase()));
+    const size_t OptInsns = EnvOptLSE.CompileInsnCount(Code, 1);
+    CHECK(OptInsns <= EnvO0.CompileInsnCount(Code, 1));
+    CHECK(OptInsns <= 18);
+  }
+
+  // Case 2: Power-of-2 UDiv / Div (32-bit & 64-bit) across signed/unsigned edge values + non-signext upper guard
+  {
+    const std::array<uint64_t, 8> EdgeVals {
+      0ULL,
+      1ULL,
+      7ULL,
+      0xFFFF'FFFF'FFFF'FFFFULL,
+      0xFFFF'FFFF'FFFF'FFF9ULL,
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::min()),
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::min()),
+    };
+
+    // 64-bit udiv by 8, 32-bit udiv by 16, 64-bit idiv by 64, 32-bit idiv by 4
+    fextl::vector<uint8_t> DivCode;
+    // mov rax, rbx; xor edx, edx; mov ecx, 8; div rcx; mov r8, rax; mov r9, rdx
+    EmitPushBytes(DivCode, {0x48, 0x89, 0xD8, 0x31, 0xD2, 0xB9, 0x08, 0x00, 0x00, 0x00, 0x48, 0xF7, 0xF1, 0x49, 0x89, 0xC0, 0x49, 0x89, 0xD1});
+    // mov eax, ebx; xor edx, edx; mov ecx, 16; div ecx; mov r10d, eax; mov r11d, edx
+    EmitPushBytes(DivCode, {0x89, 0xD8, 0x31, 0xD2, 0xB9, 0x10, 0x00, 0x00, 0x00, 0xF7, 0xF1, 0x41, 0x89, 0xC2, 0x41, 0x89, 0xD3});
+    // mov rax, rbx; cqo; mov ecx, 64; idiv rcx; mov r12, rax; mov r13, rdx
+    EmitPushBytes(DivCode, {0x48, 0x89, 0xD8, 0x48, 0x99, 0xB9, 0x40, 0x00, 0x00, 0x00, 0x48, 0xF7, 0xF9, 0x49, 0x89, 0xC4, 0x49, 0x89, 0xD5});
+    // mov eax, ebx; cdq; mov ecx, 4; idiv ecx; mov r14d, eax; mov r15d, edx; ret
+    EmitPushBytes(DivCode, {0x89, 0xD8, 0x99, 0xB9, 0x04, 0x00, 0x00, 0x00, 0xF7, 0xF9, 0x41, 0x89, 0xC6, 0x41, 0x89, 0xD7, 0xC3});
+
+    for (size_t i = 0; i < EdgeVals.size(); ++i) {
+      auto G = BaseGPRs;
+      G[FEXCore::X86State::REG_RBX] = EdgeVals[i];
+      auto SnapO0 = EnvO0.Run(DivCode, G, BaseXMMs, BaseScratch, 2);
+      auto SnapOpt = EnvOptLSE.Run(DivCode, G, BaseXMMs, BaseScratch, 2);
+      CheckSnapshotsEqual(SnapO0, SnapOpt, EnvO0.StackPtr(), EnvOptLSE.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
+                          reinterpret_cast<uint64_t>(EnvOptLSE.ScratchBase()), 0);
+    }
+    CHECK(EnvOptLSE.CompileInsnCount(DivCode, 9) < EnvO0.CompileInsnCount(DivCode, 9));
+
+    // Negative guard: non-zero upper dividend (edx = 1, eax = 16, ecx = 4 -> (2^32 + 16) / 4 = 0x40000004).
+    fextl::vector<uint8_t> WideDivCode;
+    // mov edx, 1; mov eax, 16; mov ecx, 4; div ecx; ret
+    EmitPushBytes(WideDivCode, {0xBA, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x10, 0x00, 0x00, 0x00, 0xB9, 0x04, 0x00, 0x00, 0x00, 0xF7, 0xF1, 0xC3});
+    auto SnapO0 = EnvO0.Run(WideDivCode, BaseGPRs, BaseXMMs, BaseScratch, 3);
+    auto SnapOpt = EnvOptLSE.Run(WideDivCode, BaseGPRs, BaseXMMs, BaseScratch, 3);
+    CHECK(SnapOpt.GPRs[FEXCore::X86State::REG_RAX] == 0x4000'0004ULL);
+    CheckSnapshotsEqual(SnapO0, SnapOpt, EnvO0.StackPtr(), EnvOptLSE.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
+                        reinterpret_cast<uint64_t>(EnvOptLSE.ScratchBase()), 0);
+  }
+
+  // Case 3: Constant atomics (lock sub/and/or/xor/xadd/cmpxchg desired=0 & non-zero) on BOTH LSE and LLSC
+  {
+    fextl::vector<uint8_t> AtomicCode;
+    // lock sub qword [rdi], 16
+    EmitPushBytes(AtomicCode, {0xF0, 0x48, 0x83, 0x2F, 0x10});
+    // lock and qword [rdi], -256
+    EmitPushBytes(AtomicCode, {0xF0, 0x48, 0x81, 0x27, 0x00, 0xFF, 0xFF, 0xFF});
+    // lock or qword [rdi], 0x55
+    EmitPushBytes(AtomicCode, {0xF0, 0x48, 0x83, 0x0F, 0x55});
+    // lock xor qword [rdi], 0x33
+    EmitPushBytes(AtomicCode, {0xF0, 0x48, 0x83, 0x37, 0x33});
+    // mov rdx, 5; lock xadd [rdi], rdx
+    EmitPushBytes(AtomicCode, {0xBA, 0x05, 0x00, 0x00, 0x00, 0xF0, 0x48, 0x0F, 0xC1, 0x17});
+    // Matching CAS with desired = 0: mov rax, [rdi]; xor ecx, ecx; lock cmpxchg [rdi], rcx
+    EmitPushBytes(AtomicCode, {0x48, 0x8B, 0x07, 0x31, 0xC9, 0xF0, 0x48, 0x0F, 0xB1, 0x0F});
+    // Mismatching CAS with desired = 42 on [rdi+8]: mov rax, 0xDEADBEEF; mov ecx, 42; lock cmpxchg [rdi+8], rcx; ret
+    EmitPushBytes(AtomicCode, {0xB8, 0xEF, 0xBE, 0xAD, 0xDE, 0xB9, 0x2A, 0x00, 0x00, 0x00, 0xF0, 0x48, 0x0F, 0xB1, 0x4F, 0x08, 0xC3});
+
+    auto SnapO0 = EnvO0.Run(AtomicCode, BaseGPRs, BaseXMMs, BaseScratch, 4);
+    auto SnapLSE = EnvOptLSE.Run(AtomicCode, BaseGPRs, BaseXMMs, BaseScratch, 4);
+    auto SnapLLSC = EnvOptLLSC.Run(AtomicCode, BaseGPRs, BaseXMMs, BaseScratch, 4);
+    CheckSnapshotsEqual(SnapO0, SnapLSE, EnvO0.StackPtr(), EnvOptLSE.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
+                        reinterpret_cast<uint64_t>(EnvOptLSE.ScratchBase()));
+    CheckSnapshotsEqual(SnapO0, SnapLLSC, EnvO0.StackPtr(), EnvOptLLSC.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
+                        reinterpret_cast<uint64_t>(EnvOptLLSC.ScratchBase()));
+  }
+
+  // Case 4: Exact-bit-pattern cvtsi2sd/cvtsi2ss constants + VDupFromGPR/VInsGPR zero & narrow masked fusion
+  {
+    fextl::vector<uint8_t> ConvCode;
+    // mov eax, 81920; cvtsi2sd xmm0, eax
+    EmitPushBytes(ConvCode, {0xB8, 0x00, 0x40, 0x01, 0x00, 0xF2, 0x0F, 0x2A, 0xC0});
+    // mov ecx, 98304; cvtsi2ss xmm1, ecx
+    EmitPushBytes(ConvCode, {0xB9, 0x00, 0x80, 0x01, 0x00, 0xF3, 0x0F, 0x2A, 0xC9});
+    // mov rdx, -1024; cvtsi2sd xmm2, rdx
+    EmitPushBytes(ConvCode, {0x48, 0xC7, 0xC2, 0x00, 0xFC, 0xFF, 0xFF, 0xF2, 0x48, 0x0F, 0x2A, 0xD2});
+    // mov r8, 0x8000000000000000 (INT64_MIN); cvtsi2sd xmm3, r8
+    EmitPushBytes(ConvCode, {0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xF2, 0x49, 0x0F, 0x2A, 0xD8});
+    // xor ecx, ecx; pinsrd xmm4, ecx, 1; mov edx, 0x1234; pinsrd xmm4, edx, 2; pinsrq xmm4, rcx, 1; ret
+    EmitPushBytes(ConvCode, {0x31, 0xC9, 0x66, 0x0F, 0x3A, 0x22, 0xE1, 0x01, 0xBA, 0x34, 0x12, 0x00, 0x00, 0x66,
+                             0x0F, 0x3A, 0x22, 0xE2, 0x02, 0x66, 0x48, 0x0F, 0x3A, 0x22, 0xE1, 0x01, 0xC3});
+
+    auto SnapO0 = EnvO0.Run(ConvCode, BaseGPRs, BaseXMMs, BaseScratch, 5);
+    auto SnapOpt = EnvOptLSE.Run(ConvCode, BaseGPRs, BaseXMMs, BaseScratch, 5);
+    CheckSnapshotsEqual(SnapO0, SnapOpt, EnvO0.StackPtr(), EnvOptLSE.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
+                        reinterpret_cast<uint64_t>(EnvOptLSE.ScratchBase()), kFlagsNoAF);
+    const size_t OptConvInsns = EnvOptLSE.CompileInsnCount(ConvCode, 6);
+    CHECK(OptConvInsns <= EnvO0.CompileInsnCount(ConvCode, 6));
+    CHECK(OptConvInsns <= 24);
+  }
+
+  // Case 5: popcnt + js dead branch pruning, bswap involutions, and shift-mask bitfield extraction
+  {
+    fextl::vector<uint8_t> BitCode;
+    // popcnt eax, ebx; test eax, eax; js +3; add eax, 7
+    EmitPushBytes(BitCode, {0xF3, 0x0F, 0xB8, 0xC3, 0x85, 0xC0, 0x78, 0x03, 0x83, 0xC0, 0x07});
+    // mov rcx, rbx; bswap rcx; bswap rcx; shr rcx, 7; and ecx, 0xFFFF
+    EmitPushBytes(BitCode, {0x48, 0x89, 0xD9, 0x48, 0x0F, 0xC9, 0x48, 0x0F, 0xC9, 0x48, 0xC1, 0xE9, 0x07, 0x81, 0xE1, 0xFF, 0xFF, 0x00, 0x00});
+    // mov rdx, rbx; shl rdx, 13; sar rdx, 29; add rax, rcx; add rax, rdx; ret
+    EmitPushBytes(BitCode, {0x48, 0x89, 0xDA, 0x48, 0xC1, 0xE2, 0x0D, 0x48, 0xC1, 0xFA, 0x1D, 0x48, 0x01, 0xC8, 0x48, 0x01, 0xD0, 0xC3});
+
+    auto SnapO0 = EnvO0.Run(BitCode, BaseGPRs, BaseXMMs, BaseScratch, 7);
+    auto SnapOpt = EnvOptLSE.Run(BitCode, BaseGPRs, BaseXMMs, BaseScratch, 7);
+    CheckSnapshotsEqual(SnapO0, SnapOpt, EnvO0.StackPtr(), EnvOptLSE.StackPtr(), reinterpret_cast<uint64_t>(EnvO0.ScratchBase()),
+                        reinterpret_cast<uint64_t>(EnvOptLSE.ScratchBase()));
+    CHECK(EnvOptLSE.CompileInsnCount(BitCode, 8) < EnvO0.CompileInsnCount(BitCode, 8));
   }
 }
