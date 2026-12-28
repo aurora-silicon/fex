@@ -7,9 +7,11 @@
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <bit>
 #include <bitset>
 #include <cstddef>
 #include <memory_resource>
+#include <utility>
 namespace fex_pmr = std::pmr;
 #include <sys/user.h>
 
@@ -28,14 +30,14 @@ public:
 
   template<class U, class... Args>
   U* new_construct(Args&&... args) {
-    void* Ptr = do_allocate(sizeof(U), alignof(U));
-    return new (Ptr) U(args...);
+    void* Ptr = AllocateInternal(sizeof(U), alignof(U));
+    return new (Ptr) U(std::forward<Args>(args)...);
   }
 
   template<class U, class... Args>
   U* new_construct(U* Class, Args&&... args) {
-    void* Ptr = do_allocate(sizeof(U), alignof(U));
-    return new (Ptr) U(args...);
+    void* Ptr = AllocateInternal(sizeof(U), alignof(U));
+    return new (Ptr) U(std::forward<Args>(args)...);
   }
 
   size_t AmountAllocated() const {
@@ -43,17 +45,33 @@ public:
   }
 
 private:
-  void* do_allocate(std::size_t bytes, std::size_t alignment) override {
-    size_t PreviousAligned = FEXCore::AlignUp(LastAllocation, alignment);
-    size_t NewOffset = PreviousAligned + bytes;
-
-    if (NewOffset > Size) {
+  void* AllocateInternal(std::size_t bytes, std::size_t alignment) {
+    if (LastAllocation > Size) [[unlikely]] {
       return nullptr;
     }
+    const size_t Remaining = Size - LastAllocation;
 
-    LastAllocation = NewOffset;
+    size_t PreviousAligned;
+    if (std::has_single_bit(alignment)) [[likely]] {
+      const size_t Pad = (0 - LastAllocation) & (alignment - 1);
+      if (Pad > Remaining || bytes > Remaining - Pad) [[unlikely]] {
+        return nullptr;
+      }
+      PreviousAligned = LastAllocation + Pad;
+    } else {
+      PreviousAligned = FEXCore::AlignUp(LastAllocation, alignment);
+      if (PreviousAligned < LastAllocation || PreviousAligned > Size || bytes > Size - PreviousAligned) [[unlikely]] {
+        return nullptr;
+      }
+    }
+
+    LastAllocation = PreviousAligned + bytes;
 
     return reinterpret_cast<void*>(Begin + PreviousAligned);
+  }
+
+  void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+    return AllocateInternal(bytes, alignment);
   }
 
   void do_deallocate(void*, std::size_t, std::size_t) override {

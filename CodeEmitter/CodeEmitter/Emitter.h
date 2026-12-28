@@ -530,7 +530,7 @@ struct BackwardLabel {
  * Which means that a branch would jump forwards.
  */
 struct ForwardLabel {
-  enum class InstType {
+  enum class InstType : uint8_t {
     UNKNOWN,
     ADR,
     ADRP,
@@ -546,10 +546,60 @@ struct ForwardLabel {
     InstType Type = InstType::UNKNOWN;
   };
 
-  // The first element is stored separately to avoid allocations for simple cases
-  Reference FirstInst;
+  static constexpr uint8_t InlineCapacity = 3;
 
+  // Store up to InlineCapacity references inline in SoA layout to avoid heap
+  // allocations for typical labels while keeping BiDirectionalLabel at 64 bytes.
   fextl::vector<Reference> Insts;
+  uint8_t* InlineLocations[InlineCapacity];
+  InstType InlineTypes[InlineCapacity];
+  uint8_t InlineCount {};
+
+  ForwardLabel() noexcept = default;
+  ForwardLabel(const ForwardLabel& Other)
+    : Insts(Other.Insts)
+    , InlineCount(Other.InlineCount) {
+    for (uint8_t i = 0; i < InlineCount; ++i) {
+      InlineLocations[i] = Other.InlineLocations[i];
+      InlineTypes[i] = Other.InlineTypes[i];
+    }
+  }
+  ForwardLabel& operator=(const ForwardLabel& Other) {
+    if (this != &Other) {
+      Insts = Other.Insts;
+      InlineCount = Other.InlineCount;
+      for (uint8_t i = 0; i < InlineCount; ++i) {
+        InlineLocations[i] = Other.InlineLocations[i];
+        InlineTypes[i] = Other.InlineTypes[i];
+      }
+    }
+    return *this;
+  }
+  ForwardLabel(ForwardLabel&& Other) noexcept
+    : Insts(std::move(Other.Insts))
+    , InlineCount(Other.InlineCount) {
+    for (uint8_t i = 0; i < InlineCount; ++i) {
+      InlineLocations[i] = Other.InlineLocations[i];
+      InlineTypes[i] = Other.InlineTypes[i];
+    }
+    Other.InlineCount = 0;
+  }
+  ForwardLabel& operator=(ForwardLabel&& Other) noexcept {
+    if (this != &Other) {
+      Insts = std::move(Other.Insts);
+      InlineCount = Other.InlineCount;
+      for (uint8_t i = 0; i < InlineCount; ++i) {
+        InlineLocations[i] = Other.InlineLocations[i];
+        InlineTypes[i] = Other.InlineTypes[i];
+      }
+      Other.InlineCount = 0;
+    }
+    return *this;
+  }
+
+  [[gnu::noinline, gnu::cold]] void PushOverflow(uint8_t* Location, InstType Type) {
+    Insts.push_back(Reference {.Location = Location, .Type = Type});
+  }
 };
 
 /* This `BiDirectionalLabel` struct used for retaining a location for PC-Relative instructions.
@@ -562,16 +612,21 @@ struct BiDirectionalLabel {
 
   void Reset() {
     Backward.Location = nullptr;
-    Forward.FirstInst = {};
-    Forward.Insts.clear();
+    Forward.InlineCount = 0;
+    if (!Forward.Insts.empty()) [[unlikely]] {
+      Forward.Insts.clear();
+    }
   }
 };
 
 static inline void AddLocationToLabel(ForwardLabel* Label, ForwardLabel::Reference&& Location) {
-  if (Label->FirstInst.Location == nullptr) {
-    Label->FirstInst = Location;
+  const uint8_t Count = Label->InlineCount;
+  if (Count < ForwardLabel::InlineCapacity) [[likely]] {
+    Label->InlineLocations[Count] = Location.Location;
+    Label->InlineTypes[Count] = Location.Type;
+    Label->InlineCount = Count + 1;
   } else {
-    Label->Insts.push_back(Location);
+    Label->PushOverflow(Location.Location, Location.Type);
   }
 }
 
@@ -661,14 +716,13 @@ public:
     return true;
   }
 
-  [[nodiscard]] bool Bind(const ForwardLabel::Reference* Label) {
-    uint8_t* CurrentAddress = GetCursorAddress<uint8_t*>();
+  [[nodiscard]] bool BindAt(uint8_t* CurrentAddress, uint8_t* Location, ForwardLabel::InstType Type) {
     // Patch up the instructions
-    switch (Label->Type) {
+    switch (Type) {
     case ForwardLabel::InstType::ADR: {
-      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Label->Location);
+      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Location);
       int64_t Imm = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(Instruction);
-      if (!IsADRRange(Imm)) {
+      if (!IsADRRange(Imm)) [[unlikely]] {
         // Can't bind.
         return false;
       }
@@ -681,10 +735,10 @@ public:
       break;
     }
     case ForwardLabel::InstType::ADRP: {
-      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Label->Location);
+      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Location);
       int64_t Imm = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(Instruction);
 
-      if (!(IsADRPRange(Imm) && IsADRPAligned(Imm))) {
+      if (!(IsADRPRange(Imm) && IsADRPAligned(Imm))) [[unlikely]] {
         // Can't bind.
         return false;
       }
@@ -699,9 +753,9 @@ public:
       break;
     }
     case ForwardLabel::InstType::B: {
-      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Label->Location);
+      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Location);
       int64_t Imm = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(Instruction);
-      if (!(Imm >= -134217728 && Imm <= 134217724 && ((Imm & 0b11) == 0))) {
+      if (((static_cast<uint64_t>(Imm + (1LL << 27)) >> 28) | (static_cast<uint64_t>(Imm) & 0b11U)) != 0) [[unlikely]] {
         // Can't bind.
         return false;
       }
@@ -715,9 +769,9 @@ public:
       break;
     }
     case ForwardLabel::InstType::TEST_BRANCH: {
-      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Label->Location);
+      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Location);
       int64_t Imm = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(Instruction);
-      if (!(Imm >= -32768 && Imm <= 32764 && ((Imm & 0b11) == 0))) {
+      if (((static_cast<uint64_t>(Imm + (1LL << 15)) >> 16) | (static_cast<uint64_t>(Imm) & 0b11U)) != 0) [[unlikely]] {
         // Can't bind.
         return false;
       }
@@ -732,9 +786,9 @@ public:
     }
     case ForwardLabel::InstType::BC:
     case ForwardLabel::InstType::RELATIVE_LOAD: {
-      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Label->Location);
+      uint32_t* Instruction = reinterpret_cast<uint32_t*>(Location);
       int64_t Imm = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(Instruction);
-      if (!(Imm >= -1048576 && Imm <= 1048575 && ((Imm & 0b11) == 0))) {
+      if (((static_cast<uint64_t>(Imm + (1LL << 20)) >> 21) | (static_cast<uint64_t>(Imm) & 0b11U)) != 0) [[unlikely]] {
         // Can't bind.
         return false;
       }
@@ -747,7 +801,7 @@ public:
       break;
     }
     case ForwardLabel::InstType::LONG_ADDRESS_GEN: {
-      const auto* Instructions = reinterpret_cast<uint32_t*>(Label->Location);
+      const auto* Instructions = reinterpret_cast<uint32_t*>(Location);
       const auto ImmInstOne = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(&Instructions[0]);
       const auto ImmInstTwo = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(&Instructions[1]);
       const auto ImmInstThree = reinterpret_cast<int64_t>(CurrentAddress) - reinterpret_cast<int64_t>(&Instructions[2]);
@@ -796,16 +850,34 @@ public:
     return true;
   }
 
-  // Bind a forward label to a location.
-  // This walks all the instructions in the label's vector.
-  // Then backpatching all instructions that have used the label.
-  [[nodiscard]] bool Bind(ForwardLabel* Label) {
+  [[nodiscard]] bool Bind(const ForwardLabel::Reference* Label) {
+    return BindAt(GetCursorAddress<uint8_t*>(), Label->Location, Label->Type);
+  }
+
+  [[gnu::noinline, gnu::cold]] [[nodiscard]] bool BindOverflow(uint8_t* CurrentAddress, const ForwardLabel* Label) {
     bool Bound = true;
-    if (Label->FirstInst.Location) {
-      Bound &= Bind(&Label->FirstInst);
+    for (const auto& Inst : Label->Insts) {
+      Bound &= BindAt(CurrentAddress, Inst.Location, Inst.Type);
     }
-    for (auto& Inst : Label->Insts) {
-      Bound &= Bind(&Inst);
+    return Bound;
+  }
+
+  // Bind a forward label to a location.
+  // This walks all the instructions in the label's inline storage and overflow vector,
+  // backpatching all instructions that have used the label.
+  [[nodiscard]] bool Bind(ForwardLabel* Label) {
+    const uint8_t Count = Label->InlineCount;
+    if (Count == 0) {
+      return true;
+    }
+
+    uint8_t* const CurrentAddress = GetCursorAddress<uint8_t*>();
+    bool Bound = true;
+    for (uint8_t i = 0; i < Count; ++i) {
+      Bound &= BindAt(CurrentAddress, Label->InlineLocations[i], Label->InlineTypes[i]);
+    }
+    if (Count == ForwardLabel::InlineCapacity && !Label->Insts.empty()) [[unlikely]] {
+      Bound &= BindOverflow(CurrentAddress, Label);
     }
 
     return Bound;

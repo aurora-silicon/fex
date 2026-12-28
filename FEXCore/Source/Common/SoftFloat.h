@@ -46,9 +46,9 @@ struct FEX_PACKED X80SoftFloat {
     };
   } Top;
 
-  X80SoftFloat() {
-    memset(this, 0, sizeof(*this));
-  }
+  X80SoftFloat()
+    : Significand {0}
+    , Top {.Raw = 0} {}
   X80SoftFloat(uint16_t _Sign, uint16_t _Exponent, uint64_t _Significand)
     : Significand {_Significand}
     , Top {.Raw = static_cast<uint16_t>((_Exponent & 0x7FFF) | (_Sign << 15))} {}
@@ -356,9 +356,10 @@ struct FEX_PACKED X80SoftFloat {
   }
 
   FEXCore::VectorRegType ToVector() const {
-    FEXCore::VectorRegType Ret {};
-    memcpy(&Ret, this, sizeof(*this));
-    return Ret;
+    // Pack the 10-byte x87 value into a zero-extended 16-byte vector via two
+    // 64-bit words so ARM64 emits fmov/ldr + ins without a constant-pool mask.
+    const uint64_t Words[2] {Significand, Top.Raw};
+    return std::bit_cast<FEXCore::VectorRegType>(Words);
   }
 
   BIGFLOAT ToFMax(softfloat_state* state) const {
@@ -405,16 +406,34 @@ struct FEX_PACKED X80SoftFloat {
     return extF80_to_ui64(state, *this, state->roundingMode, false);
   }
 
+  static X80SoftFloat FromI32(const int32_t rhs) {
+    if (rhs == 0) {
+      return X80SoftFloat(0, 0, 0);
+    }
+    const bool Sign = rhs < 0;
+    const uint32_t Mag = Sign ? static_cast<uint32_t>(0U - static_cast<uint32_t>(rhs)) : static_cast<uint32_t>(rhs);
+    const int Shift = std::countl_zero(Mag);
+    return X80SoftFloat(Sign, static_cast<uint16_t>(0x3FFF + 31 - Shift), static_cast<uint64_t>(Mag) << (32 + Shift));
+  }
+
+  static X80SoftFloat FromUI64(const uint64_t rhs) {
+    if (rhs == 0) {
+      return X80SoftFloat(0, 0, 0);
+    }
+    const int Shift = std::countl_zero(rhs);
+    return X80SoftFloat(0, static_cast<uint16_t>(0x3FFF + 63 - Shift), rhs << Shift);
+  }
+
   void operator=(const int16_t rhs) {
-    *this = i32_to_extF80(rhs);
+    *this = FromI32(rhs);
   }
 
   void operator=(const int32_t rhs) {
-    *this = i32_to_extF80(rhs);
+    *this = FromI32(rhs);
   }
 
   void operator=(const uint64_t rhs) {
-    *this = ui64_to_extF80(rhs);
+    *this = FromUI64(rhs);
   }
 
 #if BIGFLOATSIZE == 10
@@ -448,13 +467,11 @@ struct FEX_PACKED X80SoftFloat {
 #endif
   }
 
-  X80SoftFloat(const int16_t rhs) {
-    *this = i32_to_extF80(rhs);
-  }
+  X80SoftFloat(const int16_t rhs)
+    : X80SoftFloat(FromI32(rhs)) {}
 
-  X80SoftFloat(const int32_t rhs) {
-    *this = i32_to_extF80(rhs);
-  }
+  X80SoftFloat(const int32_t rhs)
+    : X80SoftFloat(FromI32(rhs)) {}
 
   X80SoftFloat(const FEXCore::VectorRegType rhs) {
     memcpy(this, &rhs, sizeof(*this));
