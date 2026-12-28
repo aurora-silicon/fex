@@ -170,14 +170,19 @@ fextl::string GetServerSocketPath(bool ForceTmp) {
     // If we're forcing temporary directory usage then the server socket path has exceeded sun_path 108 byte limit.
     // pressure-vessel has its own $XDG_RUNTIME_DIR, but `/tmp` is the same folder inside and outside of it.
     // Every user can write there, so the socket goes in a folder that only this user can access.
+    // Let's be a bit nice and put some more metadata in the server socket path.
+    const std::string_view SteamID = getenv("SteamAppId") ?: "";
+    if (SteamID.find('/') != SteamID.npos) {
+      LogMan::Msg::EFmt("SteamAppId '{}' can't be used for the FEXServer socket: it would leave its folder", SteamID);
+      return {};
+    }
+
     Folder = fextl::fmt::format("/tmp/fex-{}", ::geteuid());
     if (!FHU::Filesystem::CreatePrivateDirectory(Folder)) {
       LogMan::Msg::EFmt("'{}' can't be used for the FEXServer socket: it must be a folder of this user with mode 0700", Folder);
       return {};
     }
 
-    // Let's be a bit nice and put some more metadata in the server socket path.
-    const auto SteamID = getenv("SteamAppId") ?: "";
     return fextl::fmt::format("{}/{}.FEXServer.Socket", Folder, SteamID);
   } else {
     // Under Steam the FEXServer's socket is a game-specific directory.
@@ -197,6 +202,10 @@ fextl::string GetUsableServerSocketPath() {
   if (Path.size() > sizeof(sockaddr_un::sun_path) - 1) {
     LogMan::Msg::EFmt("Socket path '{}' too large for Unix domain sockets. Moving to tmp", Path);
     Path = GetServerSocketPath(true);
+    if (Path.size() > sizeof(sockaddr_un::sun_path) - 1) {
+      LogMan::Msg::EFmt("Socket path '{}' is too large as well", Path);
+      return {};
+    }
   }
   return Path;
 }
@@ -206,9 +215,9 @@ int GetServerFD() {
 }
 
 bool IsPeerSameUser(int SocketFD) {
-  ucred Credentials {};
+  ucred Credentials {.uid = static_cast<uid_t>(-1)};
   socklen_t Size = sizeof(Credentials);
-  return getsockopt(SocketFD, SOL_SOCKET, SO_PEERCRED, &Credentials, &Size) == 0 && Credentials.uid == ::geteuid();
+  return getsockopt(SocketFD, SOL_SOCKET, SO_PEERCRED, &Credentials, &Size) == 0 && Size == sizeof(Credentials) && Credentials.uid == ::geteuid();
 }
 
 int ConnectToServer(ConnectionOption ConnectionOption) {

@@ -267,10 +267,12 @@ bool InitializeServerSocket(bool abstract) {
     unlink(ServerSocketName.c_str());
   }
 
-  // bind() creates the socket file with this umask. Mode 0600 keeps other users from connecting.
-  const auto OldMask = umask(0177);
+  // bind() creates the socket file with this umask. Mode 0600 keeps other users from connecting. An abstract socket has no file.
+  const auto OldMask = abstract ? 0 : umask(0177);
   auto Acceptor = fasio::tcp_acceptor::create(Reactor, abstract, ServerSocketName);
-  umask(OldMask);
+  if (!abstract) {
+    umask(OldMask);
+  }
   if (!Acceptor) {
     LogMan::Msg::EFmt("Failed to create FEXServer socket: error {} ({})", errno, strerror(errno));
     return false;

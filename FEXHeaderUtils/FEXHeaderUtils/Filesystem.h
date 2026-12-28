@@ -92,17 +92,21 @@ inline CreateDirectoryResult CreateDirectory(const fextl::string& Path) {
  *
  * Another user can create the path first. It is only used if it is a directory, not a link, with this owner and mode 0700.
  *
- * @param Path The path to create a directory at.
+ * @param Path The path to create a directory at. Must not end with a `/`, because lstat would then follow a link.
  *
  * @return True if the directory was created or already exists, and is private.
  */
 inline bool CreatePrivateDirectory(const fextl::string& Path) {
+  if (Path.ends_with('/')) {
+    return false;
+  }
+
   if (::mkdir(Path.c_str(), 0700) != 0 && errno != EEXIST) {
     return false;
   }
 
   struct stat buf;
-  return ::lstat(Path.c_str(), &buf) == 0 && S_ISDIR(buf.st_mode) && buf.st_uid == ::geteuid() && (buf.st_mode & 0777) == 0700;
+  return ::lstat(Path.c_str(), &buf) == 0 && S_ISDIR(buf.st_mode) && buf.st_uid == ::geteuid() && (buf.st_mode & 07777) == 0700;
 }
 
 /**

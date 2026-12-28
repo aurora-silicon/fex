@@ -592,11 +592,26 @@ TEST_CASE("FEXServerStart - A socket path that is too long moves to a private fo
   FEXServerClient::UnlinkServerSocketPath();
   CHECK_FALSE(std::filesystem::exists(SocketPath));
 
+  // The app number comes from the environment. It can neither leave the folder nor make the path too long again.
+  for (const auto& ID : {std::string {"../fex-elsewhere"}, std::string(sizeof(sockaddr_un::sun_path), '1')}) {
+    setenv("SteamAppId", ID.c_str(), 1);
+    CHECK(FEXServerClient::GetUsableServerSocketPath().empty());
+  }
+  setenv("SteamAppId", Test.Root.filename().c_str(), 1);
+
   // A folder that others can open isn't used, and nothing waits for a FEXServer that can't have a socket.
   chmod(Folder.c_str(), 0755);
   CHECK(FEXServerClient::GetServerSocketPath(true).empty());
   CHECK(FEXServerClient::StartServer("") == -1);
   chmod(Folder.c_str(), 0700);
   unsetenv("SteamAppId");
+}
+#else
+TEST_CASE("FEXServerStart - A socket path that is too long in the temp folder too isn't used") {
+  ServerTest Test;
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_SERVERSOCKETPATH, "");
+  setenv("XDG_RUNTIME_DIR", std::string(sizeof(sockaddr_un::sun_path), 'x').c_str(), 1);
+  CHECK(FEXServerClient::GetUsableServerSocketPath().empty());
+  setenv("XDG_RUNTIME_DIR", Test.Root.c_str(), 1);
 }
 #endif
