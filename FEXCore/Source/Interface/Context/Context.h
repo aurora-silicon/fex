@@ -468,6 +468,7 @@ public:
   // concurrent multi-threaded compiles of distinct RIPs never false-share adjacent buckets.
   struct alignas(128) PaddedEntryCompileLock {
     FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
+    std::atomic<uint64_t> CompletedEpoch {};
   };
   static_assert(sizeof(PaddedEntryCompileLock) == 128);
   // Taken while compiling a guest entry, by hash of its RIP. See CompileBlockLocked.
@@ -518,7 +519,8 @@ public:
     bool HasCrossImageROPage;
   };
   [[nodiscard]]
-  GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst);
+  GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst,
+                              bool* OutHasInlineSMC = nullptr);
 
   struct CompileCodeResult {
     CPU::CPUBackend::CompiledCode CompiledCode;
@@ -532,7 +534,8 @@ public:
     bool UsedLiveSMC;
   };
   [[nodiscard]]
-  CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
+  CompileCodeResult
+  CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0, bool* OutHasInlineSMC = nullptr);
   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
 #if (!defined(_WIN32) || defined(ARCHITECTURE_arm64ec)) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
   static constexpr uintptr_t NOFP_WAKE_CODE_MUTEX = 1ULL << 0;
@@ -579,8 +582,13 @@ public:
   uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
   bool TryInvalidateObsoleteBlockLocked(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
                                         uint64_t HostBlockBegin, bool SkipThreadSharedCheck);
-  bool TryReuseLiveOrVariantSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
-                                uint64_t FailedBlockBegin);
+  enum class SMCReuseResult : uint8_t {
+    NotReused,
+    StillActive,
+    Reused,
+  };
+  SMCReuseResult
+  TryReuseLiveOrVariantSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP, uint64_t FailedBlockBegin);
   uintptr_t TryActivateSMCVariantForCompile(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
 
   // Retired generations that still have links. Only RetireOldCodeBuffers uses this. Invalidation severs the links to the blocks that it
@@ -648,6 +656,10 @@ public:
 
   bool RequiresRelocatableConstants() const;
 
+  GuestToHostMap* GetSingleCodeBufferLookupCache() const {
+    return SingleCodeBufferLookupCache.load(std::memory_order_acquire);
+  }
+
 protected:
   void UpdateAtomicTSOEmulationConfig() {
     if (SupportsHardwareTSO) {
@@ -696,6 +708,10 @@ private:
 
   std::mutex CodeBufferListLock;
   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
+  // Non-null only when CodeBufferList contains a single live CodeBuffer, pointing to its
+  // GuestToHostMap so TryInvalidateObsoleteBlockLocked can bypass CodeBufferListLock.
+  std::atomic<GuestToHostMap*> SingleCodeBufferLookupCache {};
+  void UpdateSingleCodeBufferCacheLocked();
 
   // Every live or parked thread of this context. Maintained by CreateThread/DestroyThread; only used to kick threads
   // out of retired CodeBuffer generations. Locked after CodeInvalidationMutex, never before it.

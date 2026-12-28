@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <array>
+#include <span>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
@@ -176,23 +177,28 @@ bool InvalidationTracker::IsRangeReadOnly(uint64_t Address, uint64_t Size, uint6
   }
 
   // Fast-reject under shared_lock before issuing VirtualQuery syscalls if the range already
-  // overlaps tracked RWX, inline-SMC, or an in-flight unmapped section.
+  // overlaps tracked RWX, inline-SMC, or an in-flight unmapped section. When SameImageSection
+  // is not requested, an already-validated ReadOnlyTableIntervals enclosure returns immediately
+  // without issuing VirtualQuery syscalls (entries are purged on any protect/free/unmap/DEP change).
   {
     std::shared_lock Lock(IntervalsLock);
     if (RWXIntervals.Intersect(TableRange) || InlineSMCIntervals.Intersect(TableRange) ||
         (UnmappingSection.End != UnmappingSection.Offset && TableRange.Offset < UnmappingSection.End && TableRange.End > UnmappingSection.Offset)) {
       return false;
     }
+    if (!SameImageSection) {
+      const auto ROQuery = ReadOnlyTableIntervals.Query(TableRange.Offset);
+      if (ROQuery.Enclosed && ROQuery.Interval.End >= TableRange.End) {
+        return true;
+      }
+    }
   }
 
-  MEMORY_BASIC_INFORMATION CodeInfo {};
-  bool HasCodeImage = false;
-  if (SameImageSection && CodeAddress != 0 && VirtualQuery(reinterpret_cast<LPCVOID>(CodeAddress), &CodeInfo, sizeof(CodeInfo)) &&
-      CodeInfo.State == MEM_COMMIT && CodeInfo.Type == MEM_IMAGE && CodeInfo.AllocationBase != nullptr) {
-    HasCodeImage = true;
-  }
-
-  bool AllSameImage = HasCodeImage;
+  // Validate the target data range BEFORE querying CodeAddress so rejected writable/guard/mapped
+  // LICM candidates avoid paying a redundant second VirtualQuery syscall on CodeAddress.
+  bool AllImage = true;
+  void* TargetAllocBase = nullptr;
+  bool CodeInTargetRegion = false;
   const uint64_t End = Address + Size;
   uint64_t Cur = Address;
   while (Cur < End) {
@@ -207,14 +213,37 @@ bool InvalidationTracker::IsRangeReadOnly(uint64_t Address, uint64_t Size, uint6
     if (Info.State != MEM_COMMIT || !PureReadOnly || HasSpecialFlags || !IsPrivateOrImage) {
       return false;
     }
-    if (AllSameImage && (Info.Type != MEM_IMAGE || Info.AllocationBase != CodeInfo.AllocationBase)) {
-      AllSameImage = false;
-    }
-    const uint64_t RegionEnd = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
+    const uint64_t RegionBase = reinterpret_cast<uint64_t>(Info.BaseAddress);
+    const uint64_t RegionEnd = RegionBase + Info.RegionSize;
     if (RegionEnd <= Cur) {
       return false;
     }
+    if (SameImageSection && AllImage) {
+      if (Info.Type != MEM_IMAGE || Info.AllocationBase == nullptr) {
+        AllImage = false;
+      } else if (TargetAllocBase == nullptr) {
+        TargetAllocBase = Info.AllocationBase;
+      } else if (Info.AllocationBase != TargetAllocBase) {
+        AllImage = false;
+      }
+      if (AllImage && CodeAddress >= RegionBase && CodeAddress < RegionEnd) {
+        CodeInTargetRegion = true;
+      }
+    }
     Cur = std::min(RegionEnd, End);
+  }
+
+  bool AllSameImage = false;
+  if (SameImageSection && CodeAddress != 0 && AllImage && TargetAllocBase != nullptr) {
+    if (CodeInTargetRegion) {
+      AllSameImage = true;
+    } else {
+      MEMORY_BASIC_INFORMATION CodeInfo {};
+      if (VirtualQuery(reinterpret_cast<LPCVOID>(CodeAddress), &CodeInfo, sizeof(CodeInfo)) && CodeInfo.State == MEM_COMMIT &&
+          CodeInfo.Type == MEM_IMAGE && CodeInfo.AllocationBase == TargetAllocBase) {
+        AllSameImage = true;
+      }
+    }
   }
 
   // Check under shared_lock first so repeated jump-table checks on an already-tracked .rdata page
@@ -451,20 +480,40 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
       }
     }
 
-    if (InsertIfExecutableLocked(ProtInterval, Prot)) {
-      RefusedIntervals.Remove(ProtInterval);
-      UpdateHasRefusedIntervalsLocked();
-      if (ProtIsWritable(Prot) || (Prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
-        ReadOnlyTableIntervals.Remove(ProtInterval);
-      }
-      if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
-        const auto HostInterval = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
-        if (RWXIntervals.Intersect(HostInterval)) {
-          // On > 4 KiB hosts, making any 4 KiB sub-page writable restores Linux PROT_WRITE on
-          // the entire host page, and removing a sub-page from RWXIntervals makes the host page
-          // partial (requiring inline SMC). Invalidate sibling sub-pages on that host page too.
-          InvalidateRange = HostInterval;
+    if (EffectiveExec) {
+      // Capture whether any compiled block, cached NoExec stub, read-only table, or sibling
+      // >4 KiB host-page interval could possibly exist in ProtInterval BEFORE inserting it.
+      // Fresh executable allocations (VirtualAlloc RWX/RX) and the RW -> RX leg of W^X
+      // VirtualProtect toggles (where RX -> RW already removed XIntervals and invalidated)
+      // have zero tracked state and can skip global exclusive CodeInvalidationMutex +
+      // GuestToHostMap::WriteLock completely.
+      const bool HadPriorState = XIntervals.Intersect(ProtInterval) ||
+                                 (HasRefusedIntervals.load(std::memory_order_relaxed) && RefusedIntervals.Intersect(ProtInterval)) ||
+                                 ReadOnlyTableIntervals.Intersect(ProtInterval) || (Prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
+                                 (UnmappingSection.End != UnmappingSection.Offset && ProtInterval.Offset < UnmappingSection.End &&
+                                  ProtInterval.End > UnmappingSection.Offset);
+      const bool UseHostPage = HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE;
+      const auto HostInterval = UseHostPage ? FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize) : ProtInterval;
+      const bool SiblingNeedsInvalidate = UseHostPage && !HadPriorState &&
+                                          (EffectiveRWX ? (XIntervals.Intersect(HostInterval) || ReadOnlyTableIntervals.Intersect(HostInterval)) :
+                                                          RWXIntervals.Intersect(HostInterval));
+
+      InsertIfExecutableLocked(ProtInterval, Prot);
+      if (HadPriorState) {
+        RefusedIntervals.Remove(ProtInterval);
+        UpdateHasRefusedIntervalsLocked();
+        if (ProtIsWritable(Prot) || (Prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+          ReadOnlyTableIntervals.Remove(ProtInterval);
         }
+      }
+      if (!HadPriorState && !SiblingNeedsInvalidate) {
+        return false;
+      }
+      if (UseHostPage && RWXIntervals.Intersect(HostInterval)) {
+        // On > 4 KiB hosts, making any 4 KiB sub-page writable restores Linux PROT_WRITE on
+        // the entire host page, and removing a sub-page from RWXIntervals makes the host page
+        // partial (requiring inline SMC). Invalidate sibling sub-pages on that host page too.
+        InvalidateRange = HostInterval;
       }
       return true;
     } else if (XIntervals.Intersect(ProtInterval)) {
@@ -771,15 +820,12 @@ void InvalidationTracker::InvalidateBlock(FEXCore::Core::InternalThreadState* Ca
     // Only purge the calling thread's own L1/L2 entries so it picks up the replacement without walking
     // all threads or bumping CodeDrops.
     if (CallingThread) {
-      DroppedEntries.push_back(EntryRIP);
-      DroppedPages.push_back(EntryRIP >> 12);
-      if (FailingRIP != EntryRIP) {
-        DroppedEntries.push_back(FailingRIP);
-        if ((FailingRIP >> 12) != (EntryRIP >> 12)) {
-          DroppedPages.push_back(FailingRIP >> 12);
-        }
-      }
-      CTX.InvalidateThreadCachedBlock(CallingThread, DroppedEntries, DroppedPages, true);
+      std::array<uint64_t, 2> LocalEntries {EntryRIP, FailingRIP};
+      const size_t EntryCount = (FailingRIP != EntryRIP) ? 2 : 1;
+      std::array<uint64_t, 2> LocalPages {EntryRIP >> 12, FailingRIP >> 12};
+      const size_t PageCount = (FailingRIP != EntryRIP && LocalPages[1] != LocalPages[0]) ? 2 : 1;
+      CTX.InvalidateThreadCachedBlock(CallingThread, std::span<const uint64_t> {LocalEntries.data(), EntryCount},
+                                      std::span<const uint64_t> {LocalPages.data(), PageCount}, true);
     }
     return;
   }
@@ -906,10 +952,28 @@ void InvalidationTracker::InvalidateDataWriteInterval(uint64_t Address, uint64_t
 void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
   // The decoder protects a page before it reads it, so before it asks whether the page is executable. If this is the first code of a
   // view, its writable pages have to be learnt now. They would stay unprotected otherwise, and writes to this code go unnoticed.
-  const bool Known = [&]() {
+  // Combine the XIntervals check and non-RWX short-circuit under a single shared_lock so normal
+  // .text decodes do not acquire IntervalsLock twice when HasRWXIntervals is true.
+  bool Known = false;
+  bool SkipProtect = false;
+  {
     std::shared_lock Lock(IntervalsLock);
-    return XIntervals.Query(Address).Enclosed;
-  }();
+    Known = XIntervals.Query(Address).Enclosed;
+    if (Known) {
+      if (Size == 0 || SMCDetectionDisabled.load(std::memory_order_relaxed) || !HasRWXIntervals.load(std::memory_order_relaxed)) {
+        SkipProtect = true;
+      } else if (HostPageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+        const auto HostRange = FEXCore::WinInvalidation::AlignPageRange(Address, Size, HostPageSize);
+        SkipProtect = (HostRange.Offset == HostRange.End) || !RWXIntervals.Intersect(HostRange);
+      } else {
+        const auto End = FEXCore::WinInvalidation::SaturatingRangeEnd(Address, Size);
+        SkipProtect = !RWXIntervals.Intersect({Address, End});
+      }
+    }
+  }
+  if (SkipProtect) {
+    return;
+  }
   if (!Known) {
     std::unique_lock Lock(IntervalsLock);
     LearnExecutableViewLocked(Address);
@@ -949,24 +1013,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     // every compiled block on FaultHostRange already runs inline ValidateCode: skip wiping them.
     const bool Invalidated = AlreadyInlineSMC ? false : InvalidateIntervalInternalLocked(FaultHostBase, FaultHostEnd - FaultHostBase);
 
-    {
-      std::unique_lock ILock(IntervalsLock);
-      if (!RWXIntervals.Query(FaultAddress).Enclosed) {
-        return false;
-      }
-
-      if (Invalidated && !SMCDetectionDisabled.load(std::memory_order_relaxed) && !InlineSMCIntervals.Intersect(FaultHostRange)) {
-        const uint64_t NowTicks = GetSMCFaultClockTicks();
-        const uint64_t WindowTicks = GetSMCFaultWindowTicks();
-        if (SMCFaultTracker.RecordFault(FaultHostBase, NowTicks, WindowTicks)) {
-          if (HostPageSize <= FEXCore::Utils::FEX_PAGE_SIZE) {
-            InlineSMCIntervals.Insert(FaultHostRange);
-          } else {
-            PromoteHostPageToInlineSMCLocked(FaultHostBase, FaultHostEnd);
-          }
-        }
-      }
-
+    const auto UntrapLocked = [&]() {
       // Invalidate, then unprotect the faulting page with both CodeInvalidationMutex and IntervalsLock
       // held so concurrent VirtualProtect/VirtualFree or DEP changes cannot race with NtProtectVirtualMemory.
       if (HostPageSize <= FEXCore::Utils::FEX_PAGE_SIZE) {
@@ -978,6 +1025,36 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       } else {
         UntrapHostPageRWXLocked(FaultHostBase, FaultHostEnd);
       }
+    };
+
+    if (!Invalidated) {
+      // No interval-list or fault-tracker mutation needed (already inline-SMC or no compiled code
+      // invalidated): shared_lock still excludes all VirtualProtect/VirtualFree/DEP writers while
+      // allowing concurrent decoder readers during NtProtectVirtualMemory.
+      std::shared_lock ILock(IntervalsLock);
+      if (!RWXIntervals.Query(FaultAddress).Enclosed) {
+        return false;
+      }
+      UntrapLocked();
+    } else {
+      std::unique_lock ILock(IntervalsLock);
+      if (!RWXIntervals.Query(FaultAddress).Enclosed) {
+        return false;
+      }
+
+      if (!SMCDetectionDisabled.load(std::memory_order_relaxed) && !InlineSMCIntervals.Intersect(FaultHostRange)) {
+        const uint64_t NowTicks = GetSMCFaultClockTicks();
+        const uint64_t WindowTicks = GetSMCFaultWindowTicks();
+        if (SMCFaultTracker.RecordFault(FaultHostBase, NowTicks, WindowTicks)) {
+          if (HostPageSize <= FEXCore::Utils::FEX_PAGE_SIZE) {
+            InlineSMCIntervals.Insert(FaultHostRange);
+          } else {
+            PromoteHostPageToInlineSMCLocked(FaultHostBase, FaultHostEnd);
+          }
+        }
+      }
+
+      UntrapLocked();
     }
   }
 

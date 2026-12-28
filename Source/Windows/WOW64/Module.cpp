@@ -666,7 +666,7 @@ bool TryDirectDispatchWow64GuestException(FEXCore::Core::InternalThreadState* Th
   auto& Fault = Frame->SynchronousFaultData;
   const auto& Config = SignalDelegator->GetConfig();
 
-  if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV) {
+  if (Fault.FaultToTopAndGeneratedException && Fault.Signal == FEXCore::Core::FAULT_SIGSEGV && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_PF) {
     bool DroppedStale = false;
     {
       std::scoped_lock Lock(ThreadCreationMutex);
@@ -1191,14 +1191,18 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
       }
 
       if (IsDispatcher) {
-        std::scoped_lock Lock(ThreadCreationMutex);
-        if (InvalidationTracker->HandleStaleExecuteFault(Thread->CurrentFrame)) {
-          LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Thread->CurrentFrame->State.rip);
+        const auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
+        if (Fault.FaultToTopAndGeneratedException && Fault.Signal == FEXCore::Core::FAULT_SIGSEGV &&
+            Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_PF) {
+          std::scoped_lock Lock(ThreadCreationMutex);
+          if (InvalidationTracker->HandleStaleExecuteFault(Thread->CurrentFrame)) {
+            LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Thread->CurrentFrame->State.rip);
 
-          // The dispatcher has spilled the state before it raised this, so return there and look up the same address again
-          Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
-          Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
-          return true;
+            // The dispatcher has spilled the state before it raised this, so return there and look up the same address again
+            Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+            Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+            return true;
+          }
         }
       }
     }
