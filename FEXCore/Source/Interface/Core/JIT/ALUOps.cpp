@@ -4431,7 +4431,7 @@ ARMEmitter::ForwardLabel* Arm64JITCore::AddDivideErrorStub() {
   return &PendingDivideErrorStubs
             .emplace_back(PendingDivideErrorStub {
               .GuestEntryOffset = GuestOpcode.GuestEntryOffset,
-              .CarryInverted = GuestOpcode.CarryInverted,
+              .CarryInverted = GuestOpcode.CarryInverted != 0,
               .PinnedFPRSlots = CurrentPinnedSlots,
             })
             .Label;
