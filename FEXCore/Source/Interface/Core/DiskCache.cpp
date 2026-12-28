@@ -166,19 +166,35 @@ namespace DiskCache {
 
   // Entry keys contain 32 lowercase hex digits and zero padding. Only the all-0xFF metadata key has nonzero padding.
   static bool IsIndexRecordKey(const MesaFOZ::foz_payload_key& Key) {
-    constexpr size_t HexDigits = 32;
-    static constexpr uint8_t Padding[sizeof(Key.bytes) - HexDigits] {};
-    if (memcmp(Key.bytes + HexDigits, Padding, sizeof(Padding)) != 0) {
-      return std::all_of(std::begin(Key.bytes), std::end(Key.bytes), [](uint8_t Byte) { return Byte == 0xFF; });
+    static_assert(sizeof(Key.bytes) == 40);
+    uint64_t Tail {};
+    memcpy(&Tail, Key.bytes + 32, sizeof(Tail));
+    if (Tail != 0) {
+      if (Tail != ~0ULL) {
+        return false;
+      }
+      uint64_t AllOnes = ~0ULL;
+      for (size_t Offset = 0; Offset < 32; Offset += sizeof(uint64_t)) {
+        uint64_t Word {};
+        memcpy(&Word, Key.bytes + Offset, sizeof(Word));
+        AllOnes &= Word;
+      }
+      return AllOnes == ~0ULL;
     }
 
-    // Check the whole field without early exits so the compiler can validate multiple digits at once.
-    bool Valid = true;
-    for (size_t i = 0; i < HexDigits; ++i) {
-      const uint8_t Byte = Key.bytes[i];
-      Valid &= (Byte >= '0' && Byte <= '9') || (Byte >= 'a' && Byte <= 'f');
+    // Carry-free SWAR validation of 32 ASCII lowercase hex digits ('0'-'9', 'a'-'f') across 4 64-bit words.
+    constexpr uint64_t MSB = 0x8080808080808080ULL;
+    uint64_t ValidMask = MSB;
+    uint64_t HighBits = 0;
+    for (size_t Offset = 0; Offset < 32; Offset += sizeof(uint64_t)) {
+      uint64_t W {};
+      memcpy(&W, Key.bytes + Offset, sizeof(W));
+      HighBits |= W;
+      const uint64_t IsDigit = (W + 0x5050505050505050ULL) & ~(W + 0x4646464646464646ULL);
+      const uint64_t IsHex = (W + 0x1F1F1F1F1F1F1F1FULL) & ~(W + 0x1919191919191919ULL);
+      ValidMask &= (IsDigit | IsHex);
     }
-    return Valid;
+    return (HighBits & MSB) == 0 && ValidMask == MSB;
   }
 
   bool IndexedDB::Open(const fextl::string& CacheDBName, bool ReadOnly, bool AllowMapping) {
@@ -292,6 +308,9 @@ namespace DiskCache {
       }
     }
 
+    std::array<bool, NUM_INDEX_SHARDS> ShardSorted;
+    ShardSorted.fill(true);
+
     size_t ReadOffset = 0;
     while (ReadOffset + INDEX_RECORD_MIN_SIZE <= IndexData.size()) {
       const auto* Record = IndexData.data() + ReadOffset;
@@ -307,8 +326,16 @@ namespace DiskCache {
       const auto* FOZKey = reinterpret_cast<const MesaFOZ::foz_payload_key*>(Record);
       const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(Record + INDEX_RECORD_HEADER_SIZE);
       if (FOZKey->bytes[39] != 0xFF) {
-        auto& Shard = ShardedRecords[ShardForKey(IndexBlobCommon->hash)];
-        Shard.Records.push_back({IndexBlobCommon->hash, ReadOffset});
+        const uint64_t Key = IndexBlobCommon->hash;
+        const size_t ShardIdx = ShardForKey(Key);
+        auto& Shard = ShardedRecords[ShardIdx];
+        if (!Shard.Records.empty()) {
+          const auto& Prev = Shard.Records.back();
+          if (Key < Prev.LookupKey || (Key == Prev.LookupKey && ReadOffset < Prev.Offset)) {
+            ShardSorted[ShardIdx] = false;
+          }
+        }
+        Shard.Records.push_back({Key, ReadOffset});
         ++Shard.UnloadedCount;
       } else if (IndexBlobCommon->cache_db_file_offset <= IndexedCacheSize &&
                  IndexBlobCommon->size <= IndexedCacheSize - IndexBlobCommon->cache_db_file_offset) {
@@ -318,10 +345,14 @@ namespace DiskCache {
     }
 
     // The order by offset makes the newest of several copies of a block win.
-    for (auto& Shard : ShardedRecords) {
-      std::sort(Shard.Records.begin(), Shard.Records.end(), [](const IndexRecord& A, const IndexRecord& B) {
-        return A.LookupKey != B.LookupKey ? A.LookupKey < B.LookupKey : A.Offset < B.Offset;
-      });
+    // ReadOffset strictly increases during the scan, so already-monotonic shards skip std::sort.
+    for (size_t i = 0; i < NUM_INDEX_SHARDS; ++i) {
+      if (!ShardSorted[i]) {
+        auto& Shard = ShardedRecords[i];
+        std::sort(Shard.Records.begin(), Shard.Records.end(), [](const IndexRecord& A, const IndexRecord& B) {
+          return A.LookupKey != B.LookupKey ? A.LookupKey < B.LookupKey : A.Offset < B.Offset;
+        });
+      }
     }
   }
 
@@ -1461,7 +1492,6 @@ namespace DiskCache {
         .SparseGuestExtents = CopiedMainExtents,
         .Valid = true,
       };
-      MainMemoryBlob = LiveMain.MemoryBlob;
       MainLRUEntry = LiveMain.LRUEntry;
       MainEntryFootprint = It->second.MainEntryFootprint;
       MapPointer = It->second.MoreEntries.get();
@@ -1469,13 +1499,14 @@ namespace DiskCache {
         MoreEntriesIt = It->second.MoreEntries->begin();
       }
       if (MapPointer && MoreEntriesIt != It->second.MoreEntries->end()) {
+        MainMemoryBlob = LiveMain.MemoryBlob;
         Candidate = SnapshotEntry(MoreEntriesIt->second);
         BlobRef = MoreEntriesIt->second.MemoryBlob;
         LRUIter = MoreEntriesIt->second.LRUEntry;
         CurrentFootprint = MoreEntriesIt->first;
       } else {
         Candidate = MainSnapshot;
-        BlobRef = MainMemoryBlob;
+        BlobRef = LiveMain.MemoryBlob;
         LRUIter = MainLRUEntry;
         CurrentFootprint = MainEntryFootprint;
         TriedMainEntry = true;
@@ -1498,7 +1529,7 @@ namespace DiskCache {
           // if the current footprint is also the main entry's footprint, give main entry a shot next
           if (!TriedMainEntry && MoreEntriesIt->first == MainEntryFootprint) {
             Candidate = MainSnapshot;
-            BlobRef = MainMemoryBlob;
+            BlobRef = std::move(MainMemoryBlob);
             LRUIter = MainLRUEntry;
             CurrentFootprint = MainEntryFootprint;
             TriedMainEntry = true;
@@ -1512,7 +1543,7 @@ namespace DiskCache {
             break;
           } else {
             Candidate = MainSnapshot;
-            BlobRef = MainMemoryBlob;
+            BlobRef = std::move(MainMemoryBlob);
             LRUIter = MainLRUEntry;
             CurrentFootprint = MainEntryFootprint;
             TriedMainEntry = true;
@@ -1540,10 +1571,11 @@ namespace DiskCache {
       }
       GuestExtents = Candidate.SparseGuestExtents;
       if (GuestExtents.empty()) {
+        // Whole-block extent [0, Candidate.GuestSize) is already verified in-range by
+        // RangeInfo.Base <= GuestRIP and Available >= Candidate.GuestSize.
         WholeBlock = {0, Candidate.GuestSize};
         GuestExtents = WholeBlock;
-      }
-      {
+      } else {
         bool ExtentsInRange = true;
         const uint64_t RangeEnd = RangeInfo.Base + RangeInfo.Size;
         for (size_t i = 0; i < GuestExtents.size(); i += 2) {

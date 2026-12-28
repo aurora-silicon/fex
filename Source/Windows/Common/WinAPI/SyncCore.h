@@ -70,6 +70,11 @@ public:
     if (!AddressMatches(Address, Compare, Size)) [[likely]] {
       return true;
     }
+    // Zero-duration poll with matching value times out immediately without event-pool,
+    // bucket spinlock, or NT kernel wait syscall overhead.
+    if (HasTimeout && RelativeTimeout100ns >= 0) [[unlikely]] {
+      return false;
+    }
     return ParkOnAddressSlow(Address, Compare, Size, HasTimeout, RelativeTimeout100ns);
   }
 
@@ -85,7 +90,7 @@ public:
 
   void AcquireSRWLockExclusive(std::atomic<uint32_t>& State) {
     uint32_t Cur = 0;
-    if (State.compare_exchange_weak(Cur, SRW_WRITER, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
+    if (State.compare_exchange_strong(Cur, SRW_WRITER, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
       return;
     }
     AcquireSRWExclusiveSlow(State, Cur);
@@ -116,23 +121,23 @@ public:
         return;
       }
       // Lost race with a writer acquiring or setting SRW_WRITER_WAIT; undo our optimistic increment.
-      const uint32_t Prev = State.fetch_sub(1, std::memory_order_release);
-      if ((Prev & SRW_READERS) == 1 && (Prev & SRW_WAITERS)) {
-        if (State.fetch_and(~SRW_WAITERS, std::memory_order_relaxed) & SRW_WAITERS) {
-          UnparkBucket(GetBucket(&State), &State, true);
-        }
-      }
+      UndoOptimisticSharedAcquire(State);
     }
     AcquireSRWSharedSlow(State);
   }
 
   bool TryAcquireSRWLockShared(std::atomic<uint32_t>& State) {
-    uint32_t Cur = State.load(std::memory_order_relaxed);
-    while ((Cur & (SRW_WRITER | SRW_WRITER_WAIT)) == 0) {
-      if (State.compare_exchange_weak(Cur, Cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-        return true;
-      }
+    // Wait-free multi-reader fast path matching AcquireSRWLockShared: eliminates CAS retry
+    // loops under concurrent reader contention while keeping a read-only pre-check when
+    // a writer holds or is queued on the lock.
+    if ((State.load(std::memory_order_relaxed) & (SRW_WRITER | SRW_WRITER_WAIT)) != 0) [[unlikely]] {
+      return false;
     }
+    const uint32_t Old = State.fetch_add(1, std::memory_order_acquire);
+    if ((Old & (SRW_WRITER | SRW_WRITER_WAIT)) == 0) [[likely]] {
+      return true;
+    }
+    UndoOptimisticSharedAcquire(State);
     return false;
   }
 
@@ -193,6 +198,14 @@ public:
 
   bool SleepConditionVariableSRW(std::atomic<uint32_t>& CVState, std::atomic<uint32_t>& SRWState, bool HasTimeout,
                                  int64_t RelativeTimeout100ns, bool Shared) {
+    // Zero-timeout poll: preserve Windows SRW release/reacquire semantics without setting
+    // a stale CV_HAS_WAITERS bit (which would push the next Wake off its lock-free fast path)
+    // or allocating/waiting on a kernel event.
+    if (HasTimeout && RelativeTimeout100ns >= 0) [[unlikely]] {
+      Shared ? ReleaseSRWLockShared(SRWState) : ReleaseSRWLockExclusive(SRWState);
+      Shared ? AcquireSRWLockShared(SRWState) : AcquireSRWLockExclusive(SRWState);
+      return false;
+    }
     // Register waiter presence while still holding the SRW lock so any subsequent wake sees CV_HAS_WAITERS.
     const uint32_t Cur = CVState.fetch_or(CV_HAS_WAITERS, std::memory_order_seq_cst) | CV_HAS_WAITERS;
     Shared ? ReleaseSRWLockShared(SRWState) : ReleaseSRWLockExclusive(SRWState);
@@ -386,14 +399,27 @@ private:
     }
   }
 
+  void UndoOptimisticSharedAcquire(std::atomic<uint32_t>& State) {
+    const uint32_t Prev = State.fetch_sub(1, std::memory_order_release);
+    if ((Prev & SRW_READERS) == 1 && (Prev & SRW_WAITERS)) {
+      if (State.fetch_and(~SRW_WAITERS, std::memory_order_relaxed) & SRW_WAITERS) {
+        UnparkBucket(GetBucket(&State), &State, true);
+      }
+    }
+  }
+
   [[gnu::noinline, gnu::cold]] void AcquireSRWSharedSlow(std::atomic<uint32_t>& State) {
     uint32_t Cur = State.load(std::memory_order_relaxed);
     int Spins = 0;
     for (;;) {
       if ((Cur & (SRW_WRITER | SRW_WRITER_WAIT)) == 0) {
-        if (State.compare_exchange_weak(Cur, Cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+        // Wait-free reader re-entry after wake prevents CAS storms when a writer wakes many readers.
+        const uint32_t Old = State.fetch_add(1, std::memory_order_acquire);
+        if ((Old & (SRW_WRITER | SRW_WRITER_WAIT)) == 0) {
           return;
         }
+        UndoOptimisticSharedAcquire(State);
+        Cur = State.load(std::memory_order_relaxed);
         continue;
       }
       if (Spins < SRW_SPINS) {
@@ -421,6 +447,10 @@ private:
       size_t Count = 0;
       More = false;
       LockBucket(B);
+      if (B.WaiterCount.load(std::memory_order_relaxed) == 0) {
+        UnlockBucket(B);
+        return;
+      }
       for (Waiter* W = B.Head.Next; W != &B.Head;) {
         Waiter* Next = W->Next;
         if (W->Address == Address) {
@@ -458,6 +488,10 @@ private:
           if (State.compare_exchange_weak(Cur, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
             return;
           }
+          if (Cur == 2) {
+            break;
+          }
+          Ops::YieldCPU();
           continue;
         }
         if (Cur == 2) {

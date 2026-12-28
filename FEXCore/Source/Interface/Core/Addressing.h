@@ -144,6 +144,10 @@ struct AddrBaseCache {
         if ((CurInstIndex - Entries[i].LastUseInstIndex) > MaxWindow) {
           return nullptr;
         }
+        if (i == 0) {
+          Entries[0].LastUseInstIndex = CurInstIndex;
+          return Entries[0].Value;
+        }
         Entry Hit = Entries[i];
         Hit.LastUseInstIndex = CurInstIndex;
         for (size_t j = i; j > 0; --j) {
@@ -190,6 +194,10 @@ struct AddrBaseCache {
         if ((CurInstIndex - RIPAnchorEntries[i].LastUseInstIndex) > MaxWindow) {
           return nullptr;
         }
+        if (i == 0) {
+          RIPAnchorEntries[0].LastUseInstIndex = CurInstIndex;
+          return RIPAnchorEntries[0].Value;
+        }
         AnchorEntry Hit = RIPAnchorEntries[i];
         Hit.LastUseInstIndex = CurInstIndex;
         for (size_t j = i; j > 0; --j) {
@@ -221,6 +229,11 @@ struct AddrBaseCache {
       }
       if (!FitsResidual(Residual)) {
         continue;
+      }
+      if (i == 0) {
+        RIPAnchorEntries[0].LastUseInstIndex = CurInstIndex;
+        OutResidual = Residual;
+        return RIPAnchorEntries[0].Value;
       }
       AnchorEntry Hit = RIPAnchorEntries[i];
       Hit.LastUseInstIndex = CurInstIndex;
@@ -281,6 +294,10 @@ struct AddrBaseCache {
         if (!IsAnchorLive(AnchorEntries[i], CurInstIndex)) {
           return nullptr;
         }
+        if (i == 0) {
+          AnchorEntries[0].LastUseInstIndex = CurInstIndex;
+          return AnchorEntries[0].Value;
+        }
         AnchorEntry Hit = AnchorEntries[i];
         Hit.LastUseInstIndex = CurInstIndex;
         for (size_t j = i; j > 0; --j) {
@@ -309,6 +326,11 @@ struct AddrBaseCache {
       }
       if (!FitsResidual(Residual)) {
         continue;
+      }
+      if (i == 0) {
+        AnchorEntries[0].LastUseInstIndex = CurInstIndex;
+        OutResidual = Residual;
+        return AnchorEntries[0].Value;
       }
       AnchorEntry Hit = AnchorEntries[i];
       Hit.LastUseInstIndex = CurInstIndex;

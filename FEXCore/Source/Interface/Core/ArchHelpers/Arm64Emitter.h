@@ -16,6 +16,7 @@
 #include <CodeEmitter/Emitter.h>
 #include <CodeEmitter/Registers.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -141,6 +142,7 @@ protected:
   std::span<const ARMEmitter::Register> GeneralRegistersNotPreserved {};
   std::span<const ARMEmitter::VRegister> StaticFPRegisters {};
   std::span<const ARMEmitter::VRegister> GeneralFPRegisters {};
+  std::array<FEXCore::X86State::X86Reg, 32> ARMToX86RegMap {};
   uint32_t PairRegisters = 0;
 
   bool SupportCodeRelocations;
