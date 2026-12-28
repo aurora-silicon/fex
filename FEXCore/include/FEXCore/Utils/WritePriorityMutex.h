@@ -51,20 +51,20 @@ public:
   Mutex& operator=(Mutex&&) = delete;
 
   void lock() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+
     // Try a non-blocking lock first.
-    if (try_lock()) {
+    uint32_t Expected = 0;
+    if (AtomicFutex.compare_exchange_strong(Expected, WRITE_OWNED_BIT, std::memory_order_acq_rel, std::memory_order_acquire)) {
       return;
     }
 
-    // Try a quick WFE write-lock.
-    if (Attempt_WFE_WriteLock()) {
+    // Try a quick WFE write-lock only when no writer is already queued on the futex.
+    if ((Expected & WRITE_WAITER_COUNT_MASK) == 0 && Attempt_WFE_WriteLock()) {
       return;
     }
 
     // Still couldn't get it. Start waiting.
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-
-    uint32_t Expected {};
     uint32_t Desired {};
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     Expected = AtomicFutex.load(std::memory_order_relaxed);
@@ -577,26 +577,53 @@ private:
   bool Attempt_WFE_WriteLock() {
 #ifdef ARCHITECTURE_arm64
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    uint32_t Expected = AtomicFutex.load(std::memory_order_acquire);
+    if ((Expected & WRITE_WAITER_COUNT_MASK) != 0) {
+      return false;
+    }
+
     const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed();
     const auto Duration = GetWFESpinDuration();
 
     // Cap WFE wakeups so sustained reader traffic (which mutates Futex before WRITE_WAITER_INCREMENT
     // is published) exits promptly to set WRITE_WAITER_INCREMENT instead of bouncing ldaxr+wfe for 10 us.
     for (uint32_t Iter = 0; Iter < MAX_WRITE_WFE_ITERS; ++Iter) {
-      // One-shot attempt to wait for mask to be zero.
-      uint32_t Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, ~0U, 0U);
+      if (Iter != 0) {
+        Expected = AtomicFutex.load(std::memory_order_acquire);
+      }
       if (Expected == 0) {
-        // Try and grab the owned bit.
-        uint32_t Desired = WRITE_OWNED_BIT;
-        if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (AtomicFutex.compare_exchange_strong(Expected, WRITE_OWNED_BIT, std::memory_order_acq_rel, std::memory_order_acquire)) {
           return true;
         }
-      } else if ((Expected & WRITE_WAITER_COUNT_MASK) != 0) {
+      }
+      if ((Expected & WRITE_WAITER_COUNT_MASK) != 0) {
         // Another writer is already queued on the futex; join the queue instead of churning WFE.
         break;
       }
 
-      if ((Iter & 3U) == 3U && (FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
+      Expected = FEXCore::Utils::SpinWaitLock::LoadExclusive(&Futex);
+      if (Expected == 0) {
+        if (AtomicFutex.compare_exchange_strong(Expected, WRITE_OWNED_BIT, std::memory_order_acq_rel, std::memory_order_acquire)) {
+          return true;
+        }
+      } else if ((Expected & WRITE_WAITER_COUNT_MASK) == 0) {
+        Expected = FEXCore::Utils::SpinWaitLock::WFELoadAtomic(&Futex);
+        if (Expected == 0) {
+          if (AtomicFutex.compare_exchange_strong(Expected, WRITE_OWNED_BIT, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+          }
+        }
+      } else {
+        __asm__ volatile("clrex" ::: "memory");
+      }
+
+      if ((Expected & WRITE_WAITER_COUNT_MASK) != 0) {
+        break;
+      }
+
+      // Check the spin budget on every iteration: on ARM64 a single quiet WFE can sleep up to the
+      // ~100 us event-stream period, so skipping iterations would stretch the wait well past Duration.
+      if ((FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
         break;
       }
     }
@@ -612,26 +639,61 @@ private:
     //  - Attempt to acquire read-lock at that point.
     //  - Don't add read-waiters bit on failure, return false.
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    constexpr uint32_t WRITER_MASK = WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK;
+    auto ShouldBailToFutex = [](uint32_t Val) {
+      // While any writer is queued on the futex, readers cannot acquire until every queued writer
+      // wakes, runs, and drains WRITE_WAITER_COUNT_MASK to zero; spinning in WFE only causes monitor
+      // wake storms on every writer handoff. Likewise bail if readers are already queued.
+      return (Val & WRITE_WAITER_COUNT_MASK) != 0 || ((Val & READ_WAITER_BIT) != 0 && (Val & WRITE_OWNED_BIT) != 0);
+    };
+
+    uint32_t Expected = AtomicFutex.load(std::memory_order_acquire);
+    if (ShouldBailToFutex(Expected)) {
+      return false;
+    }
+
     const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed();
     const auto Duration = GetWFESpinDuration();
 
     for (uint32_t Iter = 0; Iter < MAX_READ_WFE_ITERS; ++Iter) {
-      // One-shot attempt to wait for mask to be zero.
-      uint32_t Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK, 0U);
-
-      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
+      if (Iter != 0) {
+        Expected = AtomicFutex.load(std::memory_order_acquire);
+      }
+      if ((Expected & WRITER_MASK) == 0) {
         if (try_lock_shared()) {
           return true;
         }
         Expected = AtomicFutex.load(std::memory_order_relaxed);
       }
-
-      if ((Expected & READ_WAITER_BIT) != 0 && (Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
-        // Readers are already queued waiting for a writer; sleep on futex instead of spinning WFE.
+      if (ShouldBailToFutex(Expected)) {
         break;
       }
 
-      if ((Iter & 3U) == 3U && (FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
+      Expected = FEXCore::Utils::SpinWaitLock::LoadExclusive(&Futex);
+      if ((Expected & WRITER_MASK) == 0) {
+        __asm__ volatile("clrex" ::: "memory");
+        if (try_lock_shared()) {
+          return true;
+        }
+        Expected = AtomicFutex.load(std::memory_order_relaxed);
+      } else if (!ShouldBailToFutex(Expected)) {
+        Expected = FEXCore::Utils::SpinWaitLock::WFELoadAtomic(&Futex);
+        if ((Expected & WRITER_MASK) == 0) {
+          if (try_lock_shared()) {
+            return true;
+          }
+          Expected = AtomicFutex.load(std::memory_order_relaxed);
+        }
+      } else {
+        __asm__ volatile("clrex" ::: "memory");
+      }
+
+      if (ShouldBailToFutex(Expected)) {
+        break;
+      }
+
+      // Check the spin budget on every iteration so a single quiet WFE cannot stretch past Duration.
+      if ((FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
         break;
       }
     }
