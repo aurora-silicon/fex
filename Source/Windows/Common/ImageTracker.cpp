@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
 #include <array>
 #include <mutex>
 #include <filesystem>
 #include <optional>
 #include <string_view>
-#include <cctype>
 
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -32,13 +32,23 @@ namespace FEX::Windows {
 static fextl::string ToLower(std::string_view String) {
   fextl::string Res;
   Res.resize(String.size());
-  std::transform(String.begin(), String.end(), Res.begin(), [](unsigned char c) { return std::tolower(c); });
+  for (size_t i = 0; i < String.size(); ++i) {
+    Res[i] = static_cast<char>(FEXCore::WinRuntime::AsciiToLower(static_cast<unsigned char>(String[i])));
+  }
   return Res;
 }
 
 FEXCore::CodeMapFileId ComputeCodeMapId(std::string_view FileName, uint32_t TimeDateStamp, uint32_t SizeOfImage) {
+  const uint64_t MetaMix = (static_cast<uint64_t>(SizeOfImage) << 32) | TimeDateStamp;
+  if (FileName.size() <= 256) {
+    std::array<char, 256> StackBuf;
+    for (size_t i = 0; i < FileName.size(); ++i) {
+      StackBuf[i] = static_cast<char>(FEXCore::WinRuntime::AsciiToLower(static_cast<unsigned char>(FileName[i])));
+    }
+    return XXH3_64bits(StackBuf.data(), FileName.size()) ^ MetaMix;
+  }
   const auto Norm {ToLower(FileName)};
-  return XXH3_64bits(Norm.data(), Norm.size()) ^ (static_cast<uint64_t>(SizeOfImage) << 32 | TimeDateStamp);
+  return XXH3_64bits(Norm.data(), Norm.size()) ^ MetaMix;
 }
 
 static void LoadImageVolatileMetadata(fextl::set<uint64_t>& VolatileInstructions, FEXCore::IntervalList<uint64_t>& VolatileValidRanges,
@@ -97,7 +107,20 @@ static fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> LoadImageRelocat
     return {};
   }
 
+  size_t TotalEntries = 0;
+  for (uint64_t Offset = 0; Offset + sizeof(IMAGE_BASE_RELOCATION) <= Size;) {
+    const auto* Block = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(RelocationBlocksBegin + Offset);
+    uint32_t EntryCount = 0;
+    uint64_t NextOffset = 0;
+    if (!FEXCore::WinRuntime::ParseRelocationBlockHeader(Offset, Size, Block->SizeOfBlock, EntryCount, NextOffset)) {
+      break;
+    }
+    TotalEntries += EntryCount;
+    Offset = NextOffset;
+  }
+
   fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Result;
+  Result.reserve(TotalEntries);
   uint64_t Offset = 0;
   while (Offset + sizeof(IMAGE_BASE_RELOCATION) <= Size) {
     const auto* Block = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(RelocationBlocksBegin + Offset);
@@ -141,7 +164,7 @@ ImageTracker::MappedImageInfo::MappedImageInfo(std::string_view Path, uint64_t A
 
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage) {
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
-  const fextl::string ModuleName {BaseName(Path)};
+  const std::string_view ModuleName {BaseName(Path)};
   const auto Module = reinterpret_cast<HMODULE>(Address);
   auto* Nt = reinterpret_cast<ArchImageNtHeaders*>(RtlImageNtHeader(Module));
   if (!Nt) {
@@ -157,14 +180,15 @@ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(s
       return fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> {};
     }();
     std::unique_lock Lk {ImagesLock};
-    auto [It, Inserted] = MappedImages.emplace(std::piecewise_construct, std::forward_as_tuple(Address),
-                                               std::forward_as_tuple(Path, Address, Nt, std::move(Relocations)));
-
-    if (!Inserted) {
-      return It->second.SectionInfo;
+    auto It = std::lower_bound(MappedImages.begin(), MappedImages.end(), Address,
+                               [](const MappedImageEntry& Entry, uint64_t Addr) { return Entry.BeginVA < Addr; });
+    if (It != MappedImages.end() && It->BeginVA == Address) {
+      return It->Info->SectionInfo;
     }
 
-    ImageInfo = &It->second;
+    auto NewInfo = fextl::make_unique<MappedImageInfo>(Path, Address, Nt, std::move(Relocations));
+    ImageInfo = NewInfo.get();
+    MappedImages.insert(It, MappedImageEntry {.BeginVA = Address, .EndVA = ImageInfo->SectionInfo.EndVA, .Info = std::move(NewInfo)});
   }
 
   auto ID = FEXCore::CodeMap::GetBaseFilename(ImageInfo->Info, false);
@@ -195,9 +219,11 @@ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(s
       LoadAOTImages(*ImageInfo);
     }
 
-    auto AOTImage = AOTImages.find(ID);
-    if (AOTImage != AOTImages.end() && AOTImage->second.CacheFile) {
-      CTX.GetCodeCache().EnableLoadedSection(nullptr, *AOTImage->second.CacheFile, ImageInfo->SectionInfo);
+    if (!AOTImages.empty()) {
+      auto AOTImage = AOTImages.find(ID);
+      if (AOTImage != AOTImages.end() && AOTImage->second.CacheFile) {
+        CTX.GetCodeCache().EnableLoadedSection(nullptr, *AOTImage->second.CacheFile, ImageInfo->SectionInfo);
+      }
     }
   }
 
@@ -207,15 +233,18 @@ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(s
     fextl::set<uint64_t> VolatileInstructions {};
     FEXCore::IntervalList<uint64_t> VolatileValidRanges {};
     LoadImageVolatileMetadata(VolatileInstructions, VolatileValidRanges, Module, Nt, Address, EndAddress);
-    if (auto It = ExtendedMetaData.find(ID); It != ExtendedMetaData.end()) {
-      FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
-    }
-    if (auto It = ExtendedMetaData.find(fextl::string {ModuleName}); It != ExtendedMetaData.end()) {
-      FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+    if (!ExtendedMetaData.empty()) {
+      if (auto It = ExtendedMetaData.find(ID); It != ExtendedMetaData.end()) {
+        FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+      }
+      if (auto It = ExtendedMetaData.find(fextl::string {ModuleName}); It != ExtendedMetaData.end()) {
+        FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+      }
     }
 
     if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
       LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
+      HasForceTSOInfo.store(true, std::memory_order_release);
       CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
     }
   }
@@ -224,33 +253,64 @@ std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::HandleImageMap(s
 }
 
 void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
-  fextl::vector<uint64_t> OverlappingKeys;
+  const uint64_t UnmapEnd = FEXCore::WinRuntime::ComputeUnmapEnd(Address, Size);
+  const auto HasOverlapLocked = [&]() {
+    if (MappedImages.empty()) {
+      return false;
+    }
+    auto It = std::upper_bound(MappedImages.begin(), MappedImages.end(), Address,
+                               [](uint64_t Addr, const MappedImageEntry& Entry) { return Addr < Entry.BeginVA; });
+    if (It != MappedImages.begin()) {
+      --It;
+    }
+    for (; It != MappedImages.end() && It->BeginVA < UnmapEnd; ++It) {
+      if (It->EndVA > Address) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   {
     std::shared_lock Lk {ImagesLock};
-    FEXCore::WinRuntime::CollectOverlappingImageKeys(
-      MappedImages, Address, Size, [](const MappedImageInfo& Entry) { return Entry.SectionInfo.EndVA; }, OverlappingKeys);
-    if (OverlappingKeys.empty() && CTX.IsHardwareTSOSupported()) {
+    if (!HasOverlapLocked() && (CTX.IsHardwareTSOSupported() || !HasForceTSOInfo.load(std::memory_order_acquire))) {
       return;
     }
   }
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
-  CTX.RemoveForceTSOInformation(Address, Size);
+  if (!CTX.IsHardwareTSOSupported() && HasForceTSOInfo.load(std::memory_order_acquire)) {
+    CTX.RemoveForceTSOInformation(Address, Size);
+  }
 
   std::unique_lock Lk {ImagesLock};
-  FEXCore::WinRuntime::CollectOverlappingImageKeys(
-    MappedImages, Address, Size, [](const MappedImageInfo& Entry) { return Entry.SectionInfo.EndVA; }, OverlappingKeys);
-  for (uint64_t Key : OverlappingKeys) {
-    MappedImages.erase(Key);
+  if (MappedImages.empty()) {
+    return;
+  }
+  auto First = std::upper_bound(MappedImages.begin(), MappedImages.end(), Address,
+                                [](uint64_t Addr, const MappedImageEntry& Entry) { return Addr < Entry.BeginVA; });
+  if (First != MappedImages.begin()) {
+    --First;
+  }
+  auto Last =
+    std::lower_bound(First, MappedImages.end(), UnmapEnd, [](const MappedImageEntry& Entry, uint64_t Addr) { return Entry.BeginVA < Addr; });
+  auto NewEnd = std::remove_if(First, Last, [Address](const MappedImageEntry& Entry) { return Entry.EndVA > Address; });
+  if (NewEnd != Last) {
+    MappedImages.erase(NewEnd, Last);
   }
 }
 
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutableFileSection(uint64_t Address) {
   std::shared_lock Lk {ImagesLock};
-  auto It = MappedImages.upper_bound(Address);
-  if (It == MappedImages.begin() || std::prev(It)->second.SectionInfo.EndVA <= Address) {
+  auto It = std::upper_bound(MappedImages.begin(), MappedImages.end(), Address,
+                             [](uint64_t Addr, const MappedImageEntry& Entry) { return Addr < Entry.BeginVA; });
+  if (It == MappedImages.begin()) {
     return {};
   }
-  return std::prev(It)->second.SectionInfo;
+  const auto& Entry = *std::prev(It);
+  if (Entry.EndVA <= Address) {
+    return {};
+  }
+  return Entry.Info->SectionInfo;
 }
 
 int ImageTracker::OpenCodeMapFile() {

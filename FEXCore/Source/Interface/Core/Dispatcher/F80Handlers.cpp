@@ -85,18 +85,19 @@ uint64_t Dispatcher::EmitF80Mul() {
   EmitF80RangeCheck(TMP3, TMP1, &Slow);
   EmitF80RangeCheck(TMP4, TMP1, &Slow);
 
-  // TMP3: raw product exponent in low half (in [2, 0x8000]), sign in bit 31.
-  // Reject RawResExp >= 0x7FFE so even +1 rounding carry stays <= 0x7FFE (guaranteed no overflow).
+  // TMP3: (PC|RC << 16) | (Sign << 15) | RawResExp (RawResExp in [2, 0x7FFD]).
+  // Reject RawResExp >= 0x7FFE so even +1 rounding carry stays <= 0x7FFE (guaranteed no overflow,
+  // and NormExp + carry can never borrow from or carry into Sign bit 15).
   eor(i32, TMP1, TMP3, TMP4);
   and_(i32, TMP1, TMP1, 0x8000);
   ubfx(i32, TMP3, TMP3, 0, 15);
   ubfx(i32, TMP4, TMP4, 0, 15);
   add(i32, TMP3, TMP3, TMP4);
-  sub(i32, TMP3, TMP3, 0x3000);
-  sub(i32, TMP3, TMP3, 0xFFE);
+  LoadConstant(i32, TMP4, 0x3FFE);
+  sub(i32, TMP3, TMP3, TMP4);
   add(i32, TMP4, TMP3, 2);
   (void)tbnz(TMP4, 15, &Slow);
-  orr(i32, TMP3, TMP3, TMP1, LSL, 16);
+  orr(i32, TMP3, TMP3, TMP1);
 
   // Reject invalid FCW.PC == 1 before point of no return.
   ldrh(TMP4, STATE, offsetof(FEXCore::Core::CPUState, FCW));
@@ -105,57 +106,58 @@ uint64_t Dispatcher::EmitF80Mul() {
   (void)cbz(i32, TMP1, &Slow);
 
   // Point of no return: VTMP1/VTMP2 are free scratch; no fallback can occur below.
+  // TMP2 still holds SigB from early validation.
   fmov(i64, TMP1, VTMP1.D());
-  fmov(i64, TMP2, VTMP2.D());
   and_(i32, TMP4, TMP4, FCW_PC_RC_MASK);
-  fmov(i32, VTMP2.S(), TMP4);
+  orr(i32, TMP3, TMP3, TMP4, LSL, 8);
 
   // TMP4:TMP1 is the product, which has at most one leading zero.
   umulh(TMP4, TMP1, TMP2);
   mul(i64, TMP1, TMP1, TMP2);
   clz(i64, TMP2, TMP4);
   sub(i32, TMP3, TMP3, TMP2);
-  fmov(i32, VTMP1.S(), TMP3); // Stash (Sign << 31) | NormExp (in [1, 0x7FFD]).
+  fmov(i32, VTMP1.S(), TMP3); // Stash (PC|RC << 16) | (Sign << 15) | NormExp (in [1, 0x7FFD]).
   lslv(i64, TMP4, TMP4, TMP2);
   and_(i64, TMP3, TMP2, TMP1, LSR, 63);
   orr(i64, TMP4, TMP4, TMP3);
   lslv(i64, TMP1, TMP1, TMP2);
 
-  fmov(i32, TMP2, VTMP2.S());
-  eor(i32, TMP3, TMP2, FCW_PC_EXTENDED);
+  fmov(i32, TMP2, VTMP1.S());
+  lsr(i32, TMP3, TMP2, 16);
+  eor(i32, TMP3, TMP3, 3);
   (void)cbnz(i32, TMP3, &OtherPCOrRC);
   EmitF80RoundNearest(TMP4, TMP1, TMP3);
   (void)Bind(&Rounded);
   (void)cbz(i64, TMP4, &Carry);
 
   (void)Bind(&Pack);
-  fmov(i32, TMP3, VTMP1.S());
-  orr(i32, TMP3, TMP3, TMP3, LSR, 16);
   fmov(i64, VTMP1.D(), TMP4);
-  ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, TMP3);
+  ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, TMP2);
   ret();
 
   // Rounding carried out of the significand.
   (void)Bind(&Carry);
-  fmov(i32, TMP3, VTMP1.S());
-  add(i32, TMP3, TMP3, 1);
-  fmov(i32, VTMP1.S(), TMP3);
+  add(i32, TMP2, TMP2, 1);
   LoadConstant(i64, TMP4, IntegerBit);
   (void)b(&Pack);
 
+  ARMEmitter::BiDirectionalLabel ReloadAndRounded;
   (void)Bind(&OtherPCOrRC);
-  ubfx(i32, TMP3, TMP2, 8, 2);
-  ubfx(i32, TMP2, TMP2, 10, 2);
+  ubfx(i32, TMP3, TMP2, 16, 2);
+  ubfx(i32, TMP2, TMP2, 18, 2);
   eor(i32, TMP3, TMP3, 3);
   (void)cbnz(i32, TMP3, &ReducedPC);
   // PC == 3 (64-bit), RC in {1, 2, 3}: away-from-zero iff (RC + Sign) == 2.
   fmov(i32, TMP3, VTMP1.S());
-  add(i32, TMP2, TMP2, TMP3, LSR, 31);
+  ubfx(i32, TMP3, TMP3, 15, 1);
+  add(i32, TMP2, TMP2, TMP3);
   eor(i32, TMP2, TMP2, 2);
-  (void)cbnz(i32, TMP2, &Rounded);
+  (void)cbnz(i32, TMP2, &ReloadAndRounded);
   neg(i64, TMP3, TMP1);
   orr(i64, TMP1, TMP1, TMP3);
   add(i64, TMP4, TMP4, TMP1, LSR, 63);
+  (void)Bind(&ReloadAndRounded);
+  fmov(i32, TMP2, VTMP1.S());
   (void)b(&Rounded);
 
   const auto EmitReduced = [&](uint32_t DropBits) {
@@ -169,11 +171,12 @@ uint64_t Dispatcher::EmitF80Mul() {
     EmitF80RoundNearest(TMP4, TMP1, TMP3);
     (void)Bind(&ShiftBack);
     lsl(i64, TMP4, TMP4, DropBits);
-    (void)b(&Rounded);
+    (void)b(&ReloadAndRounded);
 
     (void)Bind(&Directed);
     fmov(i32, TMP3, VTMP1.S());
-    add(i32, TMP2, TMP2, TMP3, LSR, 31);
+    ubfx(i32, TMP3, TMP3, 15, 1);
+    add(i32, TMP2, TMP2, TMP3);
     eor(i32, TMP2, TMP2, 2);
     (void)cbnz(i32, TMP2, &ShiftBack);
     neg(i64, TMP3, TMP1);
@@ -253,22 +256,27 @@ uint64_t Dispatcher::EmitF80Div() {
   eor(i32, TMP1, TMP1, 1);
   (void)cbz(i32, TMP1, &Slow);
 
-  // TMP3: exponent of the result in the low half, sign in bit 31.
+  // TMP3: (PC|RC << 16) | (Sign << 15) | RawResExp (RawResExp in [0x2000, 0x5FFF]).
+  // NormExp in [0x1FFF, 0x5FFF] and +1 rounding carry <= 0x6000 never touch Sign bit 15.
   eor(i32, TMP1, TMP3, TMP4);
   and_(i32, TMP1, TMP1, 0x8000);
   ubfx(i32, TMP3, TMP3, 0, 15);
   ubfx(i32, TMP4, TMP4, 0, 15);
   sub(i32, TMP3, TMP3, TMP4);
-  add(i32, TMP3, TMP3, 0x3000);
-  add(i32, TMP3, TMP3, 0xFFF);
+  LoadConstant(i32, TMP4, 0x3FFF);
+  add(i32, TMP3, TMP3, TMP4);
   EmitF80RangeCheck(TMP3, TMP4, &Slow);
-  orr(i32, TMP3, TMP3, TMP1, LSL, 16);
+  orr(i32, TMP3, TMP3, TMP1);
+  and_(i32, TMP2, TMP2, FCW_PC_RC_MASK);
+  orr(i32, TMP3, TMP3, TMP2, LSL, 8);
 
-  stp<ARMEmitter::IndexType::PRE>(LR.X(), Tmp5.X(), ARMEmitter::Reg::rsp, -FrameSize);
+  // Point of no return: no fallback can occur below, so stash NZCV in VTMP2.S() and use a 16-byte frame.
+  constexpr int32_t DivFrameSize = 16;
+  stp<ARMEmitter::IndexType::PRE>(LR.X(), Tmp5.X(), ARMEmitter::Reg::rsp, -DivFrameSize);
   mrs(LR, ARMEmitter::SystemRegister::NZCV);
-  str(LR.W(), ARMEmitter::Reg::rsp, NZCVSlot);
   fmov(i64, TMP1, VTMP1.D());
   fmov(i64, TMP2, VTMP2.D());
+  fmov(i32, VTMP2.S(), LR);
 
   // TMP4:TMP1 becomes the dividend: A * 2^63 for A >= B and A * 2^64 for A < B. The quotient is then in [2^63, 2^64).
   cmp(i64, TMP1, TMP2);
@@ -319,9 +327,9 @@ uint64_t Dispatcher::EmitF80Div() {
   adc(i64, LR, LR, ARMEmitter::Reg::zr);
 
   // LR is the exact truncated quotient and TMP1 the remainder.
-  ldrh(TMP3, STATE, offsetof(FEXCore::Core::CPUState, FCW));
-  and_(i32, TMP4, TMP3, FCW_PC_RC_MASK);
-  eor(i32, TMP4, TMP4, FCW_PC_EXTENDED);
+  fmov(i32, TMP3, VTMP1.S());
+  lsr(i32, TMP4, TMP3, 16);
+  eor(i32, TMP4, TMP4, 3);
   (void)cbnz(i32, TMP4, &OtherPCOrRC);
   // No tie is possible here, it would need a dividend of 65 bits. For the same reason the result stays below 2^64.
   sub(i64, TMP2, TMP2, TMP1);
@@ -329,23 +337,21 @@ uint64_t Dispatcher::EmitF80Div() {
   cinc(i64, LR, LR, ARMEmitter::Condition::CC_HI);
 
   (void)Bind(&Pack);
-  fmov(i32, TMP3, VTMP1.S());
-  ldr(TMP4.W(), ARMEmitter::Reg::rsp, NZCVSlot);
-  orr(i32, TMP3, TMP3, TMP3, LSR, 16);
+  fmov(i32, TMP4, VTMP2.S());
   fmov(i64, VTMP1.D(), LR);
   ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, TMP3);
   msr(ARMEmitter::SystemRegister::NZCV, TMP4);
-  ldp<ARMEmitter::IndexType::POST>(LR.X(), Tmp5.X(), ARMEmitter::Reg::rsp, FrameSize);
+  ldp<ARMEmitter::IndexType::POST>(LR.X(), Tmp5.X(), ARMEmitter::Reg::rsp, DivFrameSize);
   ret();
 
   (void)Bind(&OtherPCOrRC);
-  ubfx(i32, TMP4, TMP3, 10, 2);
-  ubfx(i32, TMP3, TMP3, 8, 2);
-  cmp(i32, TMP3, 3);
+  ubfx(i32, TMP4, TMP3, 18, 2);
+  ubfx(i32, TMP2, TMP3, 16, 2);
+  cmp(i32, TMP2, 3);
   (void)b(ARMEmitter::Condition::CC_NE, &ReducedPC);
   // PC == 3 (64-bit), RC in {1, 2, 3}: away-from-zero iff (RC + Sign) == 2.
-  fmov(i32, TMP2, VTMP1.S());
-  add(i32, TMP4, TMP4, TMP2, LSR, 31);
+  ubfx(i32, TMP2, TMP3, 15, 1);
+  add(i32, TMP4, TMP4, TMP2);
   eor(i32, TMP4, TMP4, 2);
   (void)cbnz(i32, TMP4, &Pack);
   cmp(i64, TMP1, 0);
@@ -357,7 +363,7 @@ uint64_t Dispatcher::EmitF80Div() {
   (void)Bind(&ReducedPC);
   cmp(i64, TMP1, 0);
   cset(i64, TMP1, ARMEmitter::Condition::CC_NE);
-  cmp(i32, TMP3, 2);
+  cmp(i32, TMP2, 2);
   LoadConstant(i32, TMP3, 11);
   LoadConstant(i32, Tmp5, 40);
   csel(i32, TMP3, TMP3, Tmp5, ARMEmitter::Condition::CC_EQ);
@@ -370,12 +376,14 @@ uint64_t Dispatcher::EmitF80Div() {
 
   (void)Bind(&ReducedFinish);
   lslv(i64, LR, LR, TMP3);
+  fmov(i32, TMP3, VTMP1.S());
   (void)cbz(i64, LR, &Carry);
   (void)b(&Pack);
 
   (void)Bind(&ReducedDirected);
   fmov(i32, TMP2, VTMP1.S());
-  add(i32, TMP4, TMP4, TMP2, LSR, 31);
+  ubfx(i32, TMP2, TMP2, 15, 1);
+  add(i32, TMP4, TMP4, TMP2);
   eor(i32, TMP4, TMP4, 2);
   (void)cbnz(i32, TMP4, &ReducedFinish);
   cmp(i64, TMP1, 0);
@@ -384,9 +392,7 @@ uint64_t Dispatcher::EmitF80Div() {
 
   // Rounding carried out of the significand.
   (void)Bind(&Carry);
-  fmov(i32, TMP3, VTMP1.S());
   add(i32, TMP3, TMP3, 1);
-  fmov(i32, VTMP1.S(), TMP3);
   LoadConstant(i64, LR, IntegerBit);
   (void)b(&Pack);
 
@@ -416,24 +422,24 @@ uint64_t Dispatcher::EmitF80AddSub(bool Subtract) {
   const ARMEmitter::Register LR = ARMEmitter::Reg::r30;
   const ARMEmitter::Register Tmp5 = GeneralRegisters[0];
 
-  ARMEmitter::ForwardLabel NotNormalA, NotNormalB, BothZero, BothZeroNegInf, PackBDirect, NotNormalBReduced;
+  ARMEmitter::ForwardLabel NotNormalA, BothZero, BothZeroNegInf, PackBDirect, NotNormalBReduced;
   ARMEmitter::ForwardLabel LargeExpDiff, ExpDiffGt64, ExpDiffGe66;
   ARMEmitter::ForwardLabel OtherPCOrRC, ReducedPC, SinglePrecision, Carry, NoHighBits, ExactZero, SlowRestoreFlags;
-  ARMEmitter::BiDirectionalLabel Slow, PushAndAdd, HaveShiftedSmall, AfterNormalize, Rounded, Pack, ReturnZeroSign;
+  ARMEmitter::BiDirectionalLabel NotNormalB, Slow, PushAndAdd, HaveShiftedSmall, AfterNormalize, Rounded, Pack, ReturnZeroSign;
 
   // Early zero-spill validation & zero fast paths (0+0, x+0, 0+x under PC == 3).
+  // Range-check TMP3 and TMP4 using TMP2 before loading SigB so TMP1 (SigA) stays live with a single fmov.
+  umov<ARMEmitter::SubRegSize::i16Bit>(TMP3, VTMP1, 4);
   fmov(i64, TMP1, VTMP1.D());
   (void)tbz(TMP1, 63, &NotNormalA);
-  fmov(i64, TMP2, VTMP2.D());
-  (void)tbz(TMP2, 63, &NotNormalB);
-  umov<ARMEmitter::SubRegSize::i16Bit>(TMP3, VTMP1, 4);
-  EmitF80RangeCheck(TMP3, TMP1, &Slow);
+  EmitF80RangeCheck(TMP3, TMP2, &Slow);
   umov<ARMEmitter::SubRegSize::i16Bit>(TMP4, VTMP2, 4);
+  EmitF80RangeCheck(TMP4, TMP2, &NotNormalB);
+  fmov(i64, TMP2, VTMP2.D());
+  (void)tbz(TMP2, 63, &Slow);
   if (Subtract) {
     eor(i32, TMP4, TMP4, 0x8000);
   }
-  EmitF80RangeCheck(TMP4, TMP1, &Slow);
-  fmov(i64, TMP1, VTMP1.D());
 
   (void)Bind(&PushAndAdd);
   stp<ARMEmitter::IndexType::PRE>(LR.X(), Tmp5.X(), ARMEmitter::Reg::rsp, -FrameSize);
@@ -603,7 +609,6 @@ uint64_t Dispatcher::EmitF80AddSub(bool Subtract) {
 
   // A is +/-0.0 (or non-normal); check 0+0 and 0+normal (zero-spill for PC == 3 and 0+0).
   (void)Bind(&NotNormalA);
-  umov<ARMEmitter::SubRegSize::i16Bit>(TMP3, VTMP1, 4);
   ubfx(i32, TMP2, TMP3, 0, 15);
   orr(i64, TMP1, TMP1, TMP2);
   (void)cbnz(i64, TMP1, &Slow);
@@ -653,17 +658,12 @@ uint64_t Dispatcher::EmitF80AddSub(bool Subtract) {
   ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, TMP3);
   ret();
 
-  // Normal A +/- 0.0 (zero-spill for PC == 3).
+  // Normal A (already range-checked in TMP3) +/- 0.0 (zero-spill for PC == 3).
   (void)Bind(&NotNormalB);
-  umov<ARMEmitter::SubRegSize::i16Bit>(TMP4, VTMP2, 4);
-  ubfx(i32, TMP3, TMP4, 0, 15);
-  orr(i64, TMP2, TMP2, TMP3);
+  fmov(i64, TMP2, VTMP2.D());
+  ubfx(i32, TMP1, TMP4, 0, 15);
+  orr(i64, TMP2, TMP2, TMP1);
   (void)cbnz(i64, TMP2, &Slow);
-  umov<ARMEmitter::SubRegSize::i16Bit>(TMP3, VTMP1, 4);
-  ubfx(i32, TMP2, TMP3, 0, 15);
-  (void)cbz(i32, TMP2, &Slow);
-  add(i32, TMP2, TMP2, 1);
-  (void)tbnz(TMP2, 15, &Slow);
   ldrh(TMP2, STATE, offsetof(FEXCore::Core::CPUState, FCW));
   ubfx(i32, TMP2, TMP2, 8, 2);
   eor(i32, TMP2, TMP2, 3);
@@ -673,7 +673,7 @@ uint64_t Dispatcher::EmitF80AddSub(bool Subtract) {
   ret();
 
   (void)Bind(&NotNormalBReduced);
-  EmitF80RangeCheck(TMP3, TMP2, &Slow);
+  fmov(i64, TMP1, VTMP1.D());
   LoadConstant(i64, TMP2, 0);
   mov(i32, TMP4, TMP3);
   (void)b(&PushAndAdd);
@@ -700,10 +700,13 @@ uint64_t Dispatcher::EmitF80Cmp() {
   EmitF80RangeCheck(TMP3, TMP2, &Slow);
   fmov(i64, TMP2, VTMP2.D());
   (void)tbz(TMP2, 63, &NotNormalB);
-  EmitF80RangeCheck(TMP4, TMP1, &Slow);
 
-  eor(i32, TMP1, TMP3, TMP4);
-  (void)cbz(i32, TMP1, &SameSignExp);
+  // Check equal SignExp before range-checking TMP4: when equal, TMP4 == TMP3 is already validated
+  // and TMP1 still holds SigA (saving a second range check and a cross-domain fmov).
+  eor(i32, TMP4, TMP3, TMP4);
+  (void)cbz(i32, TMP4, &SameSignExp);
+  eor(i32, TMP4, TMP3, TMP4);
+  EmitF80RangeCheck(TMP4, TMP1, &Slow);
 
   // Different SignExp (both normal, or one normal and one +/-0.0): result depends solely on SignExp.
   // f(s) = sxth(s) ^ ((uint32_t)sxth(s) >> 17) maps [-max..-min..-0..+0..+min..+max] strictly monotonically
@@ -718,9 +721,8 @@ uint64_t Dispatcher::EmitF80Cmp() {
   lsr(i32, TMP1, TMP1, 31);
   ret();
 
-  // Same SignExp (both normal, same sign): compare significands flaglessly.
+  // Same SignExp (both normal, same sign): TMP1 still holds SigA; compare significands flaglessly.
   (void)Bind(&SameSignExp);
-  fmov(i64, TMP1, VTMP1.D());
   sbfx(i64, TMP3, TMP3, 15, 1);
   eor(i64, TMP1, TMP1, TMP3);
   eor(i64, TMP2, TMP2, TMP3);
@@ -782,8 +784,8 @@ uint64_t Dispatcher::EmitF80ToFloat(bool Double) {
 
   // TMP3 becomes the exponent of the result minus one, because the integer bit adds one below.
   // All ones and all ones minus one aren't normal, the maximum rounds up to infinity as it should.
-  sub(i32, TMP3, TMP3, 0x3000);
-  sub(i32, TMP3, TMP3, MinExponent - 0x3000);
+  LoadConstant(i32, TMP4, MinExponent);
+  sub(i32, TMP3, TMP3, TMP4);
   lsr(i32, TMP4, TMP3, ExpBits);
   (void)cbnz(i32, TMP4, &Slow);
   add(i32, TMP4, TMP3, 2);
@@ -1067,12 +1069,15 @@ uint64_t Dispatcher::EmitF80Sqrt() {
   mrs(LR, ARMEmitter::SystemRegister::NZCV);
   stp<ARMEmitter::IndexType::OFFSET>(Tmp6.X(), LR.X(), ARMEmitter::Reg::rsp, 16);
 
-  // Odd = (Exp - 0x3FFF) & 1 = (Exp ^ 1) & 1; ResExp = (Exp + 0x3FFF) >> 1.
+  // Odd = (Exp - 0x3FFF) & 1 = (Exp ^ 1) & 1;
+  // Tmp5 = ((FCW & FCW_PC_RC_MASK) << 8) | ((Exp + 0x3FFF) >> 1) (ResExp in [0x2000, 0x5FFE], carry <= 0x5FFF).
   eor(i32, TMP4, TMP2, 1);
   and_(i32, TMP4, TMP4, 1);
-  add(i32, Tmp5, TMP2, 0x3000);
-  add(i32, Tmp5, Tmp5, 0xFFF);
+  LoadConstant(i32, Tmp5, 0x3FFF);
+  add(i32, Tmp5, Tmp5, TMP2);
   lsr(i32, Tmp5, Tmp5, 1);
+  and_(i32, TMP2, TMP3, FCW_PC_RC_MASK);
+  orr(i32, Tmp5, Tmp5, TMP2, LSL, 8);
 
   // Square = Sig << (63 + Odd) in Tmp6:TMP2.
   eor(i32, TMP3, TMP4, 1);
@@ -1136,9 +1141,8 @@ uint64_t Dispatcher::EmitF80Sqrt() {
 
   // Exact floor(sqrt(Square)) in TMP1, Rest in TMP4:TMP3 (0 <= Rest <= 2 * Root).
   (void)Bind(&ExactRoot);
-  ldrh(TMP2, STATE, offsetof(FEXCore::Core::CPUState, FCW));
-  and_(i32, LR, TMP2, FCW_PC_RC_MASK);
-  eor(i32, LR, LR, FCW_PC_EXTENDED);
+  lsr(i32, LR, Tmp5, 16);
+  eor(i32, LR, LR, 3);
   (void)cbnz(i32, LR, &OtherPCOrRC);
 
   // Hot path: PC == 64-bit, RC == nearest-even. Round up iff Rest > Root (no tie or carry possible).
@@ -1155,8 +1159,8 @@ uint64_t Dispatcher::EmitF80Sqrt() {
   ret();
 
   (void)Bind(&OtherPCOrRC);
-  ubfx(i32, LR, TMP2, 10, 2);
-  ubfx(i32, TMP2, TMP2, 8, 2);
+  ubfx(i32, LR, Tmp5, 18, 2);
+  ubfx(i32, TMP2, Tmp5, 16, 2);
   eor(i32, Tmp6, TMP2, 3);
   (void)cbnz(i32, Tmp6, &ReducedPC);
   // PC == 64-bit, RC != 0: positive result rounds up only for RC == +inf (2) when Rest != 0.
@@ -1325,8 +1329,8 @@ uint64_t Dispatcher::EmitF80XtractExp() {
   (void)tbnz(TMP4, 15, &Slow);
 
   // Unbiased exponent in [-16382, +16383].
-  sub(i32, TMP3, TMP3, 0x3000);
-  sub(i32, TMP3, TMP3, 0xFFF);
+  LoadConstant(i32, TMP4, 0x3FFF);
+  sub(i32, TMP3, TMP3, TMP4);
   (void)cbz(i32, TMP3, &Zero);
 
   sxtw(TMP3, TMP3.W());
@@ -1706,8 +1710,11 @@ void Dispatcher::EmitF80Handlers() {
     (void)cbz(i64, TMP1, &ReturnZeroBCD);
 
     // Point of no return: encode uint64_t N in [1, 10^18 - 1] via SWAR base-100 -> packed BCD.
+    // Exact reciprocal division by 10^16: q = (N * 0xE69594BEC44DE15C >> 64) >> 53 (exact for all N < 2.365e19).
+    LoadConstant(i64, TMP4, 0xE695'94BE'C44D'E15CULL);
+    umulh(TMP3, TMP1, TMP4);
+    lsr(i64, TMP3, TMP3, 53);
     LoadConstant(i64, TMP4, 10'000'000'000'000'000ULL);
-    udiv(i64, TMP3, TMP1, TMP4);
     msub(i64, TMP1, TMP3, TMP4, TMP1);
     LoadConstant(i32, TMP4, 205);
     mul(i32, TMP4, TMP3, TMP4);
@@ -1718,8 +1725,11 @@ void Dispatcher::EmitF80Handlers() {
     orr(i32, TMP2, TMP2, TMP3);
     fmov(i32, VTMP2.S(), TMP2); // Stash (b9 << 8) | b8.
 
+    // Exact reciprocal division by 10^8: q = (N_lo16 * 0xABCC77118461CEFD >> 64) >> 26 (exact for all N < 1.413e21).
+    LoadConstant(i64, TMP4, 0xABCC'7711'8461'CEFDULL);
+    umulh(TMP2, TMP1, TMP4);
+    lsr(i64, TMP2, TMP2, 26); // Hi8
     LoadConstant(i64, TMP4, 100'000'000ULL);
-    udiv(i64, TMP2, TMP1, TMP4);       // Hi8
     msub(i64, TMP1, TMP2, TMP4, TMP1); // Lo8
 
     LoadConstant(i64, TMP4, 0xD1B71759ULL);

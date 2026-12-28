@@ -115,6 +115,14 @@ private:
   // NOTE: Must be called with IntervalsLock held.
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervals(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
 
+  // NOTE: Must be called with exclusive IntervalsLock held after mutating RWXIntervals / RefusedIntervals.
+  void UpdateHasRWXIntervalsLocked() {
+    HasRWXIntervals.store(!RWXIntervals.Empty(), std::memory_order_release);
+  }
+  void UpdateHasRefusedIntervalsLocked() {
+    HasRefusedIntervals.store(!RefusedIntervals.Empty(), std::memory_order_release);
+  }
+
   FEXCore::IntervalList<uint64_t> XIntervals;
   FEXCore::IntervalList<uint64_t> RWXIntervals;
   // Writable code ranges that are never trapped, code from them is validated inline instead.
@@ -123,7 +131,9 @@ private:
   SharedMutex IntervalsLock;
   FEXCore::Context::Context& CTX;
   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
-  bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
+  std::atomic<bool> SMCDetectionDisabled {false};       // Writes protected by IntervalsLock; lock-free reads allowed
+  std::atomic<bool> HasRWXIntervals {false};            // Writes protected by IntervalsLock; lock-free empty fast path
+  std::atomic<bool> HasRefusedIntervals {false};        // Writes protected by IntervalsLock; lock-free empty fast path
   std::atomic<bool> DEPDisabled {false};                // Writes protected by IntervalsLock; lock-free reads in IsExecutableProt
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
   // Pages QueryExecutableRange refused. They may hold NoExec blocks until their code is invalidated, also if the page is executable
