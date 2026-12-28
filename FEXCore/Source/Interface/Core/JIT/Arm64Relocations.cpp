@@ -200,6 +200,10 @@ void Arm64JITCore::InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, 
 }
 
 fextl::vector<FEXCore::CPU::Relocation> Arm64JITCore::TakeRelocations(uint64_t GuestBaseAddress) {
+  if (Relocations.empty()) {
+    return {};
+  }
+
   // Rebase relocations to library base address
   if (GuestBaseAddress != 0) {
     for (auto& Relocation : Relocations) {

@@ -1292,6 +1292,52 @@ TEST_CASE("LocalMemoryForwardingOpt - x87RoundingModeElimination across fchs/fab
 
     size_t SetRMCount = 0;
     size_t WithModeCount = 0;
+    size_t TowardsZeroCount = 0;
+    auto View = IREmit.ViewIR();
+    for (auto [Node, Op] : View.GetCode(Block)) {
+      if (Op->Op == OP_SETROUNDINGMODE) {
+        ++SetRMCount;
+      } else if (Op->Op == OP_FLOAT_F64TOIWITHMODE) {
+        ++WithModeCount;
+      } else if (Op->Op == OP_VECTOR_FTOI && Op->C<IROp_Vector_FToI>()->Round == RoundMode::TowardsZero) {
+        ++TowardsZeroCount;
+      }
+    }
+    CHECK(SetRMCount == 1);
+    CHECK(WithModeCount == 0);
+    CHECK(TowardsZeroCount == 1);
+  }
+
+  SECTION("Direct IR test: OP_RMWHANDLE between two SetRoundingMode ops preserves dynamic rounding elimination") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+    Header.first->HasX87 = true;
+
+    Ref Mode1 = IREmit._LoadRegister(FEXCore::X86State::REG_RCX, RegClass::GPR, OpSize::i64Bit);
+    Ref Mode2 = IREmit._Constant(0);
+    IREmit._SetRoundingMode(Mode1, false, IREmit.Invalid());
+    Ref R0 = IREmit._LoadRegister(FEXCore::X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit);
+    Ref Handle = IREmit._RMWHandle(R0);
+    Ref V = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+    Ref Rounded = IREmit._Vector_FToI(OpSize::i64Bit, OpSize::i64Bit, V, RoundMode::Host);
+    Ref StF = IREmit._StoreRegister(Rounded, OpSize::i128Bit);
+    StF->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    Ref StG = IREmit._StoreRegister(Handle, OpSize::i64Bit);
+    StG->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RBX).Raw;
+    IREmit._SetRoundingMode(Mode2, false, IREmit.Invalid());
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateX87RoundingModeEliminationPass()->Run(&IREmit);
+    Validation::CreateIRValidation()->Run(&IREmit);
+
+    size_t SetRMCount = 0;
+    size_t WithModeCount = 0;
     auto View = IREmit.ViewIR();
     for (auto [Node, Op] : View.GetCode(Block)) {
       if (Op->Op == OP_SETROUNDINGMODE) {

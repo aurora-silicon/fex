@@ -20,6 +20,8 @@ $end_info$
 
 #include "git_version.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace FEXCore {
@@ -333,40 +335,21 @@ void CPUIDEmu::SetupHostHybridFlag() {
       }
     }
 
-    if (LittleCores.empty()) {
-      // If we only ended up with big cores then we need to move some to be little cores
-      uint32_t LowestMIDR = ~0U;
-      uint32_t LowestMIDRIdx = 0;
-      // Walk all the big cores
-      for (size_t i = 0; i < BigCores.size(); ++i) {
-        uint8_t Implementer = BigCores[i]->Implementer;
-        uint16_t Part = BigCores[i]->Part;
-
-        // Walk our list of CPUMIDRs to find the most little core
-        for (size_t j = LowestMIDRIdx; j < CPUMIDRs.size(); ++j) {
-          const auto& MIDROption = CPUMIDRs[j];
-          if ((MIDROption.Implementer == Implementer && MIDROption.Part == Part) || (MIDROption.Implementer == 0 && MIDROption.Part == 0)) {
-            LowestMIDRIdx = j;
-            LowestMIDR = MIDR;
-            break;
+    if (LittleCores.empty() && !BigCores.empty()) {
+      // CPUMIDRs is ordered from highest-priority to lowest-priority core, so larger pointers
+      // represent lower-priority cores. Demote the lowest-priority BigCore tier to little when
+      // multiple distinct tiers are present (e.g. Apple M4/M5/A18 P+E clusters).
+      const auto [HighestPrioIt, LowestPrioIt] = std::minmax_element(BigCores.begin(), BigCores.end());
+      if (*HighestPrioIt != *LowestPrioIt) {
+        const CPUMIDR* LowestPrioMIDR = *LowestPrioIt;
+        std::erase_if(BigCores, [&LittleCores, LowestPrioMIDR](const CPUMIDR* Entry) {
+          if (Entry == LowestPrioMIDR) {
+            LittleCores.emplace_back(Entry);
+            return true;
           }
-        }
+          return false;
+        });
       }
-
-      // Now we WILL have found a big core to demote to little status
-      // Demote them
-      std::erase_if(BigCores, [&LittleCores, LowestMIDR](auto* Entry) {
-        // Demote by erase copy to little array
-        uint8_t Implementer = LowestMIDR >> 24;
-        uint16_t Part = (LowestMIDR >> 4) & 0xFFF;
-
-        if (Entry->Implementer == Implementer && Entry->Part == Part) {
-          // Add it to the BigCore list
-          LittleCores.emplace_back(Entry);
-          return true;
-        }
-        return false;
-      });
     }
 
     if (BigCores.empty()) {
@@ -584,90 +567,33 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_04h(uint32_t Leaf) const {
   constexpr uint32_t CacheType_Instruction = 2;
   constexpr uint32_t CacheType_Unified = 3;
 
-  if (Leaf == 0) {
-    // Report L1D
-    uint32_t CoreCount = Cores - 1;
+  struct CacheLeafDesc {
+    uint32_t EaxBase;
+    uint32_t Ebx;
+    uint32_t Ecx;
+    uint32_t Edx;
+    bool SharedByAllCores;
+  };
 
-    Res.eax = CacheType_Data |   // Cache type
-              (0b001 << 5) |     // Cache level
-              (1 << 8) |         // Self initializing cache level
-              (0 << 9) |         // Fully associative
-              (0 << 14) |        // Maximum number of addressable IDs for logical processors sharing this cache (With SMT this would be 1)
-              (CoreCount << 26); // Maximum number of addressable IDs for processor cores in the physical package
+  constexpr uint32_t CommonEbx = (63U << 0) | (0U << 12) | (7U << 22); // 64B line, 1 partition, 8-way
+  static constexpr std::array<CacheLeafDesc, 4> CacheLeaves {{
+    // Leaf 0: L1D (32KB, 64 sets)
+    {CacheType_Data | (0b001U << 5) | (1U << 8), CommonEbx, 63U, 0U, false},
+    // Leaf 1: L1I (32KB, 64 sets)
+    {CacheType_Instruction | (0b001U << 5) | (1U << 8), CommonEbx, 63U, 0U, false},
+    // Leaf 2: L2 (512KB, 1024 sets)
+    {CacheType_Unified | (0b010U << 5) | (1U << 8), CommonEbx, 0x3FFU, 0U, false},
+    // Leaf 3: L3 (8MB, 16384 sets, complex indexing)
+    {CacheType_Unified | (0b011U << 5) | (1U << 8), CommonEbx, 0x4000U, (1U << 2), true},
+  }};
 
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
-
-    // 32KB
-    Res.ecx = 63; // Number of sets - 1 : Claiming 64 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1) | // Cache inclusiveness - Includes lower caches
-              (0 << 2);  // Complex cache indexing - 0: Direct, 1: Complex
-  } else if (Leaf == 1) {
-    // Report L1I
-    uint32_t CoreCount = Cores - 1;
-
-    Res.eax = CacheType_Instruction | // Cache type
-              (0b001 << 5) |          // Cache level
-              (1 << 8) |              // Self initializing cache level
-              (0 << 9) |              // Fully associative
-              (0 << 14) |        // Maximum number of addressable IDs for logical processors sharing this cache (With SMT this would be 1)
-              (CoreCount << 26); // Maximum number of addressable IDs for processor cores in the physical package
-
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
-
-    // 32KB
-    Res.ecx = 63; // Number of sets - 1 : Claiming 64 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1) | // Cache inclusiveness - Includes lower caches
-              (0 << 2);  // Complex cache indexing - 0: Direct, 1: Complex
-  } else if (Leaf == 2) {
-    // Report L2
-    uint32_t CoreCount = Cores - 1;
-
-    Res.eax = CacheType_Unified | // Cache type
-              (0b010 << 5) |      // Cache level
-              (1 << 8) |          // Self initializing cache level
-              (0 << 9) |          // Fully associative
-              (0 << 14) |         // Maximum number of addressable IDs for logical processors sharing this cache
-              (CoreCount << 26);  // Maximum number of addressable IDs for processor cores in the physical package
-
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
-
-    // 512KB
-    Res.ecx = 0x3FF; // Number of sets - 1 : Claiming 1024 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1) | // Cache inclusiveness - Includes lower caches
-              (0 << 2);  // Complex cache indexing - 0: Direct, 1: Complex
-  } else if (Leaf == 3) {
-    // Report L3
-    uint32_t CoreCount = Cores - 1;
-
-    Res.eax = CacheType_Unified | // Cache type
-              (0b011 << 5) |      // Cache level
-              (1 << 8) |          // Self initializing cache level
-              (0 << 9) |          // Fully associative
-              (CoreCount << 14) | // Maximum number of addressable IDs for logical processors sharing this cache
-              (CoreCount << 26);  // Maximum number of addressable IDs for processor cores in the physical package
-
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
-
-    // 8MB
-    Res.ecx = 0x4000; // Number of sets - 1 : Claiming 16384 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1) | // Cache inclusiveness - Includes lower caches
-              (1 << 2);  // Complex cache indexing - 0: Direct, 1: Complex
+  if (Leaf < CacheLeaves.size()) {
+    const auto& Desc = CacheLeaves[Leaf];
+    const uint32_t CoreCount = Cores - 1;
+    Res.eax = Desc.EaxBase | (Desc.SharedByAllCores ? (CoreCount << 14) : 0U) | (CoreCount << 26);
+    Res.ebx = Desc.Ebx;
+    Res.ecx = Desc.Ecx;
+    Res.edx = Desc.Edx;
   }
 
   return Res;
@@ -970,9 +896,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_15h(uint32_t Leaf) const {
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_1Ah(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
-  if (Hybrid) {
-    uint32_t CPU = GetCPUID();
-    auto& Data = PerCPUData[CPU];
+  if (Hybrid && !PerCPUData.empty()) {
+    const uint32_t CPU = GetCPUID();
+    const auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
     // 0x40 is a big CPU
     // 0x20 is a little CPU
     Res.eax |= (Data.IsBig ? 0x40 : 0x20) << 24;
@@ -1302,76 +1228,32 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_001Dh(uint32_t Leaf) con
   constexpr uint32_t CacheType_Instruction = 2;
   constexpr uint32_t CacheType_Unified = 3;
 
-  if (Leaf == 0) {
-    // Report L1D
-    Res.eax = CacheType_Data | // Cache type
-              (0b001 << 5) |   // Cache level
-              (1 << 8) |       // Self initializing cache level
-              (0 << 9) |       // Fully associative
-              (0 << 14);       // Maximum number of addressable IDs for logical processors sharing this cache (With SMT this would be 1)
+  struct CacheLeafDesc {
+    uint32_t EaxBase;
+    uint32_t Ebx;
+    uint32_t Ecx;
+    bool SharedByAllCores;
+  };
 
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
+  constexpr uint32_t CommonEbx = (63U << 0) | (0U << 12) | (7U << 22); // 64B line, 1 partition, 8-way
+  static constexpr std::array<CacheLeafDesc, 4> CacheLeaves {{
+    // Leaf 0: L1D (32KB, 64 sets)
+    {CacheType_Data | (0b001U << 5) | (1U << 8), CommonEbx, 63U, false},
+    // Leaf 1: L1I (32KB, 64 sets)
+    {CacheType_Instruction | (0b001U << 5) | (1U << 8), CommonEbx, 63U, false},
+    // Leaf 2: L2 (512KB, 1024 sets)
+    {CacheType_Unified | (0b010U << 5) | (1U << 8), CommonEbx, 0x3FFU, false},
+    // Leaf 3: L3 (8MB, 16384 sets)
+    {CacheType_Unified | (0b011U << 5) | (1U << 8), CommonEbx, 0x4000U, true},
+  }};
 
-    // 32KB
-    Res.ecx = 63; // Number of sets - 1 : Claiming 64 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1);  // Cache inclusiveness - Includes lower caches
-  } else if (Leaf == 1) {
-    // Report L1I
-    Res.eax = CacheType_Instruction | // Cache type
-              (0b001 << 5) |          // Cache level
-              (1 << 8) |              // Self initializing cache level
-              (0 << 9) |              // Fully associative
-              (0 << 14); // Maximum number of addressable IDs for logical processors sharing this cache (With SMT this would be 1)
-
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
-
-    // 32KB
-    Res.ecx = 63; // Number of sets - 1 : Claiming 64 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1);  // Cache inclusiveness - Includes lower caches
-  } else if (Leaf == 2) {
-    // Report L2
-    Res.eax = CacheType_Unified | // Cache type
-              (0b010 << 5) |      // Cache level
-              (1 << 8) |          // Self initializing cache level
-              (0 << 9) |          // Fully associative
-              (0 << 14);          // Maximum number of addressable IDs for logical processors sharing this cache
-
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
-
-    // 512KB
-    Res.ecx = 0x3FF; // Number of sets - 1 : Claiming 1024 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1);  // Cache inclusiveness - Includes lower caches
-  } else if (Leaf == 3) {
-    // Report L3
-    uint32_t CoreCount = Cores - 1;
-
-    Res.eax = CacheType_Unified | // Cache type
-              (0b011 << 5) |      // Cache level
-              (1 << 8) |          // Self initializing cache level
-              (0 << 9) |          // Fully associative
-              (CoreCount << 14);  // Maximum number of addressable IDs for logical processors sharing this cache
-
-    Res.ebx = (63 << 0) | // Line Size - 1 : Claiming 64 byte
-              (0 << 12) | // Physical Line partitions
-              (7 << 22);  // Associativity - 1 : Claiming 8 way
-
-    // 8MB
-    Res.ecx = 0x4000; // Number of sets - 1 : Claiming 16384 sets
-
-    Res.edx = (0 << 0) | // Write-back invalidate
-              (0 << 1);  // Cache inclusiveness - Includes lower caches
+  if (Leaf < CacheLeaves.size()) {
+    const auto& Desc = CacheLeaves[Leaf];
+    const uint32_t CoreCount = Cores - 1;
+    Res.eax = Desc.EaxBase | (Desc.SharedByAllCores ? (CoreCount << 14) : 0U);
+    Res.ebx = Desc.Ebx;
+    Res.ecx = Desc.Ecx;
+    Res.edx = 0;
   }
 
   return Res;
