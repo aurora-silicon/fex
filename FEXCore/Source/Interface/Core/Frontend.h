@@ -474,8 +474,8 @@ private:
   void BranchTargetInMultiblockRange(const uint8_t* BaseInstStream);
   bool TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream);
   bool TryDevirtualizeIndirectBranch(const uint8_t* BaseInstStream);
-  bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
-                           bool WantsDataMasks, bool BlockForceFullSMC, DecodedBlocks& Block);
+  bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall, bool BlockForceFullSMC,
+                           DecodedBlocks& Block);
   bool TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
                              bool WantsDataMasks, bool BlockForceFullSMC);
   bool IsBranchMonoTailcall(uint64_t NumInstructions) const;
