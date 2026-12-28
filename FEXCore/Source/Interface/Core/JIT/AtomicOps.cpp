@@ -471,6 +471,9 @@ DEF_OP(CASPair) {
 }
 
 DEF_OP(CAS) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_CAS>();
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
@@ -479,7 +482,7 @@ DEF_OP(CAS) {
   // This will write to memory! Careful!
 
   auto Expected = GetReg(Op->Expected);
-  auto Desired = GetReg(Op->Desired);
+  auto Desired = GetZeroableReg(Op->Desired);
   auto MemSrc = GetReg(Op->Addr);
   auto Dst = GetReg(Node);
 
@@ -512,27 +515,33 @@ DEF_OP(CAS) {
       }
     }
   } else {
+    const bool DstDead = IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node));
+    auto LoadDst = (Dst != MemSrc && Dst != Expected && Dst != Desired) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     ARMEmitter::ForwardLabel LoopNotExpected;
     ARMEmitter::ForwardLabel LoopExpected;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
     if (IROp->Size == IR::OpSize::i8Bit) {
-      cmp(EmitSize, TMP2, Expected, ARMEmitter::ExtendedType::UXTB, 0);
+      cmp(EmitSize, LoadDst, Expected, ARMEmitter::ExtendedType::UXTB, 0);
     } else if (IROp->Size == IR::OpSize::i16Bit) {
-      cmp(EmitSize, TMP2, Expected, ARMEmitter::ExtendedType::UXTH, 0);
+      cmp(EmitSize, LoadDst, Expected, ARMEmitter::ExtendedType::UXTH, 0);
     } else {
-      cmp(EmitSize, TMP2, Expected);
+      cmp(EmitSize, LoadDst, Expected);
     }
     (void)b(ARMEmitter::Condition::CC_NE, &LoopNotExpected);
     stlxr(SubEmitSize, TMP3, Desired, MemSrc);
     (void)cbnz(EmitSize, TMP3, &LoopTop);
-    // TMP2 holds the zero-extended value loaded by ldaxr (equal to Expected in the low bits).
-    mov(EmitSize, Dst, TMP2.R());
+    // LoadDst holds the zero-extended value loaded by ldaxr (equal to Expected in the low bits).
+    if (LoadDst != Dst && !DstDead) {
+      mov(EmitSize, Dst, LoadDst);
+    }
     (void)b(&LoopExpected);
 
     (void)Bind(&LoopNotExpected);
-    mov(EmitSize, Dst, TMP2.R());
+    if (LoadDst != Dst && !DstDead) {
+      mov(EmitSize, Dst, LoadDst);
+    }
     // exclusive monitor needs to be cleared here
     // Might have hit the case where ldaxr was hit but stlxr wasn't
     clrex();
@@ -541,6 +550,9 @@ DEF_OP(CAS) {
 }
 
 DEF_OP(AtomicSwap) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_AtomicSwap>();
   const auto OpSize = IROp->Size;
   LOGMAN_THROW_A_FMT(
@@ -568,13 +580,16 @@ DEF_OP(AtomicSwap) {
     ldaxr(SubEmitSize, LoadDst, MemSrc);
     stlxr(SubEmitSize, TMP4, Src, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }
 }
 
 DEF_OP(AtomicFetchAdd) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_AtomicFetchAdd>();
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
@@ -593,13 +608,16 @@ DEF_OP(AtomicFetchAdd) {
     add(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }
 }
 
 DEF_OP(AtomicFetchSub) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_AtomicFetchSub>();
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
@@ -630,13 +648,16 @@ DEF_OP(AtomicFetchSub) {
     sub(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }
 }
 
 DEF_OP(AtomicFetchAnd) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_AtomicFetchAnd>();
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
@@ -665,13 +686,16 @@ DEF_OP(AtomicFetchAnd) {
     and_(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }
 }
 
 DEF_OP(AtomicFetchCLR) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_AtomicFetchCLR>();
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
@@ -690,13 +714,16 @@ DEF_OP(AtomicFetchCLR) {
     bic(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }
 }
 
 DEF_OP(AtomicFetchOr) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_AtomicFetchOr>();
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
@@ -715,13 +742,16 @@ DEF_OP(AtomicFetchOr) {
     orr(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }
 }
 
 DEF_OP(AtomicFetchXor) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   auto Op = IROp->C<IR::IROp_AtomicFetchXor>();
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
@@ -740,7 +770,7 @@ DEF_OP(AtomicFetchXor) {
     eor(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }
@@ -779,7 +809,7 @@ DEF_OP(AtomicFetchNeg) {
     neg(EmitSize, TMP3, LoadDst);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    if (LoadDst != Dst) {
+    if (LoadDst != Dst && !IsDynamicGPRDeadAfter(IR, HasMultipleBlocks, Node, IR::PhysicalRegister(Node))) {
       mov(EmitSize, Dst, LoadDst);
     }
   }

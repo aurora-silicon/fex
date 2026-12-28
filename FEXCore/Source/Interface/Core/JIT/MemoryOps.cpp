@@ -311,6 +311,9 @@ DEF_OP(LoadContextPair) {
 }
 
 DEF_OP(StoreContext) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreContext>();
   const auto OpSize = IROp->Size;
 
@@ -343,6 +346,9 @@ DEF_OP(StoreContext) {
 }
 
 DEF_OP(StoreContextPair) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreContextPair>();
   const auto OpSize = IROp->Size;
 
@@ -409,13 +415,20 @@ DEF_OP(LoadAF) {
 }
 
 DEF_OP(StoreRegister) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreRegister>();
   const auto Reg = IR::PhysicalRegister(Node);
   const auto RegClass = Reg.AsRegClass();
 
   if (RegClass == IR::RegClass::GPRFixed) {
     // Always use 64-bit, it's faster. Upper bits ignored for 32-bit mode.
-    mov(ARMEmitter::Size::i64Bit, GetReg(Reg), GetReg(Op->Value));
+    const auto Dst = GetReg(Reg);
+    const auto Src = GetReg(Op->Value);
+    if (Dst != Src) {
+      mov(ARMEmitter::Size::i64Bit, Dst, Src);
+    }
   } else if (RegClass == IR::RegClass::FPRFixed) {
     const auto regSize = HostSupportsAVX256 ? IR::OpSize::i256Bit : IR::OpSize::i128Bit;
     LOGMAN_THROW_A_FMT(IROp->Size == regSize, "expected sized");
@@ -434,6 +447,9 @@ DEF_OP(StoreRegister) {
 }
 
 DEF_OP(StorePF) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StorePF>();
   const auto reg = StaticRegisters[StaticRegisters.size() - 2];
   const auto Src = GetReg(Op->Value);
@@ -445,6 +461,9 @@ DEF_OP(StorePF) {
 }
 
 DEF_OP(StoreAF) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreAF>();
   const auto reg = StaticRegisters[StaticRegisters.size() - 1];
   const auto Src = GetReg(Op->Value);
@@ -521,13 +540,16 @@ DEF_OP(LoadContextIndexed) {
 }
 
 DEF_OP(StoreContextIndexed) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreContextIndexed>();
   const auto OpSize = IROp->Size;
 
   const auto Index = GetReg(Op->Index);
 
   if (Op->Class == IR::RegClass::GPR) {
-    const auto Value = GetReg(Op->Value);
+    const auto Value = GetZeroableReg(Op->Value);
 
     switch (Op->Stride) {
     case 1:
@@ -2951,9 +2973,12 @@ DEF_OP(VLoadVectorExtend) {
 }
 
 DEF_OP(Push) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_Push>();
   const auto ValueSize = IR::OpSizeToSize(Op->ValueSize);
-  auto Src = GetReg(Op->Value);
+  auto Src = GetZeroableReg(Op->Value);
   const auto AddrSrc = GetReg(Op->Addr);
   const auto Dst = GetReg(Node);
   const auto AddrOpSize = IROp->Size == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
@@ -3036,10 +3061,13 @@ DEF_OP(Push) {
 }
 
 DEF_OP(PushTwo) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_PushTwo>();
   const auto ValueSize = IR::OpSizeToSize(Op->ValueSize);
-  auto Src1 = GetReg(Op->Value1);
-  auto Src2 = GetReg(Op->Value2);
+  auto Src1 = GetZeroableReg(Op->Value1);
+  auto Src2 = GetZeroableReg(Op->Value2);
   const auto Dst = GetReg(Op->Addr);
 
   switch (ValueSize) {
@@ -3122,6 +3150,9 @@ DEF_OP(PopTwo) {
 }
 
 DEF_OP(StoreMem) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreMem>();
   const auto OpSize = IROp->Size;
 
@@ -3241,6 +3272,9 @@ DEF_OP(LoadMemX87SVEOptPredicate) {
 }
 
 DEF_OP(StoreMemPair) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
   const auto OpSize = IROp->Size;
   const auto Addr = GetReg(Op->Addr);
@@ -3267,6 +3301,9 @@ DEF_OP(StoreMemPair) {
 }
 
 DEF_OP(StoreMemTSO) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   const auto Op = IROp->C<IR::IROp_StoreMemTSO>();
   const auto OpSize = IROp->Size;
 
