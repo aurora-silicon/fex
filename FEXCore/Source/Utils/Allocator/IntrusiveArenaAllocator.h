@@ -7,6 +7,7 @@
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <algorithm>
 #include <bit>
 #include <bitset>
 #include <cstddef>
@@ -97,26 +98,27 @@ public:
   IntrusiveArenaAllocator(void* Ptr, size_t _Size)
     : Begin {reinterpret_cast<uintptr_t>(Ptr)}
     , Size {_Size} {
-    uint64_t NumberOfPages = _Size / FEXCore::Utils::FEX_PAGE_SIZE;
-    uint64_t UsedBits =
-      FEXCore::AlignUp(sizeof(IntrusiveArenaAllocator) + Size / FEXCore::Utils::FEX_PAGE_SIZE / 8, FEXCore::Utils::FEX_PAGE_SIZE);
-    for (size_t i = 0; i < UsedBits; ++i) {
-      UsedPages.Set(i);
-    }
+    const size_t TotalPages = _Size / FEXCore::Utils::FEX_PAGE_SIZE;
+    const size_t MetadataBytes = sizeof(IntrusiveArenaAllocator) + FEXCore::FlexBitSet<uint64_t>::SizeInBytes(TotalPages);
+    const size_t HeaderPages = FEXCore::AlignUp(MetadataBytes, FEXCore::Utils::FEX_PAGE_SIZE) / FEXCore::Utils::FEX_PAGE_SIZE;
 
-    FreePages = NumberOfPages - UsedBits;
+    UsedPages.MemClear(TotalPages);
+    MinAllocPage = std::min(HeaderPages, TotalPages);
+    UsedPages.MemSet(MinAllocPage);
+    LastAllocatedPageOffset = MinAllocPage;
+    FreePages = TotalPages - MinAllocPage;
   }
 
   template<class U, class... Args>
   U* new_construct(Args&&... args) {
     void* Ptr = do_allocate(sizeof(U), alignof(U));
-    return new (Ptr) U(args...);
+    return Ptr ? new (Ptr) U(std::forward<Args>(args)...) : nullptr;
   }
 
   template<class U, class... Args>
   U* new_construct(U* Class, Args&&... args) {
     void* Ptr = do_allocate(sizeof(U), alignof(U));
-    return new (Ptr) U(args...);
+    return Ptr ? new (Ptr) U(std::forward<Args>(args)...) : nullptr;
   }
 
   uintptr_t GetSlabBase() const {
@@ -131,51 +133,32 @@ public:
 
 private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+    const size_t AlignedBytes = FEXCore::AlignUp(bytes, FEXCore::Utils::FEX_PAGE_SIZE);
+    if (AlignedBytes < bytes) [[unlikely]] {
+      return nullptr;
+    }
+    const size_t NumberPages = std::max<size_t>(1, AlignedBytes / FEXCore::Utils::FEX_PAGE_SIZE);
+    const size_t TotalPages = Size / FEXCore::Utils::FEX_PAGE_SIZE;
+
     std::scoped_lock<std::mutex> lk {AllocationMutex};
 
-    size_t NumberPages = FEXCore::AlignUp(bytes, FEXCore::Utils::FEX_PAGE_SIZE) / FEXCore::Utils::FEX_PAGE_SIZE;
-
-    uintptr_t AllocatedOffset {};
-
-try_again:
-    for (uintptr_t CurrentPage = LastAllocatedPageOffset; CurrentPage <= (Size - NumberPages);) {
-      size_t Remaining = NumberPages;
-
-      while (Remaining) {
-        if (UsedPages[CurrentPage + Remaining - 1]) {
-          // Has an intersecting range
-          break;
-        }
-        --Remaining;
-      }
-
-      if (Remaining) {
-        // Didn't find an allocation range
-        CurrentPage += Remaining;
-      } else {
-        // We have a range to allocate
-        AllocatedOffset = CurrentPage;
-        break;
-      }
+    if (NumberPages > FreePages || NumberPages > TotalPages) [[unlikely]] {
+      return nullptr;
     }
 
-    if (!AllocatedOffset && LastAllocatedPageOffset != 0) {
-      // Try again but starting from the beginning
-      LastAllocatedPageOffset = 0;
-      // Using goto so we don't have recursive mutex shenanigans
-      goto try_again;
+    const size_t StartPage = std::max(LastAllocatedPageOffset, MinAllocPage);
+    size_t AllocatedOffset = UsedPages.ForwardScanForRange<true>(StartPage, NumberPages, TotalPages).FoundElement;
+
+    if (AllocatedOffset == ~0ULL && StartPage > MinAllocPage) {
+      // Wrap around to the prefix, including enough trailing pages to cover ranges straddling StartPage.
+      const size_t WrapEnd = std::min(TotalPages, StartPage + NumberPages - 1);
+      AllocatedOffset = UsedPages.ForwardScanForRange<true>(MinAllocPage, NumberPages, WrapEnd).FoundElement;
     }
 
-    // Allocated offset must be valid or zero at this point
-    if (AllocatedOffset) {
-      // Map the range as no longer available
-      for (size_t i = 0; i < NumberPages; ++i) {
-        UsedPages.Set(AllocatedOffset + i);
-      }
-
+    if (AllocatedOffset != ~0ULL) [[likely]] {
+      UsedPages.SetRange(AllocatedOffset, NumberPages);
+      FreePages -= NumberPages;
       LastAllocatedPageOffset = AllocatedOffset + NumberPages;
-
-      // Now convert this base page to a pointer and return it
       return reinterpret_cast<void*>(Begin + AllocatedOffset * FEXCore::Utils::FEX_PAGE_SIZE);
     }
 
@@ -183,17 +166,32 @@ try_again:
   }
 
   void do_deallocate(void* p, std::size_t bytes, std::size_t alignment) override {
+    if (!p) [[unlikely]] {
+      return;
+    }
+    const size_t AlignedBytes = FEXCore::AlignUp(bytes, FEXCore::Utils::FEX_PAGE_SIZE);
+    if (AlignedBytes < bytes) [[unlikely]] {
+      return;
+    }
+    const size_t NumPages = std::max<size_t>(1, AlignedBytes / FEXCore::Utils::FEX_PAGE_SIZE);
+    const uintptr_t Addr = reinterpret_cast<uintptr_t>(p);
+    const size_t TotalPages = Size / FEXCore::Utils::FEX_PAGE_SIZE;
+
     std::scoped_lock<std::mutex> lk {AllocationMutex};
 
-    uintptr_t PageOffset = (reinterpret_cast<uintptr_t>(p) - Begin) / FEXCore::Utils::FEX_PAGE_SIZE;
-    size_t NumPages = FEXCore::AlignUp(bytes, FEXCore::Utils::FEX_PAGE_SIZE) / FEXCore::Utils::FEX_PAGE_SIZE;
-
-    // Walk the allocation list and deallocate
-    uint64_t FreedPages {};
-    for (size_t i = 0; i < NumPages; ++i) {
-      FreedPages += UsedPages.TestAndClear(PageOffset + i) ? 1 : 0;
+    if (Addr < Begin) [[unlikely]] {
+      return;
     }
+    const size_t PageOffset = (Addr - Begin) / FEXCore::Utils::FEX_PAGE_SIZE;
+    if (PageOffset < MinAllocPage || PageOffset >= TotalPages || NumPages > TotalPages - PageOffset) [[unlikely]] {
+      return;
+    }
+
+    const uint64_t FreedPages = UsedPages.ClearRangeAndCountCleared(PageOffset, NumPages);
     FreePages += FreedPages;
+    if (FreedPages != 0 && PageOffset < LastAllocatedPageOffset) {
+      LastAllocatedPageOffset = PageOffset;
+    }
   }
 
   bool do_is_equal(const fex_pmr::memory_resource& other) const noexcept override {
@@ -208,6 +206,7 @@ try_again:
   uintptr_t Begin;
   size_t Size;
   uint64_t FreePages {};
+  size_t MinAllocPage {};
   size_t LastAllocatedPageOffset {};
   std::mutex AllocationMutex {};
   // For up to 64GB regions this will require up to 2MB tracking

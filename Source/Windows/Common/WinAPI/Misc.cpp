@@ -3,11 +3,16 @@
 #define WINAPI
 #define WINBASEAPI
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <cerrno>
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+#include <arm_neon.h>
+#endif
 #include <ntstatus.h>
 #include <winternl.h>
 #include <windows.h>
@@ -15,9 +20,279 @@
 #include <FEXCore/Utils/WinRuntimeHelpers.h>
 #include "../Priv.h"
 
+namespace {
+std::atomic<int64_t> CachedQpcFrequency {0};
+std::atomic<uint32_t> CachedSystemInfoState {0};
+SYSTEM_INFO CachedSystemInfo {};
+
+// Converts short ASCII strings into a stack-backed UNICODE_STRING without heap allocation,
+// falling back to RtlCreateUnicodeStringFromAsciiz for non-ASCII or long strings.
+class StackOrHeapUnicodeString {
+public:
+  explicit StackOrHeapUnicodeString(const char* AStr) {
+    if (!AStr) {
+      return;
+    }
+
+    size_t Len = 0;
+    while (Len < StackCap - 1) {
+      const unsigned char Ch = static_cast<unsigned char>(AStr[Len]);
+      if (Ch >= 0x80) [[unlikely]] {
+        Owned = true;
+        RtlCreateUnicodeStringFromAsciiz(&Str, AStr);
+        return;
+      }
+      StackBuf[Len] = static_cast<wchar_t>(Ch);
+      if (Ch == 0) {
+        Str.Length = static_cast<USHORT>(Len * sizeof(wchar_t));
+        Str.MaximumLength = static_cast<USHORT>((Len + 1) * sizeof(wchar_t));
+        Str.Buffer = StackBuf;
+        return;
+      }
+      ++Len;
+    }
+
+    Owned = true;
+    RtlCreateUnicodeStringFromAsciiz(&Str, AStr);
+  }
+
+  ~StackOrHeapUnicodeString() {
+    if (Owned) [[unlikely]] {
+      RtlFreeUnicodeString(&Str);
+    }
+  }
+
+  StackOrHeapUnicodeString(const StackOrHeapUnicodeString&) = delete;
+  StackOrHeapUnicodeString& operator=(const StackOrHeapUnicodeString&) = delete;
+
+  UNICODE_STRING* operator->() {
+    return &Str;
+  }
+
+  UNICODE_STRING& operator*() {
+    return Str;
+  }
+
+private:
+  static constexpr size_t StackCap = 256;
+  UNICODE_STRING Str {};
+  bool Owned {false};
+  wchar_t StackBuf[StackCap];
+};
+
+static bool IsPureAsciiBytes(const char* Src, uint32_t Size) {
+  uint32_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+  if (Size >= 16) {
+    uint8x16_t OrAcc = vdupq_n_u8(0);
+    for (; i + 16 <= Size; i += 16) {
+      OrAcc = vorrq_u8(OrAcc, vld1q_u8(reinterpret_cast<const uint8_t*>(Src + i)));
+    }
+    const uint64x2_t Lanes = vreinterpretq_u64_u8(OrAcc);
+    if (((vgetq_lane_u64(Lanes, 0) | vgetq_lane_u64(Lanes, 1)) & 0x8080'8080'8080'8080ULL) != 0) {
+      return false;
+    }
+  }
+#endif
+  uint64_t OrWord = 0;
+  for (; i + 8 <= Size; i += 8) {
+    uint64_t Chunk;
+    memcpy(&Chunk, Src + i, sizeof(Chunk));
+    OrWord |= Chunk;
+  }
+  if ((OrWord & 0x8080'8080'8080'8080ULL) != 0) {
+    return false;
+  }
+  uint32_t OrTail = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+  for (; i < Size; ++i) {
+    OrTail |= static_cast<unsigned char>(Src[i]);
+  }
+  return (OrTail & 0x80U) == 0;
+}
+
+static bool TryWidenPureAscii(const char* Src, uint32_t Size, wchar_t* Dst) {
+  uint32_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+  if (Size >= 16) {
+    uint8x16_t OrAcc = vdupq_n_u8(0);
+    for (; i + 16 <= Size; i += 16) {
+      const uint8x16_t V = vld1q_u8(reinterpret_cast<const uint8_t*>(Src + i));
+      OrAcc = vorrq_u8(OrAcc, V);
+      vst1q_u16(reinterpret_cast<uint16_t*>(Dst + i), vmovl_u8(vget_low_u8(V)));
+      vst1q_u16(reinterpret_cast<uint16_t*>(Dst + i + 8), vmovl_u8(vget_high_u8(V)));
+    }
+    const uint64x2_t Lanes = vreinterpretq_u64_u8(OrAcc);
+    if (((vgetq_lane_u64(Lanes, 0) | vgetq_lane_u64(Lanes, 1)) & 0x8080'8080'8080'8080ULL) != 0) {
+      return false;
+    }
+  }
+#endif
+  uint32_t OrTail = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+  for (; i < Size; ++i) {
+    const unsigned char Ch = static_cast<unsigned char>(Src[i]);
+    OrTail |= Ch;
+    Dst[i] = static_cast<wchar_t>(Ch);
+  }
+  return (OrTail & 0x80U) == 0;
+}
+
+static bool IsPureAsciiWide(const wchar_t* Src, uint32_t Chars) {
+  uint32_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+  if (Chars >= 8) {
+    uint16x8_t OrAcc = vdupq_n_u16(0);
+    for (; i + 8 <= Chars; i += 8) {
+      OrAcc = vorrq_u16(OrAcc, vld1q_u16(reinterpret_cast<const uint16_t*>(Src + i)));
+    }
+    const uint64x2_t Lanes = vreinterpretq_u64_u16(OrAcc);
+    if (((vgetq_lane_u64(Lanes, 0) | vgetq_lane_u64(Lanes, 1)) & 0xFF80'FF80'FF80'FF80ULL) != 0) {
+      return false;
+    }
+  }
+#endif
+  uint32_t OrTail = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+  for (; i < Chars; ++i) {
+    OrTail |= static_cast<uint16_t>(Src[i]);
+  }
+  return (OrTail & 0xFF80U) == 0;
+}
+
+static void NarrowPureAsciiUnchecked(const wchar_t* Src, uint32_t Chars, char* Dst) {
+  uint32_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+  for (; i + 16 <= Chars; i += 16) {
+    const uint16x8_t V0 = vld1q_u16(reinterpret_cast<const uint16_t*>(Src + i));
+    const uint16x8_t V1 = vld1q_u16(reinterpret_cast<const uint16_t*>(Src + i + 8));
+    vst1q_u8(reinterpret_cast<uint8_t*>(Dst + i), vcombine_u8(vmovn_u16(V0), vmovn_u16(V1)));
+  }
+  for (; i + 8 <= Chars; i += 8) {
+    const uint16x8_t V0 = vld1q_u16(reinterpret_cast<const uint16_t*>(Src + i));
+    vst1_u8(reinterpret_cast<uint8_t*>(Dst + i), vmovn_u16(V0));
+  }
+#endif
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+  for (; i < Chars; ++i) {
+    Dst[i] = static_cast<char>(Src[i]);
+  }
+}
+
+static bool TryNarrowPureAscii(const wchar_t* Src, uint32_t Chars, char* Dst) {
+  uint32_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+  if (Chars >= 8) {
+    uint16x8_t OrAcc = vdupq_n_u16(0);
+    for (; i + 16 <= Chars; i += 16) {
+      const uint16x8_t V0 = vld1q_u16(reinterpret_cast<const uint16_t*>(Src + i));
+      const uint16x8_t V1 = vld1q_u16(reinterpret_cast<const uint16_t*>(Src + i + 8));
+      OrAcc = vorrq_u16(OrAcc, vorrq_u16(V0, V1));
+      vst1q_u8(reinterpret_cast<uint8_t*>(Dst + i), vcombine_u8(vmovn_u16(V0), vmovn_u16(V1)));
+    }
+    for (; i + 8 <= Chars; i += 8) {
+      const uint16x8_t V0 = vld1q_u16(reinterpret_cast<const uint16_t*>(Src + i));
+      OrAcc = vorrq_u16(OrAcc, V0);
+      vst1_u8(reinterpret_cast<uint8_t*>(Dst + i), vmovn_u16(V0));
+    }
+    const uint64x2_t Lanes = vreinterpretq_u64_u16(OrAcc);
+    if (((vgetq_lane_u64(Lanes, 0) | vgetq_lane_u64(Lanes, 1)) & 0xFF80'FF80'FF80'FF80ULL) != 0) {
+      return false;
+    }
+  }
+#endif
+  uint32_t OrTail = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+  for (; i < Chars; ++i) {
+    const uint16_t Ch = static_cast<uint16_t>(Src[i]);
+    OrTail |= Ch;
+    Dst[i] = static_cast<char>(Ch);
+  }
+  return (OrTail & 0xFF80U) == 0;
+}
+
+[[gnu::noinline, gnu::cold]]
+static int MultiByteToWideCharSlow(LPCCH lpMultiByteStr, uint32_t Size, LPWSTR lpWideCharStr, int cchWideChar) {
+  ULONG NeededBytes = 0;
+  NTSTATUS Status = RtlMultiByteToUnicodeSize(&NeededBytes, lpMultiByteStr, Size);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
+  }
+  if (!cchWideChar) {
+    return static_cast<int>(NeededBytes / sizeof(wchar_t));
+  }
+
+  const uint64_t DstBytes = static_cast<uint64_t>(cchWideChar) * sizeof(wchar_t);
+  if (DstBytes < NeededBytes) {
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return 0;
+  }
+
+  ULONG Res = 0;
+  Status = RtlMultiByteToUnicodeN(lpWideCharStr, static_cast<ULONG>(std::min<uint64_t>(DstBytes, UINT32_MAX)), &Res, lpMultiByteStr, Size);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
+  }
+  return static_cast<int>(Res / sizeof(wchar_t));
+}
+
+[[gnu::noinline, gnu::cold]]
+static int WideCharToMultiByteSlow(LPCWCH lpWideCharStr, uint32_t SizeW, LPSTR lpMultiByteStr, int cbMultiByte, LPBOOL lpUsedDefaultChar) {
+  ULONG NeededBytes = 0;
+  NTSTATUS Status = RtlUnicodeToMultiByteSize(&NeededBytes, const_cast<wchar_t*>(lpWideCharStr), SizeW);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
+  }
+  if (!cbMultiByte) {
+    if (lpUsedDefaultChar) {
+      *lpUsedDefaultChar = FALSE;
+    }
+    return static_cast<int>(NeededBytes);
+  }
+
+  if (static_cast<ULONG>(cbMultiByte) < NeededBytes) {
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return 0;
+  }
+
+  ULONG Res = 0;
+  Status = RtlUnicodeToMultiByteN(lpMultiByteStr, static_cast<ULONG>(cbMultiByte), &Res, lpWideCharStr, SizeW);
+  if (!NT_SUCCESS(Status)) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return 0;
+  }
+  if (lpUsedDefaultChar) {
+    *lpUsedDefaultChar = FALSE;
+  }
+  return static_cast<int>(Res);
+}
+} // namespace
+
 DLLEXPORT_FUNC(HMODULE, GetModuleHandleA, (LPCSTR lpModuleName)) {
-  ScopedUnicodeString ModuleName {lpModuleName};
-  return GetModuleHandleW(ModuleName->Buffer);
+  if (!lpModuleName) {
+    return GetModuleHandleW(nullptr);
+  }
+  StackOrHeapUnicodeString ModuleName {lpModuleName};
+  HMODULE Res = nullptr;
+  NTSTATUS Status = LdrGetDllHandle(nullptr, 0, &*ModuleName, &Res);
+  if (Status) {
+    SetLastError(RtlNtStatusToDosError(Status));
+    return nullptr;
+  }
+  return Res;
 }
 
 DLLEXPORT_FUNC(HMODULE, GetModuleHandleW, (LPCWSTR lpModuleName)) {
@@ -55,22 +330,25 @@ DLLEXPORT_FUNC(WINBOOL, QueryPerformanceCounter, (LARGE_INTEGER * lpPerformanceC
   return RtlQueryPerformanceCounter(lpPerformanceCount);
 }
 
-DLLEXPORT_FUNC(WINBOOL, QueryPerformanceFrequency, (LARGE_INTEGER * lpFrequency)) {
-  return RtlQueryPerformanceFrequency(lpFrequency);
+[[gnu::noinline, gnu::cold]]
+static WINBOOL QueryPerformanceFrequencySlow(LARGE_INTEGER* lpFrequency) {
+  if (!RtlQueryPerformanceFrequency(lpFrequency)) [[unlikely]] {
+    return FALSE;
+  }
+  if (lpFrequency && lpFrequency->QuadPart != 0) {
+    CachedQpcFrequency.store(lpFrequency->QuadPart, std::memory_order_relaxed);
+  }
+  return TRUE;
 }
 
-DLLEXPORT_FUNC(WINBOOL, IsProcessorFeaturePresent, (DWORD ProcessorFeature)) {
-  return RtlIsProcessorFeaturePresent(ProcessorFeature);
-}
-
-DLLEXPORT_FUNC(void, GetSystemInfo, (LPSYSTEM_INFO lpSystemInfo)) {
+[[gnu::noinline, gnu::cold]]
+static void GetSystemInfoSlow(LPSYSTEM_INFO lpSystemInfo) {
   SYSTEM_BASIC_INFORMATION Info;
-
   if (NtQuerySystemInformation(SystemBasicInformation, &Info, sizeof(Info), nullptr)) {
     return;
   }
 
-  *lpSystemInfo = SYSTEM_INFO {
+  const SYSTEM_INFO LocalInfo {
     .wProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64,
     .dwPageSize = Info.PhysicalPageSize,
     .lpMinimumApplicationAddress = reinterpret_cast<void*>(Info.LowestUserAddress),
@@ -82,6 +360,36 @@ DLLEXPORT_FUNC(void, GetSystemInfo, (LPSYSTEM_INFO lpSystemInfo)) {
     .wProcessorLevel = 0,
     .wProcessorRevision = 0,
   };
+  *lpSystemInfo = LocalInfo;
+
+  uint32_t Expected = 0;
+  if (CachedSystemInfoState.compare_exchange_strong(Expected, 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    CachedSystemInfo = LocalInfo;
+    CachedSystemInfoState.store(2, std::memory_order_release);
+  }
+}
+
+DLLEXPORT_FUNC(WINBOOL, QueryPerformanceFrequency, (LARGE_INTEGER * lpFrequency)) {
+  if (lpFrequency) [[likely]] {
+    const int64_t Cached = CachedQpcFrequency.load(std::memory_order_relaxed);
+    if (Cached != 0) [[likely]] {
+      lpFrequency->QuadPart = Cached;
+      return TRUE;
+    }
+  }
+  return QueryPerformanceFrequencySlow(lpFrequency);
+}
+
+DLLEXPORT_FUNC(WINBOOL, IsProcessorFeaturePresent, (DWORD ProcessorFeature)) {
+  return RtlIsProcessorFeaturePresent(ProcessorFeature);
+}
+
+DLLEXPORT_FUNC(void, GetSystemInfo, (LPSYSTEM_INFO lpSystemInfo)) {
+  if (CachedSystemInfoState.load(std::memory_order_acquire) == 2) [[likely]] {
+    *lpSystemInfo = CachedSystemInfo;
+    return;
+  }
+  GetSystemInfoSlow(lpSystemInfo);
 }
 
 DLLEXPORT_FUNC(int, MultiByteToWideChar,
@@ -92,29 +400,20 @@ DLLEXPORT_FUNC(int, MultiByteToWideChar,
     return 0;
   }
 
-  ULONG NeededBytes = 0;
-  NTSTATUS Status = RtlMultiByteToUnicodeSize(&NeededBytes, lpMultiByteStr, Size);
-  if (!NT_SUCCESS(Status)) {
-    SetLastError(RtlNtStatusToDosError(Status));
-    return 0;
-  }
   if (!cchWideChar) {
-    return static_cast<int>(NeededBytes / sizeof(wchar_t));
-  }
-
-  const uint64_t DstBytes = static_cast<uint64_t>(cchWideChar) * sizeof(wchar_t);
-  if (DstBytes < NeededBytes) {
+    if (IsPureAsciiBytes(lpMultiByteStr, Size)) [[likely]] {
+      return static_cast<int>(Size);
+    }
+  } else if (static_cast<uint64_t>(cchWideChar) >= Size) {
+    if (TryWidenPureAscii(lpMultiByteStr, Size, lpWideCharStr)) [[likely]] {
+      return static_cast<int>(Size);
+    }
+  } else if (IsPureAsciiBytes(lpMultiByteStr, Size)) {
     SetLastError(ERROR_INSUFFICIENT_BUFFER);
     return 0;
   }
 
-  ULONG Res = 0;
-  Status = RtlMultiByteToUnicodeN(lpWideCharStr, static_cast<ULONG>(std::min<uint64_t>(DstBytes, UINT32_MAX)), &Res, lpMultiByteStr, Size);
-  if (!NT_SUCCESS(Status)) {
-    SetLastError(RtlNtStatusToDosError(Status));
-    return 0;
-  }
-  return static_cast<int>(Res / sizeof(wchar_t));
+  return MultiByteToWideCharSlow(lpMultiByteStr, Size, lpWideCharStr, cchWideChar);
 }
 
 DLLEXPORT_FUNC(int, WideCharToMultiByte,
@@ -126,34 +425,35 @@ DLLEXPORT_FUNC(int, WideCharToMultiByte,
     return 0;
   }
 
-  ULONG NeededBytes = 0;
-  NTSTATUS Status = RtlUnicodeToMultiByteSize(&NeededBytes, const_cast<wchar_t*>(lpWideCharStr), SizeW);
-  if (!NT_SUCCESS(Status)) {
-    SetLastError(RtlNtStatusToDosError(Status));
-    return 0;
-  }
+  const uint32_t Chars = SizeW / sizeof(wchar_t);
   if (!cbMultiByte) {
-    if (lpUsedDefaultChar) {
-      *lpUsedDefaultChar = FALSE;
+    if (IsPureAsciiWide(lpWideCharStr, Chars)) [[likely]] {
+      if (lpUsedDefaultChar) {
+        *lpUsedDefaultChar = FALSE;
+      }
+      return static_cast<int>(Chars);
     }
-    return static_cast<int>(NeededBytes);
-  }
-
-  if (static_cast<ULONG>(cbMultiByte) < NeededBytes) {
+  } else if (static_cast<uint64_t>(cbMultiByte) >= static_cast<uint64_t>(Chars) * 4) {
+    if (TryNarrowPureAscii(lpWideCharStr, Chars, lpMultiByteStr)) [[likely]] {
+      if (lpUsedDefaultChar) {
+        *lpUsedDefaultChar = FALSE;
+      }
+      return static_cast<int>(Chars);
+    }
+  } else if (static_cast<uint32_t>(cbMultiByte) >= Chars) {
+    if (IsPureAsciiWide(lpWideCharStr, Chars)) [[likely]] {
+      NarrowPureAsciiUnchecked(lpWideCharStr, Chars, lpMultiByteStr);
+      if (lpUsedDefaultChar) {
+        *lpUsedDefaultChar = FALSE;
+      }
+      return static_cast<int>(Chars);
+    }
+  } else if (IsPureAsciiWide(lpWideCharStr, Chars)) {
     SetLastError(ERROR_INSUFFICIENT_BUFFER);
     return 0;
   }
 
-  ULONG Res = 0;
-  Status = RtlUnicodeToMultiByteN(lpMultiByteStr, static_cast<ULONG>(cbMultiByte), &Res, lpWideCharStr, SizeW);
-  if (!NT_SUCCESS(Status)) {
-    SetLastError(RtlNtStatusToDosError(Status));
-    return 0;
-  }
-  if (lpUsedDefaultChar) {
-    *lpUsedDefaultChar = FALSE;
-  }
-  return static_cast<int>(Res);
+  return WideCharToMultiByteSlow(lpWideCharStr, SizeW, lpMultiByteStr, cbMultiByte, lpUsedDefaultChar);
 }
 
 DLLEXPORT_FUNC(DWORD, FormatMessageA,
@@ -248,16 +548,21 @@ DLLEXPORT_FUNC(LONG, RegOpenKeyExA, (HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions
     UNIMPLEMENTED();
   }
 
-  ScopedUnicodeString RootKey {"\\Registry\\Machine"};
+  static constexpr wchar_t RootKeyBuf[] = L"\\Registry\\Machine";
+  UNICODE_STRING RootKey {
+    .Length = sizeof(RootKeyBuf) - sizeof(wchar_t),
+    .MaximumLength = sizeof(RootKeyBuf),
+    .Buffer = const_cast<wchar_t*>(RootKeyBuf),
+  };
   OBJECT_ATTRIBUTES ObjAttributes;
-  InitializeObjectAttributes(&ObjAttributes, &*RootKey, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  InitializeObjectAttributes(&ObjAttributes, &RootKey, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
   HKEY HKLM;
   NTSTATUS Status = NtOpenKeyEx(reinterpret_cast<HANDLE*>(&HKLM), MAXIMUM_ALLOWED, &ObjAttributes, 0);
   if (Status) {
     return RtlNtStatusToDosError(Status);
   }
 
-  ScopedUnicodeString SubKey {lpSubKey};
+  StackOrHeapUnicodeString SubKey {lpSubKey};
   InitializeObjectAttributes(&ObjAttributes, &*SubKey, OBJ_CASE_INSENSITIVE, reinterpret_cast<HANDLE>(HKLM), nullptr);
   Status = NtOpenKeyEx(reinterpret_cast<HANDLE*>(phkResult), samDesired, &ObjAttributes, ulOptions);
   NtClose(HKLM);
@@ -272,7 +577,7 @@ DLLEXPORT_FUNC(LONG, RegGetValueA, (HKEY hKey, LPCSTR lpSubKey, LPCSTR lpValue, 
     return ERROR_INVALID_PARAMETER;
   }
 
-  ScopedUnicodeString ValueName {lpValue};
+  StackOrHeapUnicodeString ValueName {lpValue};
 
   union {
     KEY_VALUE_PARTIAL_INFORMATION Info;

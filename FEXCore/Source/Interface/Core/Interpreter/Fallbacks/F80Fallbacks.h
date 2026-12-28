@@ -9,47 +9,61 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/SHMStats.h>
 
+#include <bit>
+#include <cmath>
+#include <cstdint>
+
 namespace FEXCore::CPU {
-FEXCORE_PRESERVE_ALL_ATTR static softfloat_state SoftFloatStateFromFCW(uint16_t FCW, bool Force80BitPrecision = false) {
+[[gnu::noinline, gnu::cold]]
+FEXCORE_PRESERVE_ALL_ATTR static void LogInvalidPrecisionMode(uint32_t PC) {
+  LOGMAN_MSG_A_FMT("Invalid x87 precision mode, {}", PC);
+}
+
+template<bool Force80BitPrecision = false>
+FEXCORE_PRESERVE_ALL_ATTR static inline softfloat_state SoftFloatStateFromFCW(uint16_t FCW) {
+  static_assert(softfloat_round_near_even == 0 && softfloat_round_minMag == 1 && softfloat_round_min == 2 && softfloat_round_max == 3,
+                "SoftFloat rounding mode enum values changed");
+
   softfloat_state State {};
   State.detectTininess = softfloat_tininess_afterRounding;
   State.exceptionFlags = 0;
-  State.roundingPrecision = 80;
 
-  if (!Force80BitPrecision) {
-    auto PC = (FCW >> 8) & 3;
-    switch (PC) {
-    case 0: State.roundingPrecision = 32; break;
-    case 2: State.roundingPrecision = 64; break;
-    case 3: State.roundingPrecision = 80; break;
-    case 1: LOGMAN_MSG_A_FMT("Invalid x87 precision mode, {}", PC);
+  if constexpr (Force80BitPrecision) {
+    State.roundingPrecision = 80;
+  } else {
+    const uint32_t PC = (FCW >> 8) & 3U;
+    if (PC == 1) [[unlikely]] {
+      LogInvalidPrecisionMode(PC);
     }
+    // Map x87 PC (0=32, 1=80, 2=64, 3=80) as (nibble << 4) without memory LUT loads or movk.
+    State.roundingPrecision = static_cast<uint8_t>(((0x5452U >> (PC << 2)) & 0xFU) << 4);
   }
 
-  auto RC = (FCW >> 10) & 3;
-  switch (RC) {
-  case 0: State.roundingMode = softfloat_round_near_even; break;
-  case 1: State.roundingMode = softfloat_round_min; break;
-  case 2: State.roundingMode = softfloat_round_max; break;
-  case 3: State.roundingMode = softfloat_round_minMag; break;
-  }
+  // Map x87 RC (0=near_even, 1=min, 2=max, 3=minMag) -> SoftFloat (0, 2, 3, 1) without memory LUT loads.
+  const uint32_t RC = (FCW >> 10) & 3U;
+  State.roundingMode = static_cast<uint8_t>((0x78U >> (RC << 1)) & 3U);
 
   return State;
 }
 
-FEXCORE_PRESERVE_ALL_ATTR static void HandleX87Exception(const softfloat_state& State, FEXCore::Core::CpuStateFrame* Frame) {
+FEXCORE_PRESERVE_ALL_ATTR static inline softfloat_state SoftFloatStateFromFCW(uint16_t FCW, bool Force80BitPrecision) {
+  return Force80BitPrecision ? SoftFloatStateFromFCW<true>(FCW) : SoftFloatStateFromFCW<false>(FCW);
+}
+
+FEXCORE_PRESERVE_ALL_ATTR static inline void HandleX87Exception(const softfloat_state& State, FEXCore::Core::CpuStateFrame* Frame) {
   // Check for Invalid Operation exception (bit 0 of X87 status word)
-  if (State.exceptionFlags & softfloat_flag_invalid) {
+  if (State.exceptionFlags & softfloat_flag_invalid) [[unlikely]] {
     Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = 1;
   }
 }
 
 // Wrapper for SoftFloat state to handle X87 exceptions
+template<bool Force80BitPrecision = false>
 class ScopedSoftFloatState {
 public:
-  FEXCORE_PRESERVE_ALL_ATTR ScopedSoftFloatState(uint16_t FCW, FEXCore::Core::CpuStateFrame* Frame, bool Force80BitPrecision = false)
-    : State(SoftFloatStateFromFCW(FCW, Force80BitPrecision))
-    , Frame(Frame) {}
+  FEXCORE_PRESERVE_ALL_ATTR ScopedSoftFloatState(uint16_t FCW, FEXCore::Core::CpuStateFrame* Frame)
+    : State(SoftFloatStateFromFCW<Force80BitPrecision>(FCW))
+    , Frame(Frame) { }
 
   FEXCORE_PRESERVE_ALL_ATTR ~ScopedSoftFloatState() {
     HandleX87Exception(State, Frame);
@@ -71,14 +85,69 @@ template<>
 struct OpHandlers<IR::OP_F80CVTTO> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle4(uint16_t FCW, float src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return X80SoftFloat(&State.State, src);
+    const uint32_t Bits = std::bit_cast<uint32_t>(src);
+    const uint16_t Sign = static_cast<uint16_t>(Bits >> 31);
+    const uint32_t Exp = (Bits >> 23) & 0xFFU;
+    const uint32_t Frac = Bits & 0x7F'FFFFU;
+
+    if (Exp != 0 && Exp != 0xFFU) [[likely]] {
+      return X80SoftFloat(Sign, static_cast<uint16_t>(Exp + 0x3F80U), (static_cast<uint64_t>(Frac) | 0x0080'0000ULL) << 40);
+    }
+    if (Exp == 0) {
+      if (Frac == 0) {
+        return X80SoftFloat(Sign, 0, 0);
+      }
+      const unsigned Shift = static_cast<unsigned>(std::countl_zero(Frac)) - 8U;
+      return X80SoftFloat(Sign, static_cast<uint16_t>(0x3F81U - Shift), static_cast<uint64_t>(Frac) << (40U + Shift));
+    }
+    if (Frac == 0) {
+      return X80SoftFloat(Sign, 0x7FFFU, 0x8000'0000'0000'0000ULL);
+    }
+    return Slow4(src, Frame);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle8(uint16_t FCW, double src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return X80SoftFloat(&State.State, src);
+    const uint64_t Bits = std::bit_cast<uint64_t>(src);
+    const uint16_t Sign = static_cast<uint16_t>(Bits >> 63);
+    const uint32_t Exp = static_cast<uint32_t>((Bits >> 52) & 0x7FFULL);
+    const uint64_t Frac = Bits & 0x000F'FFFF'FFFF'FFFFULL;
+
+    if (Exp != 0 && Exp != 0x7FFU) [[likely]] {
+      return X80SoftFloat(Sign, static_cast<uint16_t>(Exp + 0x3C00U), (Frac | 0x0010'0000'0000'0000ULL) << 11);
+    }
+    if (Exp == 0) {
+      if (Frac == 0) {
+        return X80SoftFloat(Sign, 0, 0);
+      }
+      const unsigned Shift = static_cast<unsigned>(std::countl_zero(Frac)) - 11U;
+      return X80SoftFloat(Sign, static_cast<uint16_t>(0x3C01U - Shift), Frac << (11U + Shift));
+    }
+    if (Frac == 0) {
+      return X80SoftFloat(Sign, 0x7FFFU, 0x8000'0000'0000'0000ULL);
+    }
+    return Slow8(src, Frame);
+  }
+
+private:
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow4(float src, FEXCore::Core::CpuStateFrame* Frame) {
+    softfloat_state State {};
+    State.detectTininess = softfloat_tininess_afterRounding;
+    State.roundingPrecision = 80;
+    const X80SoftFloat Result(&State, src);
+    HandleX87Exception(State, Frame);
+    return Result;
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow8(double src, FEXCore::Core::CpuStateFrame* Frame) {
+    softfloat_state State {};
+    State.detectTininess = softfloat_tininess_afterRounding;
+    State.roundingPrecision = 80;
+    const X80SoftFloat Result(&State, src);
+    HandleX87Exception(State, Frame);
+    return Result;
   }
 };
 
@@ -86,23 +155,42 @@ template<>
 struct OpHandlers<IR::OP_F80CMP> {
   FEXCORE_PRESERVE_ALL_ATTR static uint64_t handle(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
+    const X80SoftFloat Lhs = Src1;
+    const X80SoftFloat Rhs = Src2;
+    const uint16_t LhsTop = Lhs.Top.Raw;
+    const uint16_t RhsTop = Rhs.Top.Raw;
+    const uint16_t LhsExp = LhsTop & 0x7FFFU;
+    const uint16_t RhsExp = RhsTop & 0x7FFFU;
+    const uint64_t LhsSig = Lhs.Significand;
+    const uint64_t RhsSig = Rhs.Significand;
+    constexpr uint64_t NonIntMask = 0x7FFF'FFFF'FFFF'FFFFULL;
 
-    bool eq, lt, nan;
-    uint64_t ResultFlags = 0;
-
-    X80SoftFloat::FCMP(&State.State, Src1, Src2, &eq, &lt, &nan);
-    if (nan) {
+    // Match SoftFloat's extF80_lt + X80SoftFloat::FCMP NaN semantics bit-for-bit,
+    // raising IE on any NaN encoding (ignoring explicit integer bit).
+    if ((LhsExp == 0x7FFFU && (LhsSig & NonIntMask) != 0) || (RhsExp == 0x7FFFU && (RhsSig & NonIntMask) != 0)) [[unlikely]] {
+      Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = 1;
       // Unordered sets C0/CF (LT), C3/ZF (EQ), and C2/PF (UNORDERED) together.
       return (1ULL << IR::FCMP_FLAG_UNORDERED) | (1ULL << IR::FCMP_FLAG_LT) | (1ULL << IR::FCMP_FLAG_EQ);
     }
-    if (lt) {
-      ResultFlags |= (1 << IR::FCMP_FLAG_LT);
+
+    if (((LhsExp | RhsExp) | (LhsSig | RhsSig)) == 0) {
+      return 1ULL << IR::FCMP_FLAG_EQ;
     }
-    if (eq) {
-      ResultFlags |= (1 << IR::FCMP_FLAG_EQ);
+
+    if (LhsTop == RhsTop && LhsSig == RhsSig) {
+      return 1ULL << IR::FCMP_FLAG_EQ;
     }
-    return ResultFlags;
+
+    const bool SignA = (LhsTop >> 15) != 0;
+    const bool SignB = (RhsTop >> 15) != 0;
+    bool Lt;
+    if (SignA != SignB) {
+      Lt = SignA;
+    } else {
+      const bool MagLt = (LhsExp < RhsExp) || (LhsExp == RhsExp && LhsSig < RhsSig);
+      Lt = SignA ^ MagLt;
+    }
+    return Lt ? (1ULL << IR::FCMP_FLAG_LT) : 0ULL;
   }
 };
 
@@ -110,13 +198,86 @@ template<>
 struct OpHandlers<IR::OP_F80CVT> {
   FEXCORE_PRESERVE_ALL_ATTR static float handle4(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return X80SoftFloat(src).ToF32(&State.State);
+    const X80SoftFloat Val = src;
+    const uint16_t Exp = Val.Top.Exponent;
+    const uint64_t Sig = Val.Significand;
+    const bool Sign = Val.Top.Sign != 0;
+
+    if ((Sig & IntegerBit) != 0 && static_cast<uint32_t>(Exp - 0x3F81U) <= 0xFCU) [[likely]] {
+      const uint32_t RC = (FCW >> 10) & 3U;
+      uint32_t RoundIncrement;
+      if (RC == 0) [[likely]] {
+        RoundIncrement = 0x40U;
+      } else {
+        const bool RoundAway = (RC == (Sign ? 1U : 2U));
+        RoundIncrement = RoundAway ? 0x7FU : 0U;
+      }
+      const uint32_t Sig32 = static_cast<uint32_t>((Sig >> 33) | ((Sig & ((1ULL << 33) - 1)) != 0));
+      const uint32_t RoundBits = Sig32 & 0x7FU;
+      uint32_t PackedSig = (Sig32 + RoundIncrement) >> 7;
+      if (RC == 0 && RoundBits == 0x40U) {
+        PackedSig &= ~1U;
+      }
+      const uint32_t Bits = (static_cast<uint32_t>(Sign) << 31) + (static_cast<uint32_t>(Exp - 0x3F81U) << 23) + PackedSig;
+      return std::bit_cast<float>(Bits);
+    }
+
+    if ((Exp | Sig) == 0) {
+      return std::bit_cast<float>(static_cast<uint32_t>(Sign) << 31);
+    }
+    if (Exp == 0x7FFFU && (Sig & 0x7FFF'FFFF'FFFF'FFFFULL) == 0) {
+      return std::bit_cast<float>((static_cast<uint32_t>(Sign) << 31) | 0x7F80'0000U);
+    }
+    return Slow4(FCW, src, Frame);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static double handle8(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
+    const X80SoftFloat Val = src;
+    const uint16_t Exp = Val.Top.Exponent;
+    const uint64_t Sig = Val.Significand;
+    const bool Sign = Val.Top.Sign != 0;
+
+    if ((Sig & IntegerBit) != 0 && static_cast<uint32_t>(Exp - 0x3C01U) <= 0x7FCU) [[likely]] {
+      const uint32_t RC = (FCW >> 10) & 3U;
+      uint64_t RoundIncrement;
+      if (RC == 0) [[likely]] {
+        RoundIncrement = 0x200ULL;
+      } else {
+        const bool RoundAway = (RC == (Sign ? 1U : 2U));
+        RoundIncrement = RoundAway ? 0x3FFULL : 0ULL;
+      }
+      const uint64_t SigJam = (Sig >> 1) | (Sig & 1ULL);
+      const uint64_t RoundBits = SigJam & 0x3FFULL;
+      uint64_t PackedSig = (SigJam + RoundIncrement) >> 10;
+      if (RC == 0 && RoundBits == 0x200ULL) {
+        PackedSig &= ~1ULL;
+      }
+      const uint64_t Bits = (static_cast<uint64_t>(Sign) << 63) + (static_cast<uint64_t>(Exp - 0x3C01U) << 52) + PackedSig;
+      return std::bit_cast<double>(Bits);
+    }
+
+    if ((Exp | Sig) == 0) {
+      return std::bit_cast<double>(static_cast<uint64_t>(Sign) << 63);
+    }
+    if (Exp == 0x7FFFU && (Sig & 0x7FFF'FFFF'FFFF'FFFFULL) == 0) {
+      return std::bit_cast<double>((static_cast<uint64_t>(Sign) << 63) | 0x7FF0'0000'0000'0000ULL);
+    }
+    return Slow8(FCW, src, Frame);
+  }
+
+private:
+  static constexpr uint64_t IntegerBit = 1ULL << 63;
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static float Slow4(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    ScopedSoftFloatState<true> State {FCW, Frame};
+    return X80SoftFloat(src).ToF32(&State.State);
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow8(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    ScopedSoftFloatState<true> State {FCW, Frame};
     return X80SoftFloat(src).ToF64(&State.State);
   }
 };
@@ -125,39 +286,177 @@ template<>
 struct OpHandlers<IR::OP_F80CVTINT> {
   FEXCORE_PRESERVE_ALL_ATTR static int16_t handle2(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return X80SoftFloat(src).ToI16(&State.State);
+    int16_t Out;
+    if (TryConvertRound<int16_t, 0x400DU, 0x7FFFULL>(FCW, X80SoftFloat(src), Out)) [[likely]] {
+      return Out;
+    }
+    return Slow2(FCW, src, Frame);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static int32_t handle4(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return X80SoftFloat(src).ToI32(&State.State);
+    int32_t Out;
+    if (TryConvertRound<int32_t, 0x401DU, 0x7FFF'FFFFULL>(FCW, X80SoftFloat(src), Out)) [[likely]] {
+      return Out;
+    }
+    return Slow4(FCW, src, Frame);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static int64_t handle8(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return X80SoftFloat(src).ToI64(&State.State);
+    int64_t Out;
+    if (TryConvertRound<int64_t, 0x403DU, 0x7FFF'FFFF'FFFF'FFFFULL>(FCW, X80SoftFloat(src), Out)) [[likely]] {
+      return Out;
+    }
+    return Slow8(FCW, src, Frame);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static int16_t handle2t(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    State.State.roundingMode = softfloat_round_minMag;
-    return X80SoftFloat(src).ToI16(&State.State);
+    int16_t Out;
+    if (TryConvertTrunc<int16_t, 0x400DU>(X80SoftFloat(src), Out)) [[likely]] {
+      return Out;
+    }
+    return Slow2t(src, Frame);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static int32_t handle4t(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return extF80_to_i32(&State.State, X80SoftFloat(src), softfloat_round_minMag, false);
+    int32_t Out;
+    if (TryConvertTrunc<int32_t, 0x401DU>(X80SoftFloat(src), Out)) [[likely]] {
+      return Out;
+    }
+    return Slow4t(src, Frame);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static int64_t handle8t(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    ScopedSoftFloatState State {FCW, Frame};
-    return extF80_to_i64(&State.State, X80SoftFloat(src), softfloat_round_minMag, false);
+    int64_t Out;
+    if (TryConvertTrunc<int64_t, 0x403DU>(X80SoftFloat(src), Out)) [[likely]] {
+      return Out;
+    }
+    return Slow8t(src, Frame);
+  }
+
+private:
+  static constexpr uint64_t IntegerBit = 1ULL << 63;
+
+  template<typename IntT, uint16_t MaxExp>
+  [[gnu::always_inline]]
+  static bool TryConvertTrunc(const X80SoftFloat& Val, IntT& Out) {
+    const uint16_t Exp = Val.Top.Exponent;
+    const uint64_t Sig = Val.Significand;
+    if ((Exp | Sig) == 0) {
+      Out = 0;
+      return true;
+    }
+    if ((Sig & IntegerBit) == 0 || Exp > MaxExp) [[unlikely]] {
+      return false;
+    }
+    if (Exp < 0x3FFFU) {
+      Out = 0;
+      return true;
+    }
+    const unsigned Shift = 0x403EU - Exp;
+    const uint64_t Mag = Sig >> Shift;
+    Out = static_cast<IntT>(Val.Top.Sign ? (0ULL - Mag) : Mag);
+    return true;
+  }
+
+  template<typename IntT, uint16_t MaxExp, uint64_t MaxPosMag>
+  [[gnu::always_inline]]
+  static bool TryConvertRound(uint16_t FCW, const X80SoftFloat& Val, IntT& Out) {
+    const uint16_t Exp = Val.Top.Exponent;
+    const uint64_t Sig = Val.Significand;
+    if ((Exp | Sig) == 0) {
+      Out = 0;
+      return true;
+    }
+    if ((Sig & IntegerBit) == 0 || Exp > MaxExp) [[unlikely]] {
+      return false;
+    }
+    const bool Sign = Val.Top.Sign != 0;
+    uint64_t Mag;
+    uint64_t Frac;
+    if (Exp >= 0x3FFFU) {
+      const unsigned Shift = 0x403EU - Exp;
+      Mag = Sig >> Shift;
+      Frac = Sig << (64U - Shift);
+    } else {
+      Mag = 0;
+      Frac = (Exp == 0x3FFEU) ? Sig : 1ULL;
+    }
+
+    const uint32_t RC = (FCW >> 10) & 3U;
+    bool Inc;
+    if (RC == 0) [[likely]] {
+      Inc = (Frac > 0x8000'0000'0000'0000ULL) || (Frac == 0x8000'0000'0000'0000ULL && (Mag & 1ULL) != 0);
+    } else if (RC == 1) {
+      Inc = Sign && Frac != 0;
+    } else if (RC == 2) {
+      Inc = !Sign && Frac != 0;
+    } else {
+      Inc = false;
+    }
+
+    Mag += Inc;
+    const uint64_t Limit = MaxPosMag + static_cast<uint64_t>(Sign);
+    if (Mag > Limit) [[unlikely]] {
+      return false;
+    }
+    Out = static_cast<IntT>(Sign ? (0ULL - Mag) : Mag);
+    return true;
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static int16_t Slow2(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    ScopedSoftFloatState<true> State {FCW, Frame};
+    return X80SoftFloat(src).ToI16(&State.State);
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static int32_t Slow4(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    ScopedSoftFloatState<true> State {FCW, Frame};
+    return X80SoftFloat(src).ToI32(&State.State);
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static int64_t Slow8(uint16_t FCW, VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    ScopedSoftFloatState<true> State {FCW, Frame};
+    return X80SoftFloat(src).ToI64(&State.State);
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static int16_t Slow2t(VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    softfloat_state State {};
+    State.detectTininess = softfloat_tininess_afterRounding;
+    State.roundingPrecision = 80;
+    State.roundingMode = softfloat_round_minMag;
+    const int16_t Result = X80SoftFloat(src).ToI16(&State);
+    HandleX87Exception(State, Frame);
+    return Result;
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static int32_t Slow4t(VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    softfloat_state State {};
+    State.detectTininess = softfloat_tininess_afterRounding;
+    State.roundingPrecision = 80;
+    State.roundingMode = softfloat_round_minMag;
+    const int32_t Result = extF80_to_i32(&State, X80SoftFloat(src), softfloat_round_minMag, false);
+    HandleX87Exception(State, Frame);
+    return Result;
+  }
+
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static int64_t Slow8t(VectorRegType src, FEXCore::Core::CpuStateFrame* Frame) {
+    softfloat_state State {};
+    State.detectTininess = softfloat_tininess_afterRounding;
+    State.roundingPrecision = 80;
+    State.roundingMode = softfloat_round_minMag;
+    const int64_t Result = extF80_to_i64(&State, X80SoftFloat(src), softfloat_round_minMag, false);
+    HandleX87Exception(State, Frame);
+    return Result;
   }
 };
 
@@ -186,9 +485,9 @@ struct OpHandlers<IR::OP_F80ROUND> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     // Zero and infinity stay as they are.
     return X87Math::SpecialNaN(&Result, &State.State, Src1, Src1) ? Result : X80SoftFloat(Src1);
@@ -208,9 +507,9 @@ struct OpHandlers<IR::OP_F80F2XM1> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     if (X87Math::SpecialF2XM1(&Result, &State.State, Src1)) {
       return Result;
@@ -240,9 +539,9 @@ struct OpHandlers<IR::OP_F80TAN> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     if (X87Math::SpecialFSIN(&Result, &State.State, Src1)) {
       return Result;
@@ -265,7 +564,7 @@ struct OpHandlers<IR::OP_F80SQRT> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     ScopedSoftFloatState State {FCW, Frame};
     X80SoftFloat Result;
@@ -289,9 +588,9 @@ struct OpHandlers<IR::OP_F80SIN> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     if (X87Math::SpecialFSIN(&Result, &State.State, Src1)) {
       return Result;
@@ -315,9 +614,9 @@ struct OpHandlers<IR::OP_F80COS> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     if (X87Math::SpecialFCOS(&Result, &State.State, Src1)) {
       return Result;
@@ -341,9 +640,9 @@ struct OpHandlers<IR::OP_F80SINCOS> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegPairType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Sin, Cos;
     if (X87Math::SpecialFSIN(&Sin, &State.State, Src1) && X87Math::SpecialFCOS(&Cos, &State.State, Src1)) {
       return FEXCore::MakeVectorRegPair(Sin, Cos);
@@ -373,9 +672,9 @@ struct OpHandlers<IR::OP_F80XTRACT_EXP> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Exponent, Significand;
     X87Math::SpecialFXTRACT(&Exponent, &Significand, &State.State, Src1);
     return Exponent;
@@ -394,9 +693,9 @@ struct OpHandlers<IR::OP_F80XTRACT_SIG> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Exponent, Significand;
     X87Math::SpecialFXTRACT(&Exponent, &Significand, &State.State, Src1);
     return Significand;
@@ -452,9 +751,9 @@ struct OpHandlers<IR::OP_F80FYL2X> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     if (X87Math::SpecialFYL2X(&Result, &State.State, Src1, Src2)) {
       return Result;
@@ -478,9 +777,9 @@ struct OpHandlers<IR::OP_F80FYL2XP1> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     if (X87Math::SpecialFYL2XP1(&Result, &State.State, Src1, Src2)) {
       return Result;
@@ -510,9 +809,9 @@ struct OpHandlers<IR::OP_F80ATAN> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     X80SoftFloat Result;
     if (X87Math::SpecialFPATAN(&Result, &State.State, FCW, Src1, Src2)) {
       return Result;
@@ -544,9 +843,9 @@ struct FPREMHandler {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     return X87Math::SpecialFPREM(&State.State, Src1, Src2);
   }
 };
@@ -569,9 +868,9 @@ struct OpHandlers<IR::OP_F80SCALE> {
   }
 
 private:
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame, true};
+    ScopedSoftFloatState<true> State {FCW, Frame};
     return X87Math::SpecialFSCALE(&State.State, Src1, Src2);
   }
 };
@@ -580,6 +879,15 @@ template<>
 struct OpHandlers<IR::OP_F64SIN> {
   FEXCORE_PRESERVE_ALL_ATTR static double handle(double src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    if (src == 0.0) {
+      return src;
+    }
+    return Slow(src);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src) {
     return sin(src);
   }
 };
@@ -588,6 +896,15 @@ template<>
 struct OpHandlers<IR::OP_F64COS> {
   FEXCORE_PRESERVE_ALL_ATTR static double handle(double src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    if (src == 0.0) {
+      return 1.0;
+    }
+    return Slow(src);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src) {
     return cos(src);
   }
 };
@@ -596,6 +913,15 @@ template<>
 struct OpHandlers<IR::OP_F64SINCOS> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorScalarF64Pair handle(double src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    if (src == 0.0) {
+      return VectorScalarF64Pair {src, 1.0};
+    }
+    return Slow(src);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorScalarF64Pair Slow(double src) {
     double sin, cos;
 #ifdef _WIN32
     sin = ::sin(src);
@@ -611,6 +937,15 @@ template<>
 struct OpHandlers<IR::OP_F64TAN> {
   FEXCORE_PRESERVE_ALL_ATTR static double handle(double src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    if (src == 0.0) {
+      return src;
+    }
+    return Slow(src);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src) {
     return tan(src);
   }
 };
@@ -635,6 +970,15 @@ template<>
 struct OpHandlers<IR::OP_F64FPREM> {
   FEXCORE_PRESERVE_ALL_ATTR static double handle(double src1, double src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    if (std::fabs(src1) < std::fabs(src2)) {
+      return src1;
+    }
+    return Slow(src1, src2);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src1, double src2) {
     return fmod(src1, src2);
   }
 };
@@ -643,6 +987,16 @@ template<>
 struct OpHandlers<IR::OP_F64FPREM1> {
   FEXCORE_PRESERVE_ALL_ATTR static double handle(double src1, double src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    const uint64_t Exp2 = (std::bit_cast<uint64_t>(src2) >> 52) & 0x7FFULL;
+    if (Exp2 >= 2 && Exp2 < 0x7FFULL && std::fabs(src1) < std::fabs(src2) * 0.5) {
+      return src1;
+    }
+    return Slow(src1, src2);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src1, double src2) {
     return remainder(src1, src2);
   }
 };
@@ -651,6 +1005,19 @@ template<>
 struct OpHandlers<IR::OP_F64FYL2X> {
   FEXCORE_PRESERVE_ALL_ATTR static double handle(double src1, double src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    const uint64_t Bits = std::bit_cast<uint64_t>(src1);
+    if ((Bits & 0x800F'FFFF'FFFF'FFFFULL) == 0) {
+      const uint64_t Exp = Bits >> 52;
+      if (Exp >= 1 && Exp <= 0x7FEU) {
+        return src2 * static_cast<double>(static_cast<int64_t>(Exp) - 1023);
+      }
+    }
+    return Slow(src1, src2);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src1, double src2) {
     return src2 * log2(src1);
   }
 };
@@ -659,6 +1026,15 @@ template<>
 struct OpHandlers<IR::OP_F64FYL2XP1> {
   FEXCORE_PRESERVE_ALL_ATTR static double handle(double src1, double src2, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+    if (src1 == 0.0) {
+      return src2 * 0.0;
+    }
+    return Slow(src1, src2);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src1, double src2) {
     return src2 * log2(1.0 + src1);
   }
 };
@@ -670,7 +1046,20 @@ struct OpHandlers<IR::OP_F64SCALE> {
     if (src1 == 0.0) { // src1 might be +/- zero
       return src1;     // this will return negative or positive zero if when appropriate
     }
-    double trun = trunc(src2);
+    const double trun = trunc(src2);
+    if (std::fabs(trun) < 1024.0) [[likely]] {
+      const int64_t Exp = static_cast<int64_t>(trun);
+      if (Exp != -1023) [[likely]] {
+        const double Scale = std::bit_cast<double>(static_cast<uint64_t>(Exp + 1023) << 52);
+        return src1 * Scale;
+      }
+    }
+    return Slow(src1, trun);
+  }
+
+private:
+  [[gnu::noinline, gnu::cold]]
+  FEXCORE_PRESERVE_ALL_ATTR static double Slow(double src1, double trun) {
     return src1 * exp2(trun);
   }
 };
@@ -745,9 +1134,9 @@ private:
     return Rv;
   }
 
-  [[gnu::noinline]]
+  [[gnu::noinline, gnu::cold]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, X80SoftFloat Src1, bool Negative, FEXCore::Core::CpuStateFrame* Frame) {
-    ScopedSoftFloatState State {FCW, Frame};
+    ScopedSoftFloatState<true> State {FCW, Frame};
 
     Src1 = X80SoftFloat::FRNDINT(&State.State, Src1);
 

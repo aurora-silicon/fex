@@ -315,18 +315,9 @@ again:
         // Exact-address check for MAP_FIXED_NOREPLACE and non-fixed address hints:
         // do not scan to or mmap an unrelated address if the requested range is occupied.
         const uint64_t StartPage = (StartingPosition - Region->SlabInfo->Base) / HostPageSize;
-        if (StartPage >= Region->NumManagedPages && StartPage <= RegionNumberOfPages &&
-            NumberOfPages <= RegionNumberOfPages - StartPage) {
-          bool AllFree = true;
-          for (size_t i = 0; i < NumberOfPages; ++i) {
-            if (Region->UsedPages.Get(StartPage + i)) {
-              AllFree = false;
-              break;
-            }
-          }
-          if (AllFree) {
-            AllocatedPage = StartPage;
-          }
+        if (StartPage >= Region->NumManagedPages && StartPage <= RegionNumberOfPages && NumberOfPages <= RegionNumberOfPages - StartPage &&
+            Region->UsedPages.AllUnset(StartPage, NumberOfPages)) {
+          AllocatedPage = StartPage;
         }
       } else {
         const uint64_t LastAllocation = Region->LastPageAllocation;
@@ -468,11 +459,7 @@ again:
     // Mark the pages as used
     uintptr_t RegionBegin = LiveRegion->SlabInfo->Base;
     uintptr_t MappedBegin = (AllocatedOffset - RegionBegin) / HostPageSize;
-    size_t PagesSet {};
-
-    for (size_t i = 0; i < NumberOfPages; ++i) {
-      PagesSet += LiveRegion->UsedPages.TestAndSet(MappedBegin + i) == false;
-    }
+    const size_t PagesSet = LiveRegion->UsedPages.SetRangeAndCountNewlySet(MappedBegin, NumberOfPages);
 
     // Change our last allocation region
     LiveRegion->LastPageAllocation = MappedBegin + NumberOfPages;
@@ -531,10 +518,7 @@ int OSAllocator_64Bit::Munmap(void* addr, size_t length) {
       continue;
     }
 
-    uint64_t FreedPages {};
-    for (uint64_t i = 0; i < Overlap->PageCount; ++i) {
-      FreedPages += Region->UsedPages.TestAndClear(Overlap->FirstPage + i) ? 1 : 0;
-    }
+    const uint64_t FreedPages = Region->UsedPages.ClearRangeAndCountCleared(Overlap->FirstPage, Overlap->PageCount);
 
     if (FreedPages != 0) {
       // Give back physical backing and re-reserve with PROT_NONE only for the usable overlap.
