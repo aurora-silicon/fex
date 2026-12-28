@@ -621,6 +621,144 @@ DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret1, 1
 DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret2, 2
 DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret3, 3
 
+  // Zero-FPCR (with full q6..q15 save/restore) fused ARM64EC entry + call + fast-return
+  // bridges for verified NoFPCR native functions (`VerifyArm64ECNoFPCRBody` with NeedsQSave):
+  // runs with InSimulation == 0 and full 176-byte `.seh_proc` q6..q15 frame, skipping the
+  // costly `mrs`/`msr fpcr` pipeline flush on entry.
+.macro DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Name, Arity, CopyRet
+.balign 16
+.global ExitFunctionECFusedNoFPCR_\Name
+ExitFunctionECFusedNoFPCR_\Name:
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  strb wzr, [x16, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530]  // CpuStateFrame::SuspendDoorbell
+  mov x4, sp
+  cbnz w17, ExitFunctionNoFPSuspendPoint
+
+  tbz x4, #3, ExitFunctionNoFPMisaligned
+  ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
+  mov sp, x4
+
+.global ExitFunctionECFusedNoFPCR_\Name\()_Body
+ExitFunctionECFusedNoFPCR_\Name\()_Body:
+.seh_proc ExitFunctionECFusedNoFPCR_\Name\()_Body
+  stp q6, q7, [sp, #-176]!
+  .seh_save_any_reg_px q6, 176
+  stp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  stp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  stp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  stp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  stp x29, x30, [sp, #160]
+  .seh_save_fplr 160
+  add x29, sp, #160
+  .seh_add_fp 160
+  .seh_endprologue
+  FUSED_LOAD_ARGS_\Arity
+  blr x9
+  .if \CopyRet
+  mov x8, x0
+  .endif
+  FUSED_PRE_EPILOGUE_LOADS
+  .seh_startepilogue
+  ldp x29, x30, [sp, #160]
+  .seh_save_fplr 160
+  ldp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  ldp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  ldp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  ldp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  ldp q6, q7, [sp], #176
+  .seh_save_any_reg_px q6, 176
+  .seh_endepilogue
+  cbz x16, fused_ret_slow
+.seh_endproc
+  FUSED_FAST_RETURN_TAIL
+.endm
+
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Void4, 4, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Int4,  4, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Void5, 5, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Int5,  5, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Void6, 6, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Int6,  6, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Void7, 7, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Int7,  7, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Void8, 8, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR Int8,  8, 1
+
+  // Zero-FPCR (with full q6..q15 save/restore) fused ARM64EC hidden `sret` bridge
+  // (192-byte `.seh_proc` frame saving q6..q15, x19, x29, x30; elides `mrs`/`msr fpcr`).
+.macro DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR_SRET Name, ShiftCount
+.balign 16
+.global ExitFunctionECFusedNoFPCR_\Name
+ExitFunctionECFusedNoFPCR_\Name:
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  strb wzr, [x16, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530]  // CpuStateFrame::SuspendDoorbell
+  mov x4, sp
+  cbnz w17, ExitFunctionNoFPSuspendPoint
+
+  tbz x4, #3, ExitFunctionNoFPMisaligned
+  ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
+  mov sp, x4
+
+.global ExitFunctionECFusedNoFPCR_\Name\()_Body
+ExitFunctionECFusedNoFPCR_\Name\()_Body:
+.seh_proc ExitFunctionECFusedNoFPCR_\Name\()_Body
+  stp q6, q7, [sp, #-192]!
+  .seh_save_any_reg_px q6, 192
+  stp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  stp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  stp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  stp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  str x19, [sp, #160]
+  .seh_save_reg x19, 160
+  stp x29, x30, [sp, #168]
+  .seh_save_fplr 168
+  add x29, sp, #168
+  .seh_add_fp 168
+  .seh_endprologue
+  FUSED_SRET_ARGS_\ShiftCount
+  blr x9
+  mov x8, x19
+  FUSED_PRE_EPILOGUE_LOADS
+  .seh_startepilogue
+  ldp x29, x30, [sp, #168]
+  .seh_save_fplr 168
+  ldr x19, [sp, #160]
+  .seh_save_reg x19, 160
+  ldp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  ldp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  ldp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  ldp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  ldp q6, q7, [sp], #192
+  .seh_save_any_reg_px q6, 192
+  .seh_endepilogue
+  cbz x16, fused_ret_slow
+.seh_endproc
+  FUSED_FAST_RETURN_TAIL
+.endm
+
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR_SRET Sret0, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR_SRET Sret1, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR_SRET Sret2, 2
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFPCR_SRET Sret3, 3
+
   // This table will contain all of the possible SVC #x instructions that we might need.
   // We index into this table in DIRECT_SYSCALL_WRAPPER based on the syscall number we find
   // by parsing the table __arm64ec_syscall_ffs from NTDLL.

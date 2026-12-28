@@ -111,7 +111,7 @@ enum class Arm64ECIndirectTargetKind : uint8_t {
 };
 
 struct Arm64ECIndirectTarget {
-  static constexpr size_t MAX_EXTRA_TRACKED_PAGES = 12;
+  static constexpr size_t MAX_EXTRA_TRACKED_PAGES = 32;
 
   Arm64ECIndirectTargetKind Kind {Arm64ECIndirectTargetKind::Uncacheable};
   Arm64ECFastLeafKind FastLeafKind {Arm64ECFastLeafKind::None};
@@ -196,7 +196,7 @@ public:
   }
 
   struct Arm64ECEntryThunkInfo {
-    static constexpr size_t MAX_TRACKED_PAGES = 16;
+    static constexpr size_t MAX_TRACKED_PAGES = 40;
 
     uint64_t EntryThunk {};
     FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
