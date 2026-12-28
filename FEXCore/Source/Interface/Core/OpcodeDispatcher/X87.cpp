@@ -1626,7 +1626,7 @@ void OpDispatchBuilder::SetX87ControlWord(Ref NewFCW) {
         }
         Remove(Change1);
         if (!RestoresPrevRM) {
-          Ref RoundingMode = NewKnownRC.has_value() ? Constant(*NewKnownRC) : _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
+          Ref RoundingMode = NewKnownRC.has_value() ? Ref(_InlineConstant(*NewKnownRC)) : _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
           _SetRoundingMode(RoundingMode, false, RoundingMode);
         }
         _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
@@ -1649,7 +1649,7 @@ void OpDispatchBuilder::SetX87ControlWord(Ref NewFCW) {
 
     // ignore the rounding precision, we're always 64-bit in F64.
     // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
-    Ref roundingMode = NewKnownRC.has_value() ? Constant(*NewKnownRC) : _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
+    Ref roundingMode = NewKnownRC.has_value() ? Ref(_InlineConstant(*NewKnownRC)) : _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
     _SetRoundingMode(roundingMode, false, roundingMode);
   }
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
@@ -1789,17 +1789,21 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
   }
 
   auto SevenConst = Constant(7);
-  auto low = Constant(~0ULL);
-  auto high = Constant(0xFFFF);
-  Ref Mask = _VLoadTwoGPRs(low, high);
+  Ref Mask {};
+  if (!ReducedPrecisionMode) {
+    auto low = Constant(~0ULL);
+    auto high = Constant(0xFFFF);
+    Mask = _VLoadTwoGPRs(low, high);
+  }
   const auto StoreSize = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
   for (int i = 0; i < 7; ++i) {
     Ref Reg = _LoadMemFPR(OpSize::i128Bit, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * i)), OpSize::i8Bit, MemOffsetType::SXTX, 1);
-    // Mask off the top bits
-    Reg = _VAnd(OpSize::i128Bit, Reg, Mask);
     if (ReducedPrecisionMode) {
-      // Convert to double precision
+      // _F80CVT only reads bits [79:0], so masking bits [127:80] is redundant in reduced-precision mode.
       Reg = _F80CVT(OpSize::i64Bit, Reg);
+    } else {
+      // Mask off the top bits
+      Reg = _VAnd(OpSize::i128Bit, Reg, Mask);
     }
     _StoreContextFPRIndexed(Reg, Top, StoreSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
 

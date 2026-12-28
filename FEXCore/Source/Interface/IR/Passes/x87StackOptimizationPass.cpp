@@ -910,6 +910,151 @@ private:
     return CmpNode;
   }
 
+  // Narrow F64 X87FXAM classification directly onto an exact binary32 source so the
+  // widening `fcvt d, s` becomes dead. Every binary32 class maps identically onto
+  // reduced-precision F64 FXAM: ±0 -> Zero, subnormal/normal -> Normal, ±Inf -> Inf,
+  // ±NaN -> NaN, with identical sign bit in C1.
+  bool TryNarrowF32FXAM(const IRListView& IR, const IROp_CodeBlock* BlockIROp, Ref CodeNode, Ref WideVal) {
+    if (!ReducedPrecisionMode || CodeNode->GetUses() != 1) {
+      return false;
+    }
+    bool IsZero = false;
+    Ref Narrow = ExtractExactF32Source(IR, WideVal, IsZero);
+    if (!Narrow || IsZero) {
+      return false;
+    }
+
+    const uint32_t CodeOff = IR.WrapNode(CodeNode).NodeOffset;
+    Ref ExtractNode = nullptr;
+    Ref SignBfeNode = nullptr;
+    Ref AbsBfeNode = nullptr;
+    Ref SubNode = nullptr;
+    Ref CondSubNode = nullptr;
+    Ref OldMaskNode = nullptr;
+    uint32_t ExtractOff = 0;
+    uint32_t AbsOff = 0;
+    uint32_t FoundExtractUses = 0;
+    uint32_t FoundAbsUses = 0;
+
+    auto It = IR.at(CodeNode);
+    const auto End = IR.at(BlockIROp->Last);
+    ++It;
+    for (uint32_t Steps = 0; It != End && Steps < 24; ++It, ++Steps) {
+      auto [Node, Op] = It();
+      if (Op->Op == OP_GUESTOPCODE || IsBlockExit(Op->Op) || IsNonX87BarrierOp(Op)) {
+        break;
+      }
+
+      if (!ExtractNode) {
+        if (Op->Op == OP_VEXTRACTTOGPR && Op->Size == OpSize::i64Bit && Op->ElementSize == OpSize::i64Bit) {
+          const auto* Ext = Op->C<IROp_VExtractToGPR>();
+          if (Ext->Index == 0 && Ext->Vector.NodeOffset == CodeOff) {
+            if (Node->GetUses() != 2) {
+              return false;
+            }
+            ExtractNode = Node;
+            ExtractOff = IR.WrapNode(ExtractNode).NodeOffset;
+            continue;
+          }
+        }
+        const uint8_t NumArgs = IR::GetArgs(Op->Op);
+        for (uint8_t a = 0; a < NumArgs; ++a) {
+          if (Op->Args[a].NodeOffset == CodeOff) {
+            return false;
+          }
+        }
+        continue;
+      }
+
+      const uint8_t NumArgs = IR::GetArgs(Op->Op);
+      for (uint8_t a = 0; a < NumArgs; ++a) {
+        if (Op->Args[a].NodeOffset == ExtractOff) {
+          ++FoundExtractUses;
+          if (Op->Op == OP_BFE && Op->Size == OpSize::i64Bit && a == IROp_Bfe::Src_Index) {
+            const auto* Bfe = Op->C<IROp_Bfe>();
+            if (Bfe->Width == 1 && Bfe->lsb == 63 && !SignBfeNode) {
+              SignBfeNode = Node;
+            } else if (Bfe->Width == 63 && Bfe->lsb == 0 && !AbsBfeNode && Node->GetUses() == 2) {
+              AbsBfeNode = Node;
+              AbsOff = IR.WrapNode(AbsBfeNode).NodeOffset;
+            } else {
+              return false;
+            }
+          } else {
+            return false;
+          }
+        }
+      }
+
+      if (AbsBfeNode) {
+        for (uint8_t a = 0; a < NumArgs; ++a) {
+          if (Op->Args[a].NodeOffset == AbsOff) {
+            ++FoundAbsUses;
+            if (Op->Op == OP_SUBNZCV && Op->Size == OpSize::i64Bit && a == IROp_SubNZCV::Src1_Index && !SubNode) {
+              const auto* Sub = Op->C<IROp_SubNZCV>();
+              Ref MaskRef = IR.GetNode(Sub->Src2);
+              const auto* MaskH = IR.GetOp<IROp_Header>(MaskRef);
+              if (MaskH->Op == OP_CONSTANT && MaskH->C<IROp_Constant>()->Constant == 0x7FF0'0000'0000'0000ULL) {
+                SubNode = Node;
+                OldMaskNode = MaskRef;
+              } else {
+                return false;
+              }
+            } else if (Op->Op == OP_CONDSUBNZCV && Op->Size == OpSize::i64Bit && a == IROp_CondSubNZCV::Src1_Index && !CondSubNode) {
+              const auto* CSub = Op->C<IROp_CondSubNZCV>();
+              const auto* ZeroH = IR.GetOp<IROp_Header>(CSub->Src2);
+              const bool IsZeroConst = (ZeroH->Op == OP_INLINECONSTANT && ZeroH->C<IROp_InlineConstant>()->Constant == 0) ||
+                                       (ZeroH->Op == OP_CONSTANT && ZeroH->C<IROp_Constant>()->Constant == 0);
+              if (CSub->Cond == CondClass::ULE && CSub->FalseNZCV == 0x8 && IsZeroConst) {
+                CondSubNode = Node;
+              } else {
+                return false;
+              }
+            } else {
+              return false;
+            }
+          }
+        }
+      }
+
+      if (SignBfeNode && AbsBfeNode && SubNode && CondSubNode && FoundExtractUses == 2 && FoundAbsUses == 2) {
+        IREmit->SetWriteCursorBefore(SubNode);
+        Ref NewMaskNode = IREmit->_Constant(0x7F80'0000ULL);
+        const auto FreshIR = IREmit->ViewIR();
+
+        auto* ExtractOp = FreshIR.GetOp<IROp_VExtractToGPR>(ExtractNode);
+        ExtractOp->Header.Size = OpSize::i32Bit;
+        ExtractOp->Header.ElementSize = OpSize::i32Bit;
+        IREmit->ReplaceNodeArgument(ExtractNode, IROp_VExtractToGPR::Vector_Index, Narrow);
+
+        auto* SignBfeOp = FreshIR.GetOp<IROp_Bfe>(SignBfeNode);
+        SignBfeOp->Header.Size = OpSize::i32Bit;
+        SignBfeOp->lsb = 31;
+
+        auto* AbsBfeOp = FreshIR.GetOp<IROp_Bfe>(AbsBfeNode);
+        AbsBfeOp->Header.Size = OpSize::i32Bit;
+        AbsBfeOp->Width = 31;
+
+        auto* SubOp = FreshIR.GetOp<IROp_SubNZCV>(SubNode);
+        SubOp->Header.Size = OpSize::i32Bit;
+        IREmit->ReplaceNodeArgument(SubNode, IROp_SubNZCV::Src2_Index, NewMaskNode);
+
+        auto* CondSubOp = FreshIR.GetOp<IROp_CondSubNZCV>(CondSubNode);
+        CondSubOp->Header.Size = OpSize::i32Bit;
+
+        if (OldMaskNode->GetUses() == 0) {
+          IREmit->Remove(OldMaskNode);
+        }
+
+        IREmit->SetWriteCursor(CodeNode);
+        DeferredDeadF32Ops.push_back({nullptr, WideVal, nullptr});
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   void CleanupDeferredDeadF32Ops(const IRListView& IR) {
     if (DeferredDeadF32Ops.empty()) {
       return;
@@ -1595,20 +1740,22 @@ void X87StackOptimization::EmitFTWUpdate(uint8_t ValidMask, uint8_t InvalidMask,
   }
 
   Ref NewFTW = [&]() -> Ref {
-    if (KnownTop && (ContextKnownValid | ContextKnownInvalid) == 0xff) {
-      // The committed tags and pending updates are relative to the same virtual TOP.
-      return GetConstant(RotL8((ContextKnownValid & ~InvalidMask) | ValidMask, *KnownTop));
-    }
-    if (ValidMask == 0xff || InvalidMask == 0xff) {
-      // If InvalidMask == 0xff then ValidMask = 0
-      return GetConstant(ValidMask);
-    } else if ((ValidMask | InvalidMask) == 0xff) {
-      // Every bit of AbridgedFTW is overwritten: compute RotateLeft8(ValidMask, Top) directly.
-      if (std::popcount(ValidMask) == 1 && (std::countr_zero(ValidMask) == 0 || TopOffsetCache[std::countr_zero(ValidMask)] != nullptr)) {
-        const uint8_t BitIdx = std::countr_zero(ValidMask);
+    const uint8_t AllKnownMask = static_cast<uint8_t>(ValidMask | InvalidMask | ContextKnownValid | ContextKnownInvalid);
+    if (AllKnownMask == 0xff) {
+      const uint8_t FinalValidMask = static_cast<uint8_t>((ContextKnownValid & ~InvalidMask) | ValidMask);
+      if (FinalValidMask == 0x00 || FinalValidMask == 0xff) {
+        return GetConstant(FinalValidMask);
+      }
+      if (KnownTop) {
+        return GetConstant(RotL8(FinalValidMask, *KnownTop));
+      }
+      // Every bit of AbridgedFTW is known relative to virtual TOP: compute RotateLeft8(FinalValidMask, Top) directly.
+      if (std::popcount(FinalValidMask) == 1 &&
+          (std::countr_zero(FinalValidMask) == 0 || TopOffsetCache[std::countr_zero(FinalValidMask)] != nullptr)) {
+        const uint8_t BitIdx = std::countr_zero(FinalValidMask);
         return IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetTopWithCache_Slow(BitIdx));
       }
-      const uint32_t DupMask = static_cast<uint32_t>(ValidMask) | (static_cast<uint32_t>(ValidMask) << 8);
+      const uint32_t DupMask = static_cast<uint32_t>(FinalValidMask) | (static_cast<uint32_t>(FinalValidMask) << 8);
       Ref Shifted = IREmit->_Lshl(OpSize::i32Bit, GetConstant(DupMask), GetTopWithCache_Slow());
       return IREmit->_Bfe(OpSize::i32Bit, 8, 8, Shifted);
     } else {
@@ -2330,13 +2477,8 @@ void X87StackOptimization::RunTagDataflow(fextl::vector<BlockSummary>& Blocks, c
   // 2) Forward KnownValidIn / KnownInvalidIn dataflow (greatest fixed point).
   auto ComputeBlockOut = [](const BlockSummary& B, uint8_t InValid, uint8_t InInvalid, uint8_t& OutValid, uint8_t& OutInvalid) {
     if (B.HasBarrier) {
-      if (B.EndsWithInitStack) {
-        OutValid = RotR8(B.PostBarrierValidMask, B.PostBarrierNetDelta);
-        OutInvalid = RotR8(B.PostBarrierInvalidMask, B.PostBarrierNetDelta);
-      } else {
-        OutValid = RotR8(B.PostBarrierValidMask, B.PostBarrierNetDelta);
-        OutInvalid = RotR8(B.PostBarrierInvalidMask, B.PostBarrierNetDelta);
-      }
+      OutValid = RotR8(B.PostBarrierValidMask, B.PostBarrierNetDelta);
+      OutInvalid = RotR8(B.PostBarrierInvalidMask, B.PostBarrierNetDelta);
       return;
     }
     const uint8_t VEntry = static_cast<uint8_t>((InValid & ~B.SlotFinalInvalidMask) | B.SlotFinalValidMask);
@@ -3758,7 +3900,9 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         auto Offset = Op->StackLocation;
         Ref NewValue = LoadStackValue(Offset);
 
-        IREmit->ReplaceUsesWithAfter(CodeNode, NewValue, CodeNode);
+        if (!TryNarrowF32FXAM(CurrentIR, BlockIROp, CodeNode, NewValue)) {
+          IREmit->ReplaceUsesWithAfter(CodeNode, NewValue, CodeNode);
+        }
         break;
       }
 
