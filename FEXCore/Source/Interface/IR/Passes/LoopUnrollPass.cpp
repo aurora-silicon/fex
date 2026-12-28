@@ -2242,9 +2242,9 @@ namespace {
 
     // A non-wrapping strict range is sufficient for !=, including a pre-update
     // compare. Use the same invariant limit as < or > so LICM can remove the
-    // distance subtraction from the backedge. Wrapped starts run the original
-    // loop. Keep the modular check for strides requiring a materialized limit.
-    const bool UseRegisterLimit = !Cand.BoundIsConst && ARMEmitter::IsImmAddSub(StepN);
+    // distance subtraction from the backedge even when StepN is non-immediate.
+    // Wrapped starts run the original loop via the Guard check.
+    const bool UseRegisterLimit = !Cand.BoundIsConst;
     const auto RangeCond = Cand.RelCond == CondClass::NEQ && UseRegisterLimit ? (Cand.IsCountUp ? CondClass::ULT : CondClass::UGT) : Cand.RelCond;
     if (RangeCond == CondClass::NEQ) {
       // All GuardClobberFlags are killed before live read, and StepN <= 4 * MaxStep < 2^32.
@@ -2347,7 +2347,7 @@ namespace {
     // CCMP has only a 5-bit immediate. Compute the adjusted limit with
     // SUBS/ADDS instead, and compare registers only if the adjustment fits.
     // Order the operands so the false flags always fail the range check.
-    if (UseRegisterLimit && (StepN > 31 || Cand.RelCond == CondClass::NEQ)) {
+    if (UseRegisterLimit && ARMEmitter::IsImmAddSub(StepN) && (StepN > 31 || Cand.RelCond == CondClass::NEQ)) {
       Ref StepNode = IREmit->_InlineConstant(StepN);
       Ref Limit =
         Cand.IsCountUp ? IREmit->_SubWithFlags(Cand.Width, Bound, StepNode).Node : IREmit->_AddWithFlags(Cand.Width, Bound, StepNode).Node;

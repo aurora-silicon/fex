@@ -264,7 +264,7 @@ namespace {
       }
     }
 
-    for (auto Op : {OP_LOADMEM, OP_LOADMEMTSO, OP_LOADMEMSIGNED, OP_LOADMEMPAIR}) {
+    for (auto Op : {OP_LOADMEM, OP_LOADMEMTSO, OP_LOADMEMSIGNED, OP_LOADMEMPAIR, OP_VBROADCASTFROMMEM}) {
       Ret[Op] |= TRAIT_LOAD;
     }
     for (auto Op : {OP_STOREMEM, OP_STOREMEMTSO, OP_STOREMEMPAIR, OP_PUSH}) {
@@ -733,6 +733,9 @@ namespace {
     OpSize ValueSRASize {OpSize::iInvalid};
     // True when ValueNode was resolved from a StoreRegister backing an SRA LoadRegister.
     bool WasResolvedFromSRA {false};
+    // Non-invalid only for entries inserted by OP_VBROADCASTFROMMEM: records the broadcast vector
+    // width while Size records the actual memory element width read.
+    OpSize BroadcastSize {OpSize::iInvalid};
   };
 
   // Both forwarding and redundant writeback elimination need the entire access to
@@ -826,6 +829,7 @@ namespace {
   private:
     const bool SupportsSVE256;
     const bool SupportsAFP;
+    bool FragmentSawTSO {false};
 
     uint32_t GlobalOpIdx {1};
     uint32_t BlockStamp {1};
@@ -1251,12 +1255,25 @@ namespace {
         }
         return SizeBits;
       }
+      case OP_PARITY: return H->C<IROp_Parity>()->Mask ? 1 : 32;
+      case OP_CRC32: return H->C<IROp_CRC32>()->SrcSize <= OpSize::i32Bit ? 32 : 64;
+      case OP_FLOAT_TOGPR_ZS: return H->Size <= OpSize::i32Bit ? 32 : 64;
+      case OP_ANDN:
+      case OP_ANDSHIFT: {
+        uint16_t Upper = (H->Size == OpSize::i32Bit) ? 32 : 64;
+        if (Depth < 3 && !H->Args[0].IsInvalid() && !H->Args[0].IsImmediate()) {
+          Upper = std::min<uint16_t>(Upper, ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(H->Args[0]), Depth + 1));
+        }
+        return Upper;
+      }
       case OP_ADD:
       case OP_SUB:
       case OP_NOT:
       case OP_NEG:
       case OP_MUL:
       case OP_UMUL:
+      case OP_MULH:
+      case OP_UMULH:
       case OP_MULADD:
       case OP_MULSUB:
       case OP_LSHL:
@@ -1264,12 +1281,11 @@ namespace {
       case OP_ROR:
       case OP_ADDSHIFT:
       case OP_SUBSHIFT:
-      case OP_ANDSHIFT:
       case OP_XORSHIFT:
       case OP_XORNSHIFT:
       case OP_ORLSHL:
       case OP_ORLSHR:
-      case OP_ANDN:
+      case OP_ORNROR:
       case OP_ADC:
       case OP_SBB:
       case OP_ADCZERO:
@@ -1336,6 +1352,24 @@ namespace {
       case OP_LOADCONTEXT:
       case OP_LOADCONTEXTINDEXED:
       case OP_VMOV: return static_cast<uint16_t>(IR::OpSizeAsBits(H->Size));
+      case OP_VDUPELEMENT: return static_cast<uint16_t>(std::min<uint32_t>(FullWidth, IR::OpSizeAsBits(H->Size)));
+      case OP_VDUPFROMGPR:
+      case OP_VBROADCASTFROMMEM: return H->Size == OpSize::i256Bit ? FullWidth : 128;
+      case OP_VLOADTWOGPRS: return 128;
+      case OP_VINSGPR: {
+        if (H->Size == OpSize::i256Bit) {
+          return FullWidth;
+        }
+        const auto* Ins = H->C<IROp_VInsGPR>();
+        const uint16_t ElemBits = static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
+        if (H->Size == OpSize::i128Bit && H->ElementSize == OpSize::i64Bit && Ins->DestIdx == 1 && !Ins->Src.IsInvalid() &&
+            !Ins->Src.IsImmediate() && Depth < 4 && ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(Ins->Src), Depth + 1) == 0) {
+          return 64;
+        }
+        const uint16_t HighBit = static_cast<uint16_t>(std::min<uint32_t>(128U, (static_cast<uint32_t>(Ins->DestIdx) + 1U) * ElemBits));
+        return Insert128KnownZero(HighBit, Ins->DestVector);
+      }
+      case OP_VEXTR: return H->Size == OpSize::i64Bit ? 64 : (H->Size == OpSize::i256Bit ? FullWidth : 128);
       case OP_VCASTFROMGPR: return static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
       case OP_FLOAT_FROMGPR_S:
         // ARM64 scalar scvtf takes a GPR source (no FP Vn), so it zeroes bits [VL-1 : ElementSize].
@@ -2198,6 +2232,8 @@ namespace {
       EmitZeroVector,
       EmitVCastFromGPR,
       EmitVExtractToGPR,
+      EmitVDupFromGPR,
+      EmitVDupElement,
     };
 
     // True iff LoadNode has a single in-block user: a 64-bit Sub/Xor comparing it against an
@@ -2256,6 +2292,7 @@ namespace {
       SourceSpec Src1 {};
       uint64_t ConstVal {0};
       OpSize OpSizeArg {OpSize::iInvalid};
+      OpSize ElemSizeArg {OpSize::iInvalid};
       OpSize SignedDestSize {OpSize::iInvalid};
       uint8_t Width {0};
       uint8_t Lsb {0};
@@ -2575,6 +2612,123 @@ namespace {
       return {};
     }
 
+    ForwardPlan FindBroadcastForwardPlan(const IRListView& CurrentIR, const MemAddr& LoadAddr, OrderedNodeWrapper AddrWrap, OpSize VecSize,
+                                         OpSize ElemSize, uint32_t CurrentOpIdx, uint32_t LoadLastUse) const {
+      if (!LoadAddr.IsValid()) {
+        return {};
+      }
+
+      const uint32_t ElemBytes = IR::OpSizeToSize(ElemSize);
+      const uint32_t ElemBits = IR::OpSizeAsBits(ElemSize);
+      const uint32_t DirectTargetEnd = std::max(CurrentOpIdx, LoadLastUse);
+      const bool IsStack = IsStackStoreAddr(CurrentIR, LoadAddr, AddrWrap);
+
+      for (int i = static_cast<int>(NumCacheEntries) - 1; i >= 0; --i) {
+        const CacheEntry& E = Cache[i];
+        // Under Software TSO, VBroadcastFromMem may emit dmb(ISHLD): preserve barrier strength
+        // unless the entry is TSO, another VBroadcastFromMem, or a thread-private stack slot.
+        if (FragmentSawTSO && !E.IsTSO && E.BroadcastSize == OpSize::iInvalid && !IsStack) {
+          continue;
+        }
+        uint32_t ByteDelta = 0;
+        if (!ContainsAccess(E, LoadAddr, ElemBytes, ByteDelta)) {
+          continue;
+        }
+        const uint32_t BitOffset = ByteDelta * 8U;
+
+        if (E.Class == RegClass::GPR) {
+          if (ElemSize > OpSize::i64Bit) {
+            continue;
+          }
+          if (E.IsConst) {
+            const uint64_t Shifted = (BitOffset >= 64) ? 0ULL : (E.ConstVal >> BitOffset);
+            if ((Shifted & LowBitsMask(ElemBits)) == 0) {
+              return ForwardPlan {.Action = ForwardAction::EmitZeroVector, .OpSizeArg = VecSize};
+            }
+          }
+          if (E.KnownZeroAboveBits <= BitOffset) {
+            return ForwardPlan {.Action = ForwardAction::EmitZeroVector, .OpSizeArg = VecSize};
+          }
+          if (ByteDelta == 0) {
+            SourceSpec SrcSpec {};
+            if (CanSourceEntryAsReg(CurrentIR, E, CurrentOpIdx, CurrentOpIdx, SrcSpec)) {
+              return ForwardPlan {
+                .Action = ForwardAction::EmitVDupFromGPR,
+                .Src1 = SrcSpec,
+                .OpSizeArg = VecSize,
+                .ElemSizeArg = ElemSize,
+              };
+            }
+          }
+          continue;
+        }
+
+        if (E.Class == RegClass::FPR) {
+          if (E.BroadcastSize == VecSize && E.Size == ElemSize && ByteDelta == 0) {
+            bool UseSRA = false;
+            uint32_t PStart = DirectTargetEnd;
+            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart, /*ReplacesSameClassLoad=*/true) &&
+                (!UseSRA || E.ValueSRASize >= VecSize)) {
+              return ForwardPlan {
+                .Action = ForwardAction::DirectValue,
+                .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
+              };
+            }
+            continue;
+          }
+
+          if (E.KnownZeroAboveBits <= BitOffset) {
+            return ForwardPlan {.Action = ForwardAction::EmitZeroVector, .OpSizeArg = VecSize};
+          }
+
+          if (VecSize == OpSize::i128Bit && ElemSize == OpSize::i128Bit) {
+            if (ByteDelta != 0) {
+              continue;
+            }
+            const uint16_t MaxArchBits = SupportsSVE256 ? 256 : 128;
+            if (E.KnownZeroAboveBits <= 128 || MaxArchBits == 128) {
+              bool UseSRA = false;
+              uint32_t PStart = DirectTargetEnd;
+              if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart, /*ReplacesSameClassLoad=*/true)) {
+                return ForwardPlan {
+                  .Action = ForwardAction::DirectValue,
+                  .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
+                };
+              }
+            } else if (SupportsSVE256) {
+              bool UseSRA = false;
+              uint32_t PStart = CurrentOpIdx;
+              if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, CurrentOpIdx, UseSRA, PStart)) {
+                return ForwardPlan {
+                  .Action = ForwardAction::EmitVMov,
+                  .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
+                  .OpSizeArg = OpSize::i128Bit,
+                };
+              }
+            }
+            continue;
+          }
+
+          const uint32_t MaxIndexableBytes = (SupportsSVE256 && VecSize == OpSize::i256Bit) ? 64U : 16U;
+          if (ElemSize < VecSize && (ByteDelta % ElemBytes) == 0 && (ByteDelta + ElemBytes) <= MaxIndexableBytes) {
+            bool UseSRA = false;
+            uint32_t PStart = CurrentOpIdx;
+            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, CurrentOpIdx, UseSRA, PStart)) {
+              return ForwardPlan {
+                .Action = ForwardAction::EmitVDupElement,
+                .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
+                .OpSizeArg = VecSize,
+                .ElemSizeArg = ElemSize,
+                .ElemIdx = static_cast<uint8_t>(ByteDelta / ElemBytes),
+              };
+            }
+          }
+        }
+      }
+
+      return {};
+    }
+
     Ref MaterializeEntrySource(IREmitter* IREmit, const IRListView& CurrentIR, const SourceSpec& Spec, Ref InsertBeforeNode,
                                uint32_t CurrentOpIdx, uint32_t SourceEndOpIdx,
                                uint32_t ReplacedLoadStartIdx = std::numeric_limits<uint32_t>::max(), uint32_t ReplacedLoadEndIdx = 0) {
@@ -2723,11 +2877,13 @@ namespace {
         RecordNewOpMeta(Replacement, LoadLastUse);
         break;
       }
-      case ForwardAction::EmitZeroVector:
+      case ForwardAction::EmitZeroVector: {
+        const OpSize ZeroSize = (Plan.OpSizeArg != OpSize::iInvalid) ? Plan.OpSizeArg : OpSize::i128Bit;
         IREmit->SetWriteCursorBefore(InsertBeforeNode);
-        Replacement = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO).Node;
+        Replacement = IREmit->_LoadNamedVectorConstant(ZeroSize, NamedVectorConstant::NAMED_VECTOR_ZERO).Node;
         RecordNewOpMeta(Replacement, LoadLastUse);
         break;
+      }
       case ForwardAction::EmitVCastFromGPR: {
         Ref SrcNode = MaterializeEntrySource(IREmit, CurrentIR, Plan.Src1, InsertBeforeNode, CurrentOpIdx, CurrentOpIdx);
         IREmit->SetWriteCursorBefore(InsertBeforeNode);
@@ -2753,6 +2909,20 @@ namespace {
           Replacement = Extracted;
           RecordNewOpMeta(Replacement, LoadLastUse);
         }
+        break;
+      }
+      case ForwardAction::EmitVDupFromGPR: {
+        Ref SrcNode = MaterializeEntrySource(IREmit, CurrentIR, Plan.Src1, InsertBeforeNode, CurrentOpIdx, CurrentOpIdx);
+        IREmit->SetWriteCursorBefore(InsertBeforeNode);
+        Replacement = IREmit->_VDupFromGPR(Plan.OpSizeArg, Plan.ElemSizeArg, SrcNode).Node;
+        RecordNewOpMeta(Replacement, LoadLastUse);
+        break;
+      }
+      case ForwardAction::EmitVDupElement: {
+        Ref SrcNode = MaterializeEntrySource(IREmit, CurrentIR, Plan.Src1, InsertBeforeNode, CurrentOpIdx, CurrentOpIdx);
+        IREmit->SetWriteCursorBefore(InsertBeforeNode);
+        Replacement = IREmit->_VDupElement(Plan.OpSizeArg, Plan.ElemSizeArg, SrcNode, Plan.ElemIdx).Node;
+        RecordNewOpMeta(Replacement, LoadLastUse);
         break;
       }
       case ForwardAction::None: break;
@@ -2883,6 +3053,19 @@ namespace {
           const auto Src = H->C<IROp_VMov>()->Source;
           if (!Src.IsInvalid() && !Src.IsImmediate()) {
             Cur = CurrentIR.GetNode(Src);
+            continue;
+          }
+        } else if (CurClass == RegClass::FPR && H->Op == OP_VDUPELEMENT && H->ElementSize >= StoreSize && H->Size >= StoreSize) {
+          const auto* Dup = H->C<IROp_VDupElement>();
+          if (Dup->Index == 0 && !Dup->Vector.IsInvalid() && !Dup->Vector.IsImmediate()) {
+            Cur = CurrentIR.GetNode(Dup->Vector);
+            continue;
+          }
+        } else if (CurClass == RegClass::FPR && H->Op == OP_VDUPFROMGPR && H->ElementSize >= StoreSize && H->Size >= StoreSize) {
+          const auto Src = H->C<IROp_VDupFromGPR>()->Src;
+          if (!Src.IsInvalid() && !Src.IsImmediate()) {
+            Cur = CurrentIR.GetNode(Src);
+            CurClass = RegClass::GPR;
             continue;
           }
         } else if (CurClass == RegClass::FPR && H->Op == OP_VCASTFROMGPR && H->ElementSize >= StoreSize && H->Size >= StoreSize) {
@@ -3293,6 +3476,7 @@ namespace {
         uint16_t MergedKnownZero = E0.KnownZeroAboveBits;
         uint8_t MergedSExtFrom = E0.KnownSignExtFromBits;
         OpSize MergedSExtDest = E0.KnownSignExtDestSize;
+        OpSize MergedBroadcastSize = E0.BroadcastSize;
 
         bool MatchedAll = true;
         for (uint32_t p = 1; p < B.PredCount; ++p) {
@@ -3323,6 +3507,9 @@ namespace {
               MergedSExtFrom = 0;
               MergedSExtDest = OpSize::iInvalid;
             }
+            if (MergedBroadcastSize != Ei.BroadcastSize) {
+              MergedBroadcastSize = OpSize::iInvalid;
+            }
             FoundMatch = true;
             break;
           }
@@ -3345,11 +3532,15 @@ namespace {
           Merged.KnownZeroAboveBits = MergedKnownZero;
           Merged.KnownSignExtFromBits = MergedSExtFrom;
           Merged.KnownSignExtDestSize = MergedSExtDest;
+          Merged.BroadcastSize = MergedBroadcastSize;
           if (!MergedHasSRA) {
             Merged.ValueSRAClass = RegClass::Invalid;
             Merged.ValueSRAReg = 0;
             Merged.ValueSRAVersion = 0;
             Merged.ValueSRASize = OpSize::iInvalid;
+            Merged.BroadcastSize = OpSize::iInvalid;
+          } else if (Merged.BroadcastSize != OpSize::iInvalid && Merged.ValueSRASize < Merged.BroadcastSize) {
+            Merged.BroadcastSize = OpSize::iInvalid;
           }
           InsertCacheEntry(Merged);
         }
@@ -3516,6 +3707,9 @@ namespace {
           Saved.ValueSRAReg = 0;
           Saved.ValueSRAVersion = 0;
           Saved.ValueSRASize = OpSize::iInvalid;
+          Saved.BroadcastSize = OpSize::iInvalid;
+        } else if (Saved.BroadcastSize != OpSize::iInvalid && Saved.ValueSRASize < Saved.BroadcastSize) {
+          Saved.BroadcastSize = OpSize::iInvalid;
         }
         ExitCacheEntries.push_back(Saved);
         ++SavedCount;
@@ -4447,6 +4641,57 @@ namespace {
               ClearProvenWritable();
               ClearCacheForInterveningLoad();
             }
+          } else if (OpCode == OP_VBROADCASTFROMMEM) {
+            const auto* Op = IROp->C<IROp_VBroadcastFromMem>();
+            const OpSize VecSize = IROp->Size;
+            const OpSize ElemSize = IROp->ElementSize;
+            const bool ValidVecSize = (VecSize == OpSize::i128Bit) || (SupportsSVE256 && VecSize == OpSize::i256Bit);
+            const bool ValidElemSize = (ElemSize == OpSize::i8Bit || ElemSize == OpSize::i16Bit || ElemSize == OpSize::i32Bit ||
+                                        ElemSize == OpSize::i64Bit || ElemSize == OpSize::i128Bit) &&
+                                       (ElemSize <= VecSize);
+            if (!ValidVecSize || !ValidElemSize) {
+              ClearPendingStore();
+              ClearCache();
+              It = NextIt;
+              continue;
+            }
+
+            const MemAddr LoadAddr =
+              ResolveAddress(CurrentIR, Op->Address, OrderedNodeWrapper {}, MemOffsetType::SXTX, 1, static_cast<int64_t>(Op->Offset));
+            ForwardPlan Plan {};
+            uint32_t LoadLastUse = OpIdx;
+            uint32_t TotalUses = 0;
+
+            if (NeedsFullForwarding) {
+              const uint32_t LoadID = CurrentIR.GetID(CodeNode).Value;
+              LoadLastUse = (LoadID < Nodes.size()) ? Nodes[LoadID].LastUseOpIdx : OpIdx;
+              TotalUses = CodeNode->GetUses();
+              const bool UsesAllInBlock =
+                (TotalUses == 0) || (LoadID < Nodes.size() && Nodes[LoadID].UseStamp == BlockStamp && Nodes[LoadID].UseCount == TotalUses);
+              if (UsesAllInBlock) {
+                Plan = FindBroadcastForwardPlan(CurrentIR, LoadAddr, Op->Address, VecSize, ElemSize, OpIdx, LoadLastUse);
+              }
+            }
+
+            if (Plan.Action != ForwardAction::None) {
+              if (TotalUses > 0) {
+                Ref Replacement = MaterializeForward(IREmit, CurrentIR, BlockHeader->CW<IROp_CodeBlock>(), Plan, CodeNode, OpIdx, LoadLastUse);
+                ReplaceUsesInBlock(IREmit, CurrentIR, CodeNode, Replacement, NextIt);
+              }
+              IREmit->Remove(CodeNode);
+              BlockModified = true;
+            } else {
+              ClearPendingStore();
+              ClearProvenWritable();
+              ClearCacheForInterveningLoad();
+              if (LoadAddr.IsValid()) {
+                CacheEntry Entry =
+                  MakeValueCacheEntry(CurrentIR, LoadAddr, ElemSize, RegClass::FPR, CodeNode, /*IsTSO=*/false, /*ProvenWritable=*/false);
+                Entry.KnownZeroAboveBits = FullFPRBits;
+                Entry.BroadcastSize = VecSize;
+                InsertCacheEntry(Entry);
+              }
+            }
           } else {
             ClearPendingStore();
             ClearCache();
@@ -4650,6 +4895,7 @@ namespace {
     }
 
     // Fast path for single-block IR (zero CFG / exit-state overhead).
+    FragmentSawTSO = false;
     DeadTerminalBlocks.clear();
     if (ActualBlockCount == 1) {
       CFGBlocks.clear();
@@ -4660,6 +4906,9 @@ namespace {
         const uint8_t Trait = OpTraits[IROp->Op];
         NumLoads += (Trait & TRAIT_LOAD) != 0;
         NumStores += (Trait & TRAIT_STORE) != 0;
+        if (IROp->Op == OP_LOADMEMTSO || IROp->Op == OP_STOREMEMTSO) {
+          FragmentSawTSO = true;
+        }
         ++BlockOpCount;
       }
       if ((NumLoads + NumStores) < 2) {
@@ -4682,6 +4931,9 @@ namespace {
           const uint8_t Trait = OpTraits[IROp->Op];
           NumLoads += (Trait & TRAIT_LOAD) != 0;
           NumStores += (Trait & TRAIT_STORE) != 0;
+          if (IROp->Op == OP_LOADMEMTSO || IROp->Op == OP_STOREMEMTSO) {
+            FragmentSawTSO = true;
+          }
           ++BlockOpCount;
         }
         if ((NumLoads + NumStores) < 2) {
@@ -4871,6 +5123,9 @@ namespace {
         const uint8_t Trait = OpTraits[IROp->Op];
         NumLoads += (Trait & TRAIT_LOAD) != 0;
         NumStores += (Trait & TRAIT_STORE) != 0;
+        if (IROp->Op == OP_LOADMEMTSO || IROp->Op == OP_STOREMEMTSO) {
+          FragmentSawTSO = true;
+        }
         ++BlockOpCount;
       }
 

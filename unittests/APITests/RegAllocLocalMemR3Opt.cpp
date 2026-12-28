@@ -10,6 +10,7 @@
 #include "Interface/IR/IREmitter.h"
 #include "Interface/IR/PassManager.h"
 #include "Interface/IR/Passes.h"
+#include "Interface/IR/Passes/LoopInvariantHoist.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
 #include "Interface/IR/RegisterAllocationData.h"
 
@@ -1159,6 +1160,390 @@ TEST_CASE("End-to-end JIT & VIXL differential verification for RA + LMF Round 3"
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0x1111'2222'3333'4444ULL;
       Frame->State.gregs[FEXCore::X86State::REG_RBX] = 0x5555'6666'7777'8888ULL;
       Frame->State.gregs[FEXCore::X86State::REG_RCX] = 0xFFFF'FFFF'FFFF'FFFFULL;
+    });
+#endif
+  }
+}
+
+TEST_CASE("LMF Round 5: VBroadcastFromMem forwarding, caching, TSO guards, and expanded KnownZeroAboveBits", "[RegAllocLocalMemR3Opt]") {
+  auto CountOp = [](IRHarness& H, IROps TargetOp) -> uint32_t {
+    uint32_t Count = 0;
+    auto View = H.Emit.ViewIR();
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == TargetOp) {
+          ++Count;
+        }
+      }
+    }
+    return Count;
+  };
+
+  SECTION("GPR store forwards to VBroadcastFromMem via VDupFromGPR and zero store folds to NAMED_VECTOR_ZERO") {
+    // 1) Non-zero GPR store -> VBroadcastFromMem -> VDupFromGPR.
+    {
+      IRHarness H;
+      auto Rsp = H.Emit._LoadRegister(X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Val = H.Emit._LoadRegister(X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit).Node;
+      H.Emit._StoreMemGPR(OpSize::i32Bit, Rsp, Val);
+      auto Bcast = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rsp, 0).Node;
+      H.StoreFPR(Bcast, 0);
+      H.FinishAndRunLMF();
+      CHECK(CountOp(H, OP_VBROADCASTFROMMEM) == 0);
+      CHECK(CountOp(H, OP_VDUPFROMGPR) == 1);
+    }
+
+    // 2) Zero GPR store -> VBroadcastFromMem at non-zero offset -> NAMED_VECTOR_ZERO.
+    {
+      IRHarness H;
+      auto Rsp = H.Emit._LoadRegister(X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Zero = H.Emit._Constant(0).Node;
+      H.Emit._StoreMemGPR(OpSize::i64Bit, Rsp, Zero);
+      auto Bcast = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rsp, 4).Node;
+      H.StoreFPR(Bcast, 0);
+      H.FinishAndRunLMF();
+      CHECK(CountOp(H, OP_VBROADCASTFROMMEM) == 0);
+      CHECK(CountOp(H, OP_LOADNAMEDVECTORCONSTANT) == 1);
+    }
+  }
+
+  SECTION("FPR store forwards to VBroadcastFromMem via VDupElement, identical broadcasts coalesce, and narrow broadcast does not satisfy "
+          "wide LoadMem") {
+    // 1) FPR 128-bit store -> VBroadcastFromMem at +8 -> VDupElement(idx=2).
+    {
+      IRHarness H;
+      auto Rsp = H.Emit._LoadRegister(X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Vec = H.Emit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit).Node;
+      H.Emit._StoreMemFPR(OpSize::i128Bit, Rsp, Vec);
+      auto Bcast = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rsp, 8).Node;
+      H.StoreFPR(Bcast, 1);
+      H.FinishAndRunLMF();
+      CHECK(CountOp(H, OP_VBROADCASTFROMMEM) == 0);
+      CHECK(CountOp(H, OP_VDUPELEMENT) == 1);
+    }
+
+    // 2) Repeated identical VBroadcastFromMem coalesces to DirectValue, while a wider 128-bit LoadMem MUST NOT forward.
+    {
+      IRHarness H;
+      auto Rdi = H.Emit._LoadRegister(X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit).Node;
+      auto B0 = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rdi, 0).Node;
+      auto B1 = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rdi, 0).Node;
+      auto Wide = H.Emit._LoadMemFPR(OpSize::i128Bit, Rdi).Node;
+      auto Sum = H.Emit._VAdd(OpSize::i128Bit, OpSize::i32Bit, B0, B1).Node;
+      Sum = H.Emit._VAdd(OpSize::i128Bit, OpSize::i32Bit, Sum, Wide).Node;
+      H.StoreFPR(Sum, 0);
+      H.FinishAndRunLMF();
+      CHECK(CountOp(H, OP_VBROADCASTFROMMEM) == 1);
+      CHECK(CountOp(H, OP_VDUPELEMENT) == 0);
+      CHECK(H.CountOps().LoadMem == 1);
+    }
+  }
+
+  SECTION("Software TSO guard blocks non-TSO non-stack forwarding to VBroadcastFromMem while allowing TSO and stack entries") {
+    // 1) Negative: TSO fragment + non-TSO non-stack store -> VBroadcastFromMem MUST NOT forward.
+    {
+      IRHarness H;
+      auto Rsi = H.Emit._LoadRegister(X86State::REG_RSI, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Rdi = H.Emit._LoadRegister(X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Rax = H.Emit._LoadRegister(X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Sync = H.Emit._LoadMemTSO(RegClass::GPR, OpSize::i64Bit, Rsi, H.Emit.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1).Node;
+      H.StoreGPR(Sync, X86State::REG_RBX);
+      H.Emit._StoreMemGPR(OpSize::i32Bit, Rdi, Rax);
+      auto Bcast = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rdi, 0).Node;
+      H.StoreFPR(Bcast, 0);
+      H.FinishAndRunLMF();
+      CHECK(CountOp(H, OP_VBROADCASTFROMMEM) == 1);
+    }
+
+    // 2) Positive: TSO fragment + StoreMemTSO -> VBroadcastFromMem DOES forward.
+    {
+      IRHarness H;
+      auto Rdi = H.Emit._LoadRegister(X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Rax = H.Emit._LoadRegister(X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit).Node;
+      H.Emit._StoreMemTSO(RegClass::GPR, OpSize::i32Bit, Rax, Rdi, H.Emit.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      auto Bcast = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rdi, 0).Node;
+      H.StoreFPR(Bcast, 0);
+      H.FinishAndRunLMF();
+      CHECK(CountOp(H, OP_VBROADCASTFROMMEM) == 0);
+      CHECK(CountOp(H, OP_VDUPFROMGPR) == 1);
+    }
+
+    // 3) Positive: TSO fragment + stack StoreMem([rsp]) -> VBroadcastFromMem([rsp]) DOES forward.
+    {
+      IRHarness H;
+      auto Rsi = H.Emit._LoadRegister(X86State::REG_RSI, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Rsp = H.Emit._LoadRegister(X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Rax = H.Emit._LoadRegister(X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Sync = H.Emit._LoadMemTSO(RegClass::GPR, OpSize::i64Bit, Rsi, H.Emit.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1).Node;
+      H.StoreGPR(Sync, X86State::REG_RBX);
+      H.Emit._StoreMemGPR(OpSize::i32Bit, Rsp, Rax);
+      auto Bcast = H.Emit._VBroadcastFromMem(OpSize::i128Bit, OpSize::i32Bit, Rsp, 0).Node;
+      H.StoreFPR(Bcast, 0);
+      H.FinishAndRunLMF();
+      CHECK(CountOp(H, OP_VBROADCASTFROMMEM) == 0);
+      CHECK(CountOp(H, OP_VDUPFROMGPR) == 1);
+    }
+  }
+
+  SECTION("Expanded KnownZeroAboveBits and CanonicalizeStoreValue peel Parity, VInsGPR zero-upper, and VDupFromGPR") {
+    // 1) OP_PARITY(Mask=1) has KnownZeroAboveBits == 1 -> direct narrow forward without Bfe.
+    {
+      IRHarness H;
+      auto Rsp = H.Emit._LoadRegister(X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Rax = H.Emit._LoadRegister(X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit).Node;
+      auto P = H.Emit._Parity(Rax, true, false).Node;
+      H.Emit._StoreMemGPR(OpSize::i64Bit, Rsp, P);
+      auto Lo8 = H.Emit._LoadMemGPR(OpSize::i8Bit, Rsp).Node;
+      H.StoreGPR(Lo8, X86State::REG_RCX);
+      H.FinishAndRunLMF();
+      const auto C = H.CountOps();
+      CHECK(C.LoadMem == 0);
+      CHECK(C.Bfes == 0);
+    }
+
+    // 2) OP_VINSGPR(i128Bit, i64Bit, DestIdx=1, V0, 0) zeroes [127:64] -> upper-64 load folds to zero.
+    {
+      IRHarness H;
+      auto Rsp = H.Emit._LoadRegister(X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit).Node;
+      auto V0 = H.Emit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit).Node;
+      auto Zero = H.Emit._Constant(0).Node;
+      auto Cleared = H.Emit._VInsGPR(OpSize::i128Bit, OpSize::i64Bit, 1, V0, Zero).Node;
+      H.Emit._StoreMemFPR(OpSize::i128Bit, Rsp, Cleared);
+      auto Hi64 = H.Emit._LoadMemFPR(OpSize::i64Bit, Rsp, H.Emit._InlineConstant(8).Node, OpSize::i8Bit, MemOffsetType::SXTX, 1).Node;
+      H.StoreFPR(Hi64, 1);
+      H.FinishAndRunLMF();
+      CHECK(H.CountOps().LoadMem == 0);
+      CHECK(CountOp(H, OP_LOADNAMEDVECTORCONSTANT) == 1);
+    }
+
+    // 3) VDupFromGPR store followed by same-low-32-bit GPR re-store eliminates redundant store.
+    {
+      IRHarness H;
+      auto Rsp = H.Emit._LoadRegister(X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Rax = H.Emit._LoadRegister(X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit).Node;
+      auto Dup = H.Emit._VDupFromGPR(OpSize::i128Bit, OpSize::i32Bit, Rax).Node;
+      H.Emit._StoreMemFPR(OpSize::i32Bit, Rsp, Dup);
+      H.Emit._StoreMemGPR(OpSize::i32Bit, Rsp, Rax);
+      H.FinishAndRunLMF();
+      CHECK(H.CountOps().StoreMem == 1);
+    }
+  }
+}
+
+TEST_CASE("LICM & LoopUnroll Round 5: FPCR-guarded context hoisting, unified RO addr eval, invariant StoreRegister hoist, and non-imm "
+          "StepN unroll",
+          "[RegAllocLocalMemR3Opt]") {
+  constexpr uint32_t MxcsrOff = offsetof(FEXCore::Core::CPUState, mxcsr);
+  constexpr uint32_t FcwOff = offsetof(FEXCore::Core::CPUState, FCW);
+
+  auto BuildSimpleLoopAndRunLICM = [&](bool MutateFPCR, bool TestROSmull, bool TestStoreRegHoist = false,
+                                       bool FaultBeforeStoreReg = false) -> std::pair<bool, uint32_t> {
+    FEXCore::Utils::PooledAllocatorMalloc Alloc;
+    IREmitter Emit(Alloc, false);
+    Emit.ReownOrClaimBuffer();
+    auto Header = Emit._IRHeader(Emit.Invalid(), 0x1000, 0, 3, 0, 0);
+    OrderedNode* Pre = Emit.CreateCodeNode(true, 0);
+    OrderedNode* Loop = Emit.CreateCodeNode(false, 0x10);
+    OrderedNode* Exit = Emit.CreateCodeNode(false, 0x20);
+    Header.first->Blocks = Emit.WrapNode(Pre);
+    Emit.LinkCodeBlocks(Pre, Loop);
+    Emit.LinkCodeBlocks(Loop, Exit);
+
+    auto EmitStoreGPR = [&](OrderedNode* Val, uint8_t Reg) {
+      Ref St = Emit._StoreRegister(Val, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, Reg).Raw;
+    };
+
+    Emit.SetCurrentCodeBlock(Pre);
+    Emit._Jump(Loop);
+
+    Emit.SetCurrentCodeBlock(Loop);
+    auto IV = Emit._LoadRegister(X86State::REG_RCX, RegClass::GPR, OpSize::i64Bit).Node;
+    auto Acc = Emit._LoadRegister(X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit).Node;
+    if (TestStoreRegHoist) {
+      auto A = Emit._Constant(0x1000).Node;
+      auto B = Emit._Constant(4).Node;
+      auto Base = Emit._SMull(A, B).Node; // 0x4000
+      auto ROVal = Emit._LoadMemGPR(OpSize::i64Bit, Base).Node;
+      if (FaultBeforeStoreReg) {
+        auto Ptr = Emit._LoadRegister(X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit).Node;
+        auto FaultingLoad = Emit._LoadMemGPR(OpSize::i64Bit, Ptr).Node;
+        Acc = Emit._Add(OpSize::i64Bit, Acc, FaultingLoad).Node;
+      }
+      EmitStoreGPR(ROVal, X86State::REG_RDX);
+      Acc = Emit._Add(OpSize::i64Bit, Acc, ROVal).Node;
+    } else if (TestROSmull) {
+      auto A = Emit._Constant(0x1000).Node;
+      auto B = Emit._Constant(4).Node;
+      auto Base = Emit._SMull(A, B).Node; // 0x4000
+      auto ROVal = Emit._LoadMemGPR(OpSize::i64Bit, Base).Node;
+      Acc = Emit._Add(OpSize::i64Bit, Acc, ROVal).Node;
+    } else {
+      if (MutateFPCR) {
+        Emit._SetRoundingMode(Emit._Constant(0).Node, false, Emit._Constant(0).Node);
+      }
+      auto Mxcsr = Emit._LoadContext(OpSize::i32Bit, RegClass::GPR, MxcsrOff).Node;
+      auto Fcw = Emit._LoadContext(OpSize::i16Bit, RegClass::GPR, FcwOff).Node;
+      Acc = Emit._Add(OpSize::i64Bit, Acc, Mxcsr).Node;
+      Acc = Emit._Add(OpSize::i64Bit, Acc, Fcw).Node;
+    }
+    EmitStoreGPR(Acc, X86State::REG_RAX);
+    auto NextIV = Emit._Sub(OpSize::i64Bit, IV, Emit._InlineConstant(1).Node).Node;
+    EmitStoreGPR(NextIV, X86State::REG_RCX);
+    Emit._CondJump(NextIV, Emit._InlineConstant(0).Node, Loop, Exit, CondClass::NEQ, OpSize::i64Bit);
+
+    Emit.SetCurrentCodeBlock(Exit);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, Emit.Invalid(), Emit.Invalid());
+
+    LoopInvariantReadOnlyQuery ROQuery {};
+    ROQuery.IsRangeReadOnly = [](void*, uint64_t Addr, uint64_t Size, uint64_t, bool* SameImage) -> bool {
+      if (SameImage) {
+        *SameImage = true;
+      }
+      return Addr == 0x4000 && Size == FEXCore::Utils::FEX_PAGE_SIZE;
+    };
+    ROQuery.GuestEntry = 0x1000;
+
+    auto RAPassOwner = CreateRegisterAllocationPass(nullptr, false, /*EnableLICM=*/true);
+    auto* RAPass = static_cast<RegisterAllocationPass*>(RAPassOwner.get());
+    RAPass->AddRegisters(RegClass::GPR, 10);
+    RAPass->AddRegisters(RegClass::GPRFixed, 18);
+    RAPass->AddRegisters(RegClass::FPR, 14);
+    RAPass->AddRegisters(RegClass::FPRFixed, 16);
+    RAPass->SetNumPairRegs(4);
+    RAPass->SetReadOnlyMemoryQuery((TestROSmull || TestStoreRegHoist) ? &ROQuery : nullptr);
+    RAPass->Run(&Emit);
+    RAPass->SetReadOnlyMemoryQuery(nullptr);
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    Validation::CreateIRValidation()->Run(&Emit);
+#endif
+    uint32_t RemainingInLoop = 0;
+    uint32_t HoistedOutsideLoop = 0;
+    auto View = Emit.ViewIR();
+    auto MatchesTarget = [&](OrderedNode* CodeNode, const IROp_Header* IROp) -> bool {
+      if (TestStoreRegHoist) {
+        return IROp->Op == OP_STOREREGISTER && PhysicalRegister(CodeNode).AsRegClass() == RegClass::GPRFixed &&
+               PhysicalRegister(CodeNode).Reg == X86State::REG_RDX;
+      }
+      return TestROSmull ? (IROp->Op == OP_LOADMEM) : (IROp->Op == OP_LOADCONTEXT);
+    };
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (!MatchesTarget(CodeNode, IROp)) {
+          continue;
+        }
+        if (BlockNode == Loop) {
+          ++RemainingInLoop;
+        } else {
+          ++HoistedOutsideLoop;
+        }
+      }
+    }
+    return {HoistedOutsideLoop > 0, RemainingInLoop};
+  };
+
+  SECTION("LICM hoists mxcsr/FCW when FPCR is unmodified, and blocks hoisting when FPCR is modified") {
+    const auto [CleanHoisted, CleanRemaining] = BuildSimpleLoopAndRunLICM(/*MutateFPCR=*/false, /*TestROSmull=*/false);
+    CHECK(CleanHoisted);
+    CHECK(CleanRemaining == 0);
+
+    const auto [DirtyHoisted, DirtyRemaining] = BuildSimpleLoopAndRunLICM(/*MutateFPCR=*/true, /*TestROSmull=*/false);
+    CHECK(!DirtyHoisted);
+    CHECK(DirtyRemaining == 2);
+  }
+
+  SECTION("LICM unified constant address evaluator hoists RO LoadMem through OP_SMULL") {
+    const auto [Hoisted, Remaining] = BuildSimpleLoopAndRunLICM(/*MutateFPCR=*/false, /*TestROSmull=*/true);
+    CHECK(Hoisted);
+    CHECK(Remaining == 0);
+  }
+
+  SECTION("LICM hoists leading invariant StoreRegister to preheader and blocks hoisting past a faulting load") {
+    const auto [CleanHoisted, CleanRemaining] =
+      BuildSimpleLoopAndRunLICM(/*MutateFPCR=*/false, /*TestROSmull=*/false, /*TestStoreRegHoist=*/true, /*FaultBeforeStoreReg=*/false);
+    CHECK(CleanHoisted);
+    CHECK(CleanRemaining == 0);
+
+    const auto [GuardedHoisted, GuardedRemaining] =
+      BuildSimpleLoopAndRunLICM(/*MutateFPCR=*/false, /*TestROSmull=*/false, /*TestStoreRegHoist=*/true, /*FaultBeforeStoreReg=*/true);
+    CHECK(!GuardedHoisted);
+    CHECK(GuardedRemaining == 1);
+  }
+
+  SECTION("End-to-end VIXL differential verification for VBroadcastFromMem and non-imm-stride NEQ unroll") {
+    // 1) GPR store -> vbroadcastss [rsp+8] forwards cleanly with zero body loads.
+    const fextl::vector<uint8_t> GPRBcastCode = {
+      0x48, 0x83, 0xEC, 0x20,                   // sub rsp, 32
+      0x89, 0x44, 0x24, 0x08,                   // mov [rsp+8], eax
+      0xC4, 0xE2, 0x79, 0x18, 0x44, 0x24, 0x08, // vbroadcastss xmm0, [rsp+8]
+      0xC5, 0xF8, 0x58, 0xC1,                   // vaddps xmm0, xmm0, xmm1
+      0x48, 0x83, 0xC4, 0x20,                   // add rsp, 32
+      0xC3,                                     // ret
+    };
+    {
+      JitEnv Env(JitEnvOptions {.Is64Bit = true});
+      CHECK(Env.CompileAndInspect(GPRBcastCode).BodyLoads == 0);
+    }
+
+    // 2) FPR store -> vbroadcastss [rsp+8] forwards lane 2 cleanly with zero body loads.
+    const fextl::vector<uint8_t> FPRBcastCode = {
+      0x48, 0x83, 0xEC, 0x20,                   // sub rsp, 32
+      0xC5, 0xF8, 0x11, 0x04, 0x24,             // vmovups [rsp], xmm0
+      0xC4, 0xE2, 0x79, 0x18, 0x4C, 0x24, 0x08, // vbroadcastss xmm1, [rsp+8]
+      0xC5, 0xF8, 0x58, 0xC1,                   // vaddps xmm0, xmm0, xmm1
+      0x48, 0x83, 0xC4, 0x20,                   // add rsp, 32
+      0xC3,                                     // ret
+    };
+    {
+      JitEnv Env(JitEnvOptions {.Is64Bit = true});
+      CHECK(Env.CompileAndInspect(FPRBcastCode).BodyLoads == 0);
+    }
+
+    // 3) Non-immediate-stride (Step=4100, StepN=16400=0x4010) register-bound NEQ loop.
+    const fextl::vector<uint8_t> NonImmStrideNEQLoop = {
+      0x31, 0xC9,                   // xor ecx, ecx
+      0x01, 0xC1,                   // L: add ecx, eax
+      0x05, 0x04, 0x10, 0x00, 0x00, // add eax, 4100
+      0x39, 0xD8,                   // cmp eax, ebx
+      0x75, 0xF5,                   // jne L
+      0xC3,                         // ret
+    };
+
+#ifdef VIXL_SIMULATOR
+    VerifyOptMatchesO0(GPRBcastCode, JitEnvOptions {.Is64Bit = true}, [](FEXCore::Core::CpuStateFrame* Frame, uint8_t*, uint64_t) {
+      Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0x3FC0'0000U; // 1.5f
+      Frame->State.xmm.sse.data[1][0] = (0x4000'0000ULL << 32) | 0x3F80'0000ULL;
+      Frame->State.xmm.sse.data[1][1] = (0x4080'0000ULL << 32) | 0x4040'0000ULL;
+    });
+
+    VerifyOptMatchesO0(FPRBcastCode, JitEnvOptions {.Is64Bit = true}, [](FEXCore::Core::CpuStateFrame* Frame, uint8_t*, uint64_t) {
+      Frame->State.xmm.sse.data[0][0] = (0x4000'0000ULL << 32) | 0x3F80'0000ULL;
+      Frame->State.xmm.sse.data[0][1] = (0x4080'0000ULL << 32) | 0x4040'0000ULL; // lane 2 = 3.0f
+    });
+
+    // Normal non-wrapping 17-iteration trip count (exercises Unrolled 4x + Epilogue).
+    VerifyOptMatchesO0(NonImmStrideNEQLoop, JitEnvOptions {.Is64Bit = true}, [](FEXCore::Core::CpuStateFrame* Frame, uint8_t*, uint64_t) {
+      Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+      Frame->State.gregs[FEXCore::X86State::REG_RBX] = 4100ULL * 17ULL;
+    });
+
+    // Short trip count (Bound < StepN -> SubWithFlags borrow in Guard must route to Epilogue).
+    VerifyOptMatchesO0(NonImmStrideNEQLoop, JitEnvOptions {.Is64Bit = true}, [](FEXCore::Core::CpuStateFrame* Frame, uint8_t*, uint64_t) {
+      Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+      Frame->State.gregs[FEXCore::X86State::REG_RBX] = 4100ULL * 2ULL;
+    });
+
+    // Exact boundary trip count (Bound == StepN -> Limit == IV -> Guard must route to Epilogue).
+    VerifyOptMatchesO0(NonImmStrideNEQLoop, JitEnvOptions {.Is64Bit = true}, [](FEXCore::Core::CpuStateFrame* Frame, uint8_t*, uint64_t) {
+      Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+      Frame->State.gregs[FEXCore::X86State::REG_RBX] = 4100ULL * 4ULL;
+    });
+
+    // 32-bit wraparound start (Bound <u IV) must route safely through Guard to Epilogue.
+    VerifyOptMatchesO0(NonImmStrideNEQLoop, JitEnvOptions {.Is64Bit = true}, [](FEXCore::Core::CpuStateFrame* Frame, uint8_t*, uint64_t) {
+      constexpr uint32_t Start = 0xFFFF'F000U;
+      Frame->State.gregs[FEXCore::X86State::REG_RAX] = Start;
+      Frame->State.gregs[FEXCore::X86State::REG_RBX] = static_cast<uint32_t>(Start + 4100U * 5U);
     });
 #endif
   }
