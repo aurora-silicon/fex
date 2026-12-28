@@ -807,7 +807,7 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
   const bool Counted = Kind == Frontend::Decoder::UnitKind::Counted;
   Thread->OpDispatcher->SetMultiblock(Config.Multiblock && !Counted);
 
-  const bool WantsDiskCachePatching = DiskCache.CanHaveBlock(Thread->FrontendDecoder->IsCurrentBlockFileBacked());
+  const bool WantsDiskCachePatching = !Counted && DiskCache.CanHaveBlock(Thread->FrontendDecoder->IsCurrentBlockFileBacked());
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
@@ -1448,7 +1448,7 @@ ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t Gu
 
   auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, &DebugData, TFSet,
                                                       Kind == Frontend::Decoder::UnitKind::Counted ? Config.HotCount() : 0);
-  if (HasCrossImageROPage) {
+  if (HasCrossImageROPage || Kind == Frontend::Decoder::UnitKind::Counted) {
     CompiledCode.SkipDiskCache = true;
   }
 
@@ -1638,16 +1638,21 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     }
     return *CachedExecRange;
   };
-  // Debug symbols and the code map for the offline compiler describe whole units. The disk cache stores whole units as well: the code that
-  // runs only a few times is most of what a short program runs, and the next start would have to translate it again.
+  // Debug symbols, offline code maps, and DiskCache validation describe whole units.
   // Inline-SMC units skip TwoSteps so BlockRecord / ValidateSpans / SMCVariants / LiteralLiveSMC work from the first compile.
+  // DiskCache misses may take the fast Tier-0 TwoSteps path (skipping DiskCache store for the unoptimized
+  // counted block); once hot, Tier-1 compiles the full multiblock unit and stores it into DiskCache.
   const bool TwoSteps = Reason == CompileReason::Miss && Counting && HasTwoStepMode && MaxInst == 0 && !Config.GDBSymbols() &&
-                        !CodeMapWriter && !DiskCache.CanHaveBlock(IsFileBacked) && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
+                        !CodeMapWriter && !DiskCache.IsValidating() && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
                         !GetExecRange().NeedsInlineSMCChecks;
   const auto Kind = Reason == CompileReason::Hot || WantedRIP != GuestRIP ? Frontend::Decoder::UnitKind::Hot :
                     TwoSteps                                              ? Frontend::Decoder::UnitKind::Counted :
                                                                             Frontend::Decoder::UnitKind::Whole;
-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked, Kind,
+  // Anonymous DiskCache lookup decodes an AnonPrefixGuestBytes prefix to compute GuestCodeKey;
+  // decode that prefix as Whole so keys match Tier-1 stored units, then switch to Counted on miss.
+  const bool NeedsAnonPrefixDecode = Kind == Frontend::Decoder::UnitKind::Counted && !IsFileBacked && DiskCache.CanHaveBlock(false);
+  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked,
+                                                          NeedsAnonPrefixDecode ? Frontend::Decoder::UnitKind::Whole : Kind,
                                                           WantedRIP != GuestRIP ? WantedRIP : 0);
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
@@ -1696,6 +1701,10 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
       }
     }
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheMissCount, 1);
+    if (NeedsAnonPrefixDecode) {
+      Thread->FrontendDecoder->DelayedDisownBuffer();
+      Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked, Kind, 0);
+    }
   }
 
   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.

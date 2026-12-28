@@ -228,6 +228,7 @@ void SetupConfig(const TempDir& Dir, uint64_t MaxFileSize) {
   FEXCore::Config::ReloadMetaLayer();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, "1");
@@ -3325,7 +3326,7 @@ TEST_CASE("DiskCache - a thread can compile while the process ends") {
   FEXCore::Config::Shutdown();
 }
 
-TEST_CASE("DiskCache - code that the cache can store is translated as a whole at once") {
+TEST_CASE("DiskCache - cold miss uses fast Tier-0 TwoSteps without caching until Tier-1 hot compile") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
@@ -3333,25 +3334,74 @@ TEST_CASE("DiskCache - code that the cache can store is translated as a whole at
   const auto Counts = [](Process& P, uint32_t Index) {
     return P.Thread->LookupCache->FindSharedBlock(P.RIP(Index)).Counted;
   };
+  const auto HitsFileBacked = [](Process& P, uint32_t Index) {
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+    const auto Region = P.SyscallHandler.LookupExecutableFileSection(P.Thread, P.RIP(Index));
+    P.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(P.Thread, P.RIP(Index), 0, true, true);
+    std::optional<uint64_t> GuestCodeKey;
+    return P.Impl->DiskCache.Lookup(P.Thread, Region, P.RIP(Index), GuestCodeKey).has_value();
+  };
+  const FEXCore::ExecutableFileInfo FileInfo {.Filename = "test-file", .FileId = 0x12345678ULL};
   {
+    // File-backed cold miss compiles Tier-0 Counted and does not store into DiskCache.
     Process P;
-    P.Compile(0);
-    CHECK_FALSE(Counts(P, 0));
-    P.Reopen();
-    CHECK(P.Hits(0));
-  }
-  {
-    // The next start has nothing to translate.
-    Process P;
-    P.Compile(0);
-    CHECK_FALSE(Counts(P, 0));
-  }
-  {
-    // The cache leaves out code that isn't from a file, so that starts with a unit that counts its entries.
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, "0");
-    Process P;
+    P.SyscallHandler.File = &FileInfo;
+    P.SyscallHandler.FileBegin = reinterpret_cast<uintptr_t>(P.Code);
+    P.SyscallHandler.FileEnd = P.SyscallHandler.FileBegin + Process::CodeSize;
+
     P.Compile(0);
     CHECK(Counts(P, 0));
+    P.Reopen();
+    CHECK_FALSE(HitsFileBacked(P, 0));
+
+    // Once hot, Tier-1 compiles the full unit and stores it into DiskCache.
+    REQUIRE(P.Impl->CompileHotBlock(P.Thread->CurrentFrame, P.RIP(0)) != 0);
+    CHECK_FALSE(Counts(P, 0));
+    P.Reopen();
+    CHECK(HitsFileBacked(P, 0));
+  }
+  {
+    // On the next start, the DiskCache hit loads the non-counted Tier-1 unit immediately.
+    Process P;
+    P.SyscallHandler.File = &FileInfo;
+    P.SyscallHandler.FileBegin = reinterpret_cast<uintptr_t>(P.Code);
+    P.SyscallHandler.FileEnd = P.SyscallHandler.FileBegin + Process::CodeSize;
+
+    P.Compile(0);
+    CHECK_FALSE(Counts(P, 0));
+  }
+  {
+    // Anonymous multi-block code: miss compiles Tier-0 Counted (not cached); hot compile caches Tier-1;
+    // subsequent cold lookup computes the matching Whole prefix key and hits Tier-1 directly.
+    Process P;
+    // Write a 2-block function at index 2 (offset 16): test edi, edi; jz +6; mov eax, 1; ret; mov eax, 2; ret
+    static constexpr uint8_t MultiBlockFn[16] = {0x85, 0xFF, 0x74, 0x06, 0xB8, 1, 0, 0, 0, 0xC3, 0xB8, 2, 0, 0, 0, 0xC3};
+    memcpy(P.Code + 2 * Process::BlockStride, MultiBlockFn, sizeof(MultiBlockFn));
+
+    P.Compile(2);
+    CHECK(Counts(P, 2));
+    P.Reopen();
+    CHECK_FALSE(P.Hits(2));
+
+    REQUIRE(P.Impl->CompileHotBlock(P.Thread->CurrentFrame, P.RIP(2)) != 0);
+    CHECK_FALSE(Counts(P, 2));
+    P.Reopen();
+    CHECK(P.Hits(2));
+
+    // Fresh process with the same multi-block anon bytes hits DiskCache directly without Tier-0.
+    Process P2;
+    memcpy(P2.Code + 2 * Process::BlockStride, MultiBlockFn, sizeof(MultiBlockFn));
+    P2.Compile(2);
+    CHECK_FALSE(Counts(P2, 2));
+  }
+  {
+    // With HotCount=0, misses still translate as whole units and store into DiskCache immediately.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
+    Process P;
+    P.Compile(10);
+    CHECK_FALSE(Counts(P, 10));
+    P.Reopen();
+    CHECK(P.Hits(10));
   }
   FEXCore::Config::Shutdown();
 }

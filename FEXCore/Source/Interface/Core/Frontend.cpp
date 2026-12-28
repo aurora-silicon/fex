@@ -5471,7 +5471,7 @@ void Decoder::PruneInlinedBranchDataMasks() {
 
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
-  const bool WantsDataMasks = CTX->DiskCache.CanHaveBlock(IsFileBacked);
+  const bool WantsDataMasks = Kind != UnitKind::Counted && CTX->DiskCache.CanHaveBlock(IsFileBacked);
   const bool CanDedupBlock = !WantsDataMasks && (IsFileBacked ? !CTX->RequiresRelocatableConstants() : !CTX->CodeCache.IsGeneratingCache);
   const bool CanDedupInlineSMC = !CTX->CodeCache.IsGeneratingCache && (!IsFileBacked || !CTX->RequiresRelocatableConstants());
   FullSMCChecks = CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL;
