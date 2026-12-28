@@ -23,10 +23,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <linux/if.h>
+#include <linux/if_tun.h>
 #include <linux/sockios.h>
 #include <linux/userfaultfd.h>
+#include <net/route.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -55,10 +59,24 @@ namespace Socket {
   };
   static_assert(sizeof(ifconf32) == 8);
 
+  struct ifmap32 {
+    uint32_t Start;
+    uint32_t End;
+    uint16_t BaseAddress;
+    uint8_t IRQ;
+    uint8_t DMA;
+    uint8_t Port;
+  };
+  static_assert(sizeof(ifmap32) == 16);
+
   // The start of the host's structure is the same. That one is larger because struct ifmap in its union has two longs.
   struct ifreq32 {
     char Name[IFNAMSIZ];
-    sockaddr Address;
+    union {
+      sockaddr Address;
+      ifmap32 Map;
+      uint32_t Data;
+    };
   };
   static_assert(sizeof(ifreq32) == 32 && sizeof(ifreq) == 40);
   static_assert(offsetof(ifreq32, Address) == offsetof(ifreq, ifr_ifru));
@@ -103,9 +121,233 @@ namespace Socket {
     return FaultSafeUserMemAccess::TryCopyToUser(&GuestConfig->Length, &Config.Length, sizeof(Config.Length)) ? 0 : -EFAULT;
   }
 
+  // What the union in struct ifreq has
+  enum class IfreqContent {
+    Same, // The same in both modes
+    Map,
+    Pointer,
+  };
+
+  // Commands with a struct ifreq. With the guest's structure the host's kernel would read and write 8 bytes that follow it.
+  static uint32_t InterfaceRequest(int fd, uint32_t cmd, uint32_t args, IfreqContent Content) {
+    auto GuestRequest = reinterpret_cast<ifreq32*>(args);
+    ifreq32 Request;
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(&Request, GuestRequest, sizeof(Request))) {
+      // EFAULT, but only if the file descriptor is right. IPv6 sockets take the smaller struct in6_ifreq for some commands. That is the
+      // same in both modes and can still be readable.
+      uint64_t Result = ::ioctl(fd, cmd, args);
+      SYSCALL_ERRNO();
+    }
+
+    ifreq HostRequest {};
+    memcpy(&HostRequest, &Request, sizeof(Request));
+    if (Content == IfreqContent::Map) {
+      HostRequest.ifr_map = {};
+      HostRequest.ifr_map.mem_start = Request.Map.Start;
+      HostRequest.ifr_map.mem_end = Request.Map.End;
+      HostRequest.ifr_map.base_addr = Request.Map.BaseAddress;
+      HostRequest.ifr_map.irq = Request.Map.IRQ;
+      HostRequest.ifr_map.dma = Request.Map.DMA;
+      HostRequest.ifr_map.port = Request.Map.Port;
+    } else if (Content == IfreqContent::Pointer) {
+      const uint64_t Data = Request.Data;
+      memcpy(&HostRequest.ifr_ifru, &Data, sizeof(Data));
+    }
+
+    uint64_t Result = ::ioctl(fd, cmd, &HostRequest);
+    if (Result == -1 || Content == IfreqContent::Pointer) {
+      // With a pointer the result is there, and not in the structure.
+      SYSCALL_ERRNO();
+    }
+
+    ifreq32 NewRequest;
+    memcpy(&NewRequest, &HostRequest, sizeof(NewRequest));
+    if (Content == IfreqContent::Map) {
+      // Like the kernel, leave the padding alone.
+      memcpy(&NewRequest.Map, &Request.Map, sizeof(NewRequest.Map));
+      NewRequest.Map.Start = HostRequest.ifr_map.mem_start;
+      NewRequest.Map.End = HostRequest.ifr_map.mem_end;
+      NewRequest.Map.BaseAddress = HostRequest.ifr_map.base_addr;
+      NewRequest.Map.IRQ = HostRequest.ifr_map.irq;
+      NewRequest.Map.DMA = HostRequest.ifr_map.dma;
+      NewRequest.Map.Port = HostRequest.ifr_map.port;
+    }
+    // Commands that change an interface store nothing, so the guest's structure can be in memory that is only readable.
+    if (memcmp(&NewRequest, &Request, sizeof(Request)) != 0 &&
+        !FaultSafeUserMemAccess::TryCopyToUser(GuestRequest, &NewRequest, sizeof(NewRequest))) {
+      return -EFAULT;
+    }
+    return Result;
+  }
+
+  // SIOCGSTAMP and SIOCGSTAMPNS with 32-bit time, which store two longs. The ones with 64-bit time have other numbers and are the same in
+  // both modes.
+  static uint32_t GetTimestamp(int fd, uint32_t cmd, uint32_t args) {
+    int64_t HostTime[2];
+    uint64_t Result = ::ioctl(fd, cmd, HostTime);
+    if (Result != -1) {
+      const int32_t Time[2] = {static_cast<int32_t>(HostTime[0]), static_cast<int32_t>(HostTime[1])};
+      if (!FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<void*>(args), Time, sizeof(Time))) {
+        return -EFAULT;
+      }
+    }
+    SYSCALL_ERRNO();
+  }
+
+  struct rtentry32 {
+    uint32_t Pad1;
+    sockaddr Destination;
+    sockaddr Gateway;
+    sockaddr Mask;
+    uint16_t Flags;
+    uint16_t Pad2;
+    uint32_t Pad3;
+    uint32_t Pad4;
+    int16_t Metric;
+    uint32_t Device;
+    uint32_t MTU;
+    uint32_t Window;
+    uint16_t RTT;
+  };
+  static_assert(sizeof(rtentry32) == 84 && sizeof(rtentry) == 120);
+  static_assert(offsetof(rtentry32, Flags) == 52 && offsetof(rtentry32, Metric) == 64 && offsetof(rtentry32, RTT) == 80);
+
+  struct in6_rtmsg32 {
+    in6_addr Destination;
+    in6_addr Source;
+    in6_addr Gateway;
+    uint32_t Type;
+    uint16_t DestinationLength;
+    uint16_t SourceLength;
+    uint32_t Metric;
+    uint32_t Info;
+    uint32_t Flags;
+    int32_t Interface;
+  };
+  static_assert(sizeof(in6_rtmsg32) == 72 && sizeof(in6_rtmsg) == 80);
+
+  // SIOCADDRT and SIOCDELRT. The kind of socket decides which structure they take.
+  static uint32_t ChangeRoute(int fd, uint32_t cmd, uint32_t args) {
+    int Domain = AF_UNSPEC;
+    socklen_t DomainSize = sizeof(Domain);
+    if (::getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &Domain, &DomainSize) == -1) {
+      // Not a socket, so let the host return the error.
+      Domain = AF_UNSPEC;
+    }
+
+    if (Domain == AF_INET || Domain == AF_PACKET) {
+      rtentry32 Route;
+      if (!FaultSafeUserMemAccess::TryCopyFromUser(&Route, reinterpret_cast<void*>(args), sizeof(Route))) {
+        return -EFAULT;
+      }
+      rtentry HostRoute {};
+      HostRoute.rt_dst = Route.Destination;
+      HostRoute.rt_gateway = Route.Gateway;
+      HostRoute.rt_genmask = Route.Mask;
+      HostRoute.rt_flags = Route.Flags;
+      HostRoute.rt_metric = Route.Metric;
+      HostRoute.rt_dev = reinterpret_cast<char*>(static_cast<uintptr_t>(Route.Device));
+      HostRoute.rt_mtu = Route.MTU;
+      HostRoute.rt_window = Route.Window;
+      HostRoute.rt_irtt = Route.RTT;
+      uint64_t Result = ::ioctl(fd, cmd, &HostRoute);
+      SYSCALL_ERRNO();
+    }
+
+    if (Domain == AF_INET6) {
+      in6_rtmsg32 Route;
+      if (!FaultSafeUserMemAccess::TryCopyFromUser(&Route, reinterpret_cast<void*>(args), sizeof(Route))) {
+        return -EFAULT;
+      }
+      in6_rtmsg HostRoute {};
+      HostRoute.rtmsg_dst = Route.Destination;
+      HostRoute.rtmsg_src = Route.Source;
+      HostRoute.rtmsg_gateway = Route.Gateway;
+      HostRoute.rtmsg_type = Route.Type;
+      HostRoute.rtmsg_dst_len = Route.DestinationLength;
+      HostRoute.rtmsg_src_len = Route.SourceLength;
+      HostRoute.rtmsg_metric = Route.Metric;
+      HostRoute.rtmsg_info = Route.Info;
+      HostRoute.rtmsg_flags = Route.Flags;
+      HostRoute.rtmsg_ifindex = Route.Interface;
+      uint64_t Result = ::ioctl(fd, cmd, &HostRoute);
+      SYSCALL_ERRNO();
+    }
+
+    uint64_t Result = ::ioctl(fd, cmd, args);
+    SYSCALL_ERRNO();
+  }
+
   static uint32_t Handler(FEXCore::Core::CpuStateFrame* Frame, int fd, uint32_t cmd, uint32_t args) {
-    if (cmd == SIOCGIFCONF) {
-      return GetInterfaces(fd, args);
+    switch (cmd) {
+    case SIOCGIFCONF: return GetInterfaces(fd, args);
+
+    case SIOCGSTAMP_OLD:
+    case SIOCGSTAMPNS_OLD: return GetTimestamp(fd, cmd, args);
+
+    case SIOCADDRT:
+    case SIOCDELRT: return ChangeRoute(fd, cmd, args);
+
+    case SIOCGIFMAP:
+    case SIOCSIFMAP: return InterfaceRequest(fd, cmd, args, IfreqContent::Map);
+
+    case SIOCETHTOOL:
+    case SIOCBONDSLAVEINFOQUERY:
+    case SIOCBONDINFOQUERY:
+    case SIOCSHWTSTAMP:
+    case SIOCGHWTSTAMP: return InterfaceRequest(fd, cmd, args, IfreqContent::Pointer);
+
+    case SIOCGIFNAME:
+    case SIOCSIFNAME:
+    case SIOCGIFINDEX:
+    case SIOCGIFFLAGS:
+    case SIOCSIFFLAGS:
+    case SIOCGIFPFLAGS:
+    case SIOCSIFPFLAGS:
+    case SIOCGIFADDR:
+    case SIOCSIFADDR:
+    case SIOCDIFADDR:
+    case SIOCGIFDSTADDR:
+    case SIOCSIFDSTADDR:
+    case SIOCGIFBRDADDR:
+    case SIOCSIFBRDADDR:
+    case SIOCGIFNETMASK:
+    case SIOCSIFNETMASK:
+    case SIOCGIFHWADDR:
+    case SIOCSIFHWADDR:
+    case SIOCSIFHWBROADCAST:
+    case SIOCADDMULTI:
+    case SIOCDELMULTI:
+    case SIOCGIFMETRIC:
+    case SIOCSIFMETRIC:
+    case SIOCGIFMTU:
+    case SIOCSIFMTU:
+    case SIOCGIFTXQLEN:
+    case SIOCSIFTXQLEN:
+    case SIOCGMIIPHY:
+    case SIOCGMIIREG:
+    case SIOCSMIIREG:
+    case SIOCBONDENSLAVE:
+    case SIOCBONDRELEASE:
+    case SIOCBONDSETHWADDR:
+    case SIOCBONDCHANGEACTIVE:
+    case SIOCBRADDIF:
+    case SIOCBRDELIF: return InterfaceRequest(fd, cmd, args, IfreqContent::Same);
+
+    default: break;
+    }
+
+    if (cmd >= SIOCDEVPRIVATE && cmd <= SIOCDEVPRIVATE + 15) {
+      // The driver decides what these have in the union. A pointer is only right if the guest cleared the 4 bytes behind it.
+      return InterfaceRequest(fd, cmd, args, IfreqContent::Same);
+    }
+    return BasicHandler::BasicHandler(Frame, fd, cmd, args);
+  }
+
+  // /dev/net/tun has some commands with a struct ifreq, although the type in their number is that of terminals.
+  static uint32_t TunHandler(FEXCore::Core::CpuStateFrame* Frame, int fd, uint32_t cmd, uint32_t args) {
+    if (cmd == TUNSETIFF || cmd == TUNGETIFF || cmd == TUNSETQUEUE) {
+      return InterfaceRequest(fd, cmd, args, IfreqContent::Same);
     }
     return BasicHandler::BasicHandler(Frame, fd, cmd, args);
   }
@@ -1032,6 +1274,7 @@ static constexpr std::array<DRMLRUCacheFDCache::HandlerType, 1U << _IOC_TYPEBITS
   };
 
   Handlers[_IOC_TYPE(SIOCGIFCONF)] = FEX::HLE::x32::Socket::Handler;
+  Handlers[_IOC_TYPE(TUNSETIFF)] = FEX::HLE::x32::Socket::TunHandler;
 
 #define _BASIC_META(x) Handlers[_IOC_TYPE(x)] = FEX::HLE::x32::V4l2::V4l2Handler;
 #define _BASIC_META_VAR(x, args...) Handlers[_IOC_TYPE(x(args))] = FEX::HLE::x32::V4l2::V4l2Handler;
