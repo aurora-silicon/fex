@@ -88,6 +88,17 @@ FEX_DEFAULT_VISIBILITY void RegisterTLSData(FEXCore::Core::InternalThreadState* 
 FEX_DEFAULT_VISIBILITY void UninstallTLSData(FEXCore::Core::InternalThreadState* Thread);
 FEX_DEFAULT_VISIBILITY bool TryGrowMainThreadStack(uintptr_t FaultAddress);
 
+/**
+ * @brief Makes sure that code can use the main thread's stack below StackPointer without a fault.
+ *
+ * The stack grows when a fault finds its end. That doesn't work while SIGSEGV is blocked, the kernel ends the process then. It doesn't
+ * work for memory that a system call writes to either, that call fails. So call this before guest code runs with a lower stack pointer
+ * than before: all code of FEX that the guest code calls has enough space then.
+ *
+ * Does nothing for the stacks of other threads, as those never grow.
+ */
+FEX_DEFAULT_VISIBILITY void ReserveMainThreadStack(uintptr_t StackPointer);
+
 // Temporarily clears the allocator's per-thread deferred-signal state so OSAllocator_64Bit
 // falls back to signal masking instead of writing InterruptFaultPage while signals (including
 // SIGSEGV) are masked.
