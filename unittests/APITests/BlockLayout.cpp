@@ -570,14 +570,21 @@ TEST_CASE("BlockLayout - Float flags (TrueFloatFlags/FalseFloatFlags) and LazyAF
 #if defined(VIXL_DISASSEMBLER) && VIXL_DISASSEMBLER
         if (!HotReadsFlags && Env.Impl()->HostFeatures.SupportsFlagM2) {
           // Verify SetFloatFlagsAfterBranch + CondJump inversion emits zero unconditional `b `
-          // before B2_hot (`mov w10, #0x1` / RSI is SRA r10) and sinks `axflag` into the out-of-line cold stub.
+          // before B2_hot (`mov w10, #0x1` / RSI is SRA r10). For ja/jae (inverted taken = FLEU/FLU),
+          // `axflag` sinks into the out-of-line cold stub; for jb/jbe (inverted taken = FGE/FGT),
+          // raw FCMP NZCV is an AXFLAG fixed point so `axflag` is elided completely.
           const auto Lines = Env.CompileDisasm(Code);
           const auto FcmpIdx = FindFirstContaining(Lines, "fcmp s");
           const auto AxflagIdx = FindFirstContaining(Lines, "axflag");
           const auto MovHotIdx = FindFirstContaining(Lines, "mov w10, #0x1");
-          REQUIRE((FcmpIdx && AxflagIdx && MovHotIdx));
+          REQUIRE((FcmpIdx && MovHotIdx));
           CHECK(*FcmpIdx < *MovHotIdx);
-          CHECK(*AxflagIdx > *MovHotIdx);
+          if (C.Opcode == 0x77 || C.Opcode == 0x73) {
+            REQUIRE(AxflagIdx);
+            CHECK(*AxflagIdx > *MovHotIdx);
+          } else {
+            CHECK_FALSE(AxflagIdx.has_value());
+          }
           for (size_t i = *FcmpIdx; i < *MovHotIdx; ++i) {
             CHECK_FALSE(Lines[i].starts_with("b "));
           }

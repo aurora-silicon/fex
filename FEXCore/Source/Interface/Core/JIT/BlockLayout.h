@@ -65,47 +65,121 @@ namespace FEXCore::CPU {
   return true;
 }
 
-// Mirrors Arm64 BranchOps DEF_OP(SwitchJump)'s direct-branch lowering to determine which target
-// block (if any) is emitted via PendingTargetLabel as the switch's fallthrough.
-// Returns {FallthroughBlockID, IsFallbackTarget}; {InvalidBlockID, false} for jump-table switches.
-[[nodiscard]] inline std::pair<uint32_t, bool>
-ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump* Op, uint32_t InvalidID) {
+// Shared planner for SwitchJump direct-branch lowering so Arm64 BranchOps DEF_OP(SwitchJump)
+// and BlockLayout ComputeSwitchJumpFallthrough stay strictly in sync.
+struct SwitchJumpDirectPlan {
+  enum class Kind : uint8_t {
+    TrampolineTable,
+    Empty,
+    Single,
+    UniformPow2,
+    SingleBitPow2,
+    Xor4,
+    HalfPlane4,
+    BitPeel4,
+    DirectGroups,
+  };
+
+  struct Group {
+    uint32_t Index {};
+    uint32_t Shift {};
+    IR::OrderedNodeWrapper Target {};
+  };
+
+  Kind PlanKind {Kind::TrampolineTable};
+  uint32_t EffectiveCount {};
+  uint32_t Pow2 {};
+  uint32_t Shift {};
+  uint32_t NumGroups {};
+  uint32_t Cost {};
+  uint8_t Bit0 {};
+  uint8_t Bit1 {};
+  bool TestNonZero0 {};
+  bool TestNonZero1 {};
+  IR::OrderedNodeWrapper BranchTarget0 {};
+  IR::OrderedNodeWrapper BranchTarget1 {};
+  IR::OrderedNodeWrapper BranchTarget2 {};
+  IR::OrderedNodeWrapper FallthroughTarget {};
+  Group Groups[3] {};
+};
+
+[[nodiscard]] inline SwitchJumpDirectPlan PlanSwitchJumpDirect(const IR::IRListView& IR, const IR::IROp_SwitchJump* Op) {
   const auto Targets = IR.GetSwitchJumpTargets(Op);
+
+  // Trim trailing entries that route straight to FallbackBlock so sparse/padded tables can use
+  // smaller trampoline tables or flag-preserving direct branches.
   uint32_t EffectiveCount = Op->Count;
   while (EffectiveCount > 0 && Targets[EffectiveCount - 1] == Op->FallbackBlock) {
     --EffectiveCount;
   }
-  const uint32_t FallbackID = IR.GetOp<IR::IROp_CodeBlock>(Op->FallbackBlock)->ID;
-  if (EffectiveCount <= 1) {
-    return {FallbackID, true};
+
+  SwitchJumpDirectPlan Result {};
+  Result.EffectiveCount = EffectiveCount;
+  if (EffectiveCount == 0) {
+    Result.PlanKind = SwitchJumpDirectPlan::Kind::Empty;
+    Result.FallthroughTarget = Op->FallbackBlock;
+    return Result;
+  }
+  if (EffectiveCount == 1) {
+    Result.PlanKind = SwitchJumpDirectPlan::Kind::Single;
+    Result.Cost = 1;
+    Result.BranchTarget0 = Targets[0];
+    Result.FallthroughTarget = Op->FallbackBlock;
+    return Result;
   }
 
   const uint32_t Pow2 = std::bit_ceil<uint32_t>(EffectiveCount);
+  const uint32_t Shift = std::countr_zero(Pow2);
+  Result.Pow2 = Pow2;
+  Result.Shift = Shift;
+
   auto SlotTarget = [&](uint32_t i) -> IR::OrderedNodeWrapper {
     return i < EffectiveCount ? Targets[i] : Op->FallbackBlock;
   };
 
+  // For a full power-of-two table, the first different target identifies the
+  // only bit that could select between two targets. Check every remaining
+  // slot before replacing the table, including interleaved runs like ABAB.
   if (EffectiveCount == Pow2) {
-    bool AllSame = true;
-    for (uint32_t i = 1; i < EffectiveCount; ++i) {
-      if (Targets[i] != Targets[0]) {
-        AllSame = false;
-        break;
+    uint32_t FirstDifferent = 1;
+    while (FirstDifferent < EffectiveCount && Targets[FirstDifferent] == Targets[0]) {
+      ++FirstDifferent;
+    }
+    if (FirstDifferent == EffectiveCount) {
+      Result.PlanKind = SwitchJumpDirectPlan::Kind::UniformPow2;
+      Result.Cost = 2;
+      Result.BranchTarget0 = Targets[0];
+      Result.FallthroughTarget = Op->FallbackBlock;
+      return Result;
+    }
+    if (EffectiveCount >= 4 && std::has_single_bit(FirstDifferent)) {
+      uint32_t i = FirstDifferent + 1;
+      while (i < EffectiveCount && Targets[i] == Targets[i & FirstDifferent]) {
+        ++i;
+      }
+      if (i == EffectiveCount) {
+        Result.PlanKind = SwitchJumpDirectPlan::Kind::SingleBitPow2;
+        Result.Cost = 3;
+        Result.Bit0 = static_cast<uint8_t>(std::countr_zero(FirstDifferent));
+        Result.BranchTarget0 = Targets[0];
+        Result.FallthroughTarget = Targets[FirstDifferent];
+        return Result;
       }
     }
-    if (AllSame) {
-      return {FallbackID, true};
-    }
   }
 
-  if (EffectiveCount == 4 && Targets[0] != Op->FallbackBlock && Targets[0] == Targets[1] && Targets[2] == Targets[3]) {
-    const uint32_t TargetID = IR.GetOp<IR::IROp_CodeBlock>(Targets[2])->ID;
-    return {TargetID, false};
-  }
+  // Evaluate direct-group plans for a given default target. When DefaultTarget != FallbackBlock,
+  // the leading lsr+cbnz bounds check guarantees Idx < Pow2, so any aligned half-table group
+  // ([0..Pow2/2-1] or [Pow2/2..Pow2-1]) lowers to a single tbz/tbnz instruction.
+  auto BuildDirectPlan = [&](IR::OrderedNodeWrapper DefaultTarget) -> SwitchJumpDirectPlan {
+    SwitchJumpDirectPlan Plan {};
+    Plan.EffectiveCount = EffectiveCount;
+    Plan.Pow2 = Pow2;
+    Plan.Shift = Shift;
+    Plan.FallthroughTarget = DefaultTarget;
+    const bool HasBoundsCheck = DefaultTarget != Op->FallbackBlock;
+    Plan.Cost = HasBoundsCheck ? 2U : 0U;
 
-  auto EvalDirectPlan = [&](IR::OrderedNodeWrapper DefaultTarget) -> std::pair<bool, uint32_t> {
-    uint32_t NumGroups = 0;
-    uint32_t Cost = (DefaultTarget != Op->FallbackBlock) ? 2U : 0U;
     uint32_t i = 0;
     while (i < Pow2) {
       const auto Target = SlotTarget(i);
@@ -113,8 +187,8 @@ ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump
         ++i;
         continue;
       }
-      if (NumGroups >= 3) {
-        return {false, 0};
+      if (Plan.NumGroups >= 3) {
+        return {};
       }
       uint32_t RunLen = 1;
       while (i + RunLen < Pow2 && SlotTarget(i + RunLen) == Target) {
@@ -122,24 +196,31 @@ ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump
       }
       const uint32_t GroupLen = std::bit_floor(RunLen);
       const uint32_t GroupShift = std::countr_zero(GroupLen);
-      ++NumGroups;
-      Cost += (i != 0 ? 1U : 0U) + (GroupShift != 0 ? 1U : 0U) + 1U;
+      Plan.Groups[Plan.NumGroups++] = {.Index = i, .Shift = GroupShift, .Target = Target};
+      const bool IsAlignedHalf = HasBoundsCheck && Shift >= 2 && GroupShift == Shift - 1 && (i == 0 || i == (Pow2 >> 1));
+      Plan.Cost += IsAlignedHalf ? 1U : ((i != 0 ? 1U : 0U) + (GroupShift != 0 ? 1U : 0U) + 1U);
       i += GroupLen;
     }
-    return {Cost < (5U + Pow2), Cost};
+
+    if (Plan.Cost < (5U + Pow2)) {
+      Plan.PlanKind = SwitchJumpDirectPlan::Kind::DirectGroups;
+    }
+    return Plan;
   };
 
-  auto [BestValid, BestCost] = EvalDirectPlan(Op->FallbackBlock);
-  IR::OrderedNodeWrapper BestDefault = Op->FallbackBlock;
+  SwitchJumpDirectPlan BestPlan = BuildDirectPlan(Op->FallbackBlock);
+  uint32_t BestGuestCount = 0;
 
-  // A direct plan has at most three groups besides its default. A fifth distinct
-  // guest target rules out both plans. Keep first-occurrence order for ties.
+  // A direct plan has at most three groups besides its default, so at most four distinct guest
+  // targets can ever form a valid guest-default plan. Test all guest targets occurring >= 2 times
+  // so an aligned-half tbz/tbnz group on a non-majority target can beat a higher-cost majority plan.
   struct GuestTarget {
     IR::OrderedNodeWrapper Target {};
-    uint32_t Count;
+    uint32_t Count {};
   };
   GuestTarget Guests[4] {};
   uint32_t NumGuests = 0;
+  bool TooManyGuests = false;
   for (uint32_t i = 0; i < EffectiveCount; ++i) {
     const auto Cand = Targets[i];
     if (Cand == Op->FallbackBlock) {
@@ -151,34 +232,128 @@ ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump
     }
     if (j == NumGuests) {
       if (NumGuests == std::size(Guests)) {
-        return {InvalidID, false};
+        TooManyGuests = true;
+        break;
       }
       Guests[NumGuests++].Target = Cand;
     }
     ++Guests[j].Count;
   }
 
-  IR::OrderedNodeWrapper BestGuestTarget {};
-  uint32_t BestGuestCount = 0;
-  for (uint32_t i = 0; i < NumGuests; ++i) {
-    if (Guests[i].Count > BestGuestCount) {
-      BestGuestCount = Guests[i].Count;
-      BestGuestTarget = Guests[i].Target;
-    }
-  }
-  if (BestGuestCount >= 2) {
-    const auto [GuestValid, GuestCost] = EvalDirectPlan(BestGuestTarget);
-    if (GuestValid && (!BestValid || GuestCost < BestCost)) {
-      BestValid = true;
-      BestDefault = BestGuestTarget;
+  if (!TooManyGuests) {
+    for (uint32_t i = 0; i < NumGuests; ++i) {
+      if (Guests[i].Count < 2) {
+        continue;
+      }
+      const auto GuestPlan = BuildDirectPlan(Guests[i].Target);
+      if (GuestPlan.PlanKind != SwitchJumpDirectPlan::Kind::TrampolineTable &&
+          (BestPlan.PlanKind == SwitchJumpDirectPlan::Kind::TrampolineTable || GuestPlan.Cost < BestPlan.Cost ||
+           (GuestPlan.Cost == BestPlan.Cost && BestPlan.FallthroughTarget != Op->FallbackBlock && Guests[i].Count > BestGuestCount))) {
+        BestPlan = GuestPlan;
+        BestGuestCount = Guests[i].Count;
+      }
     }
   }
 
-  if (BestValid) {
-    const uint32_t TargetID = IR.GetOp<IR::IROp_CodeBlock>(BestDefault)->ID;
-    return {TargetID, BestDefault == Op->FallbackBlock};
+  // Flag-preserving 4-slot bit-peeling eliminates the 9-instruction indirect `br` trampoline
+  // for 4-case switches (5 insns for 4 distinct targets, 4 insns for half-plane uniform or
+  // diagonal [A, B, B, A] tables) while preserving hot guest-target fallthrough.
+  if (EffectiveCount == 4) {
+    const auto T0 = Targets[0];
+    const auto T1 = Targets[1];
+    const auto T2 = Targets[2];
+    const auto T3 = Targets[3];
+    const bool HasBest = BestPlan.PlanKind != SwitchJumpDirectPlan::Kind::TrampolineTable;
+    const bool AllGuestTargets = T0 != Op->FallbackBlock && T1 != Op->FallbackBlock && T2 != Op->FallbackBlock;
+
+    if (AllGuestTargets && T0 == T3 && T1 == T2 && (!HasBest || 4U < BestPlan.Cost)) {
+      Result.PlanKind = SwitchJumpDirectPlan::Kind::Xor4;
+      Result.Cost = 4;
+      Result.BranchTarget0 = T1;
+      Result.FallthroughTarget = T0;
+      return Result;
+    }
+
+    if (AllGuestTargets && (!HasBest || 4U < BestPlan.Cost)) {
+      if (T0 == T1) {
+        Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
+        Result.Cost = 4;
+        Result.Bit0 = 1;
+        Result.TestNonZero0 = false;
+        Result.BranchTarget0 = T0;
+        Result.Bit1 = 0;
+        Result.TestNonZero1 = false;
+        Result.BranchTarget1 = T2;
+        Result.FallthroughTarget = T3;
+        return Result;
+      }
+      if (T2 == T3) {
+        Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
+        Result.Cost = 4;
+        Result.Bit0 = 1;
+        Result.TestNonZero0 = true;
+        Result.BranchTarget0 = T2;
+        Result.Bit1 = 0;
+        Result.TestNonZero1 = false;
+        Result.BranchTarget1 = T0;
+        Result.FallthroughTarget = T1;
+        return Result;
+      }
+      if (T0 == T2) {
+        Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
+        Result.Cost = 4;
+        Result.Bit0 = 0;
+        Result.TestNonZero0 = false;
+        Result.BranchTarget0 = T0;
+        Result.Bit1 = 1;
+        Result.TestNonZero1 = false;
+        Result.BranchTarget1 = T1;
+        Result.FallthroughTarget = T3;
+        return Result;
+      }
+      if (T1 == T3) {
+        Result.PlanKind = SwitchJumpDirectPlan::Kind::HalfPlane4;
+        Result.Cost = 4;
+        Result.Bit0 = 0;
+        Result.TestNonZero0 = true;
+        Result.BranchTarget0 = T1;
+        Result.Bit1 = 1;
+        Result.TestNonZero1 = false;
+        Result.BranchTarget1 = T0;
+        Result.FallthroughTarget = T2;
+        return Result;
+      }
+    }
+
+    if (!HasBest || 5U < BestPlan.Cost) {
+      Result.PlanKind = SwitchJumpDirectPlan::Kind::BitPeel4;
+      Result.Cost = 5;
+      Result.BranchTarget0 = T0;
+      Result.BranchTarget1 = T1;
+      Result.BranchTarget2 = T2;
+      Result.FallthroughTarget = T3;
+      return Result;
+    }
   }
-  return {InvalidID, false};
+
+  if (BestPlan.PlanKind != SwitchJumpDirectPlan::Kind::TrampolineTable) {
+    return BestPlan;
+  }
+
+  return Result;
+}
+
+// Mirrors Arm64 BranchOps DEF_OP(SwitchJump)'s direct-branch lowering to determine which target
+// block (if any) is emitted via PendingTargetLabel as the switch's fallthrough.
+// Returns {FallthroughBlockID, IsFallbackTarget}; {InvalidBlockID, false} for jump-table switches.
+[[nodiscard]] inline std::pair<uint32_t, bool>
+ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump* Op, uint32_t InvalidID) {
+  const auto Plan = PlanSwitchJumpDirect(IR, Op);
+  if (Plan.PlanKind == SwitchJumpDirectPlan::Kind::TrampolineTable) {
+    return {InvalidID, false};
+  }
+  const uint32_t TargetID = IR.GetOp<IR::IROp_CodeBlock>(Plan.FallthroughTarget)->ID;
+  return {TargetID, Plan.FallthroughTarget == Op->FallbackBlock};
 }
 
 struct BlockLayoutEntry {

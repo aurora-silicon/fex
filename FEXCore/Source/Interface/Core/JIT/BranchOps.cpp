@@ -662,7 +662,28 @@ DEF_OP(ExitFunction) {
   }
 }
 
+namespace {
+
+  [[nodiscard]] constexpr bool NeedsEmitFloatFlags(IR::CondClass Cond, uint8_t Flags) {
+    if (Flags == 0) {
+      return false;
+    }
+    // On ARMv8.5, AXFLAG maps (N,Z,C,V) -> (0, Z|V, C&!V, 0). For raw FCMP results,
+    // FGT enters only on GT (0,0,1,0) and FGE enters only on GT (0,0,1,0) or EQ (0,1,1,0),
+    // both of which are fixed points of AXFLAG. When only NZCV is live (Flags == 1),
+    // AXFLAG is an exact no-op and needs neither an instruction nor a cold stub.
+    if (Flags == 1 && (Cond == IR::CondClass::FGT || Cond == IR::CondClass::FGE)) {
+      return false;
+    }
+    return true;
+  }
+
+} // namespace
+
 void Arm64JITCore::EmitFloatFlags(IR::CondClass Cond, uint8_t Flags) {
+  if (!NeedsEmitFloatFlags(Cond, Flags)) {
+    return;
+  }
   if (Flags == 1) {
     axflag();
     return;
@@ -726,7 +747,7 @@ DEF_OP(CondJump) {
 
   auto TakenTargetLabel = JumpTarget(TakenBlock);
 
-  if (TakenFloatFlags) {
+  if (NeedsEmitFloatFlags(TakenCond, TakenFloatFlags)) {
     LOGMAN_THROW_A_FMT(Op->FromNZCV, "CondJump: Float flags without a compare");
     auto& Stub = PendingFloatFlagsStubs.emplace_back(PendingFloatFlagsStub {
       .Label = {},
@@ -774,7 +795,9 @@ DEF_OP(CondJump) {
     case IR::CondClass::FLEU: Inverse = IR::CondClass::FGT; break;
     default: LOGMAN_THROW_A_FMT(false, "CondJump: Float flags for another condition"); break;
     }
-    EmitFloatFlags(Inverse, FallthroughFloatFlags);
+    if (NeedsEmitFloatFlags(Inverse, FallthroughFloatFlags)) {
+      EmitFloatFlags(Inverse, FallthroughFloatFlags);
+    }
   }
 
   EnsureAFPForTarget(FallthroughBlock);
@@ -796,143 +819,74 @@ DEF_OP(SwitchJump) {
   const auto EmitSize = Op->Header.Size == IR::OpSize::i32Bit ? ARMEmitter::Size::i32Bit : ARMEmitter::Size::i64Bit;
   auto* const FallbackLabel = JumpTarget(Op->FallbackBlock);
 
-  // Trim trailing entries that route straight to FallbackBlock so sparse/padded tables can use
-  // smaller trampoline tables or flag-preserving direct branches.
-  uint32_t EffectiveCount = Op->Count;
-  while (EffectiveCount > 0 && Targets[EffectiveCount - 1] == Op->FallbackBlock) {
-    --EffectiveCount;
-  }
-
-  if (EffectiveCount == 0) {
+  const auto Plan = PlanSwitchJumpDirect(*IR, Op);
+  switch (Plan.PlanKind) {
+  case SwitchJumpDirectPlan::Kind::Empty: PendingTargetLabel = FallbackLabel; return;
+  case SwitchJumpDirectPlan::Kind::Single:
+    cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Plan.BranchTarget0));
     PendingTargetLabel = FallbackLabel;
     return;
-  }
-
-  if (EffectiveCount == 1) {
-    cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Targets[0]));
+  case SwitchJumpDirectPlan::Kind::UniformPow2:
+    lsr(EmitSize, TMP1, IdxReg, Plan.Shift);
+    cbz_OrRestart(EmitSize, TMP1, JumpTarget(Plan.BranchTarget0));
     PendingTargetLabel = FallbackLabel;
     return;
-  }
-
-  const uint32_t Pow2 = std::bit_ceil<uint32_t>(EffectiveCount);
-  const uint32_t Shift = std::countr_zero(Pow2);
-  const auto SlotTarget = [&](uint32_t i) -> IR::OrderedNodeWrapper {
-    return i < EffectiveCount ? Targets[i] : Op->FallbackBlock;
-  };
-
-  // For a full power-of-two table, the first different target identifies the
-  // only bit that could select between two targets. Check every remaining
-  // slot before replacing the table, including interleaved runs like ABAB.
-  if (EffectiveCount == Pow2) {
-    uint32_t FirstDifferent = 1;
-    while (FirstDifferent < EffectiveCount && Targets[FirstDifferent] == Targets[0]) {
-      ++FirstDifferent;
+  case SwitchJumpDirectPlan::Kind::SingleBitPow2:
+    // Keep the full-width bounds check before testing the selector bit.
+    // Neither branch changes the guest flags.
+    lsr(EmitSize, TMP1, IdxReg, Plan.Shift);
+    cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+    tbz_OrRestart(IdxReg, Plan.Bit0, JumpTarget(Plan.BranchTarget0));
+    PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
+    return;
+  case SwitchJumpDirectPlan::Kind::Xor4:
+    // Diagonal 4-case [A, B, B, A]: after proving Idx < 4, bit0 ^ bit1 == 1 iff Idx in {1, 2}.
+    lsr(EmitSize, TMP1, IdxReg, 2);
+    cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+    eor(EmitSize, TMP1, IdxReg, IdxReg, ARMEmitter::ShiftType::LSR, 1);
+    tbnz_OrRestart(TMP1, 0, JumpTarget(Plan.BranchTarget0));
+    PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
+    return;
+  case SwitchJumpDirectPlan::Kind::HalfPlane4:
+    // Half-plane uniform 4-case: after proving Idx < 4, peel the uniform half with one tbz/tbnz
+    // and split the remaining pair with a single bit test, falling through to the fourth slot.
+    lsr(EmitSize, TMP1, IdxReg, 2);
+    cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+    if (Plan.TestNonZero0) {
+      tbnz_OrRestart(IdxReg, Plan.Bit0, JumpTarget(Plan.BranchTarget0));
+    } else {
+      tbz_OrRestart(IdxReg, Plan.Bit0, JumpTarget(Plan.BranchTarget0));
     }
-    if (FirstDifferent == EffectiveCount) {
-      lsr(EmitSize, TMP1, IdxReg, Shift);
-      cbz_OrRestart(EmitSize, TMP1, JumpTarget(Targets[0]));
-      PendingTargetLabel = FallbackLabel;
-      return;
+    if (Plan.TestNonZero1) {
+      tbnz_OrRestart(IdxReg, Plan.Bit1, JumpTarget(Plan.BranchTarget1));
+    } else {
+      tbz_OrRestart(IdxReg, Plan.Bit1, JumpTarget(Plan.BranchTarget1));
     }
-    if (EffectiveCount >= 4 && std::has_single_bit(FirstDifferent)) {
-      uint32_t i = FirstDifferent + 1;
-      while (i < EffectiveCount && Targets[i] == Targets[i & FirstDifferent]) {
-        ++i;
-      }
-      if (i == EffectiveCount) {
-        // Keep the full-width bounds check before testing the selector bit.
-        // Neither branch changes the guest flags.
-        lsr(EmitSize, TMP1, IdxReg, Shift);
-        cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
-        tbz_OrRestart(IdxReg, std::countr_zero(FirstDifferent), JumpTarget(Targets[0]));
-        PendingTargetLabel = JumpTarget(Targets[FirstDifferent]);
-        return;
-      }
-    }
-  }
-
-  // For sparse/clustered switches where a single default target (either FallbackBlock or a
-  // repeated guest target) leaves <= 3 power-of-two contiguous non-default groups and fewer
-  // instructions than the trampoline table (5 + Pow2), replace the indirect `br` and trampoline
-  // table with flag-preserving direct branches.
-  struct DirectGroup {
-    uint32_t Index {};
-    uint32_t Shift {};
-    IR::OrderedNodeWrapper Target {};
-  };
-  struct DirectPlan {
-    bool Valid {false};
-    IR::OrderedNodeWrapper DefaultTarget {};
-    uint32_t NumGroups {};
-    uint32_t Cost {};
-    DirectGroup Groups[3] {};
-  };
-
-  const auto BuildDirectPlan = [&](IR::OrderedNodeWrapper DefaultTarget) -> DirectPlan {
-    DirectPlan Plan {};
-    Plan.DefaultTarget = DefaultTarget;
-    Plan.Cost = (DefaultTarget != Op->FallbackBlock) ? 2U : 0U;
-
-    uint32_t i = 0;
-    while (i < Pow2) {
-      const auto Target = SlotTarget(i);
-      if (Target == DefaultTarget) {
-        ++i;
-        continue;
-      }
-      if (Plan.NumGroups >= 3) {
-        return {};
-      }
-      uint32_t RunLen = 1;
-      while (i + RunLen < Pow2 && SlotTarget(i + RunLen) == Target) {
-        ++RunLen;
-      }
-      const uint32_t GroupLen = std::bit_floor(RunLen);
-      const uint32_t GroupShift = std::countr_zero(GroupLen);
-      Plan.Groups[Plan.NumGroups++] = {.Index = i, .Shift = GroupShift, .Target = Target};
-      Plan.Cost += (i != 0 ? 1U : 0U) + (GroupShift != 0 ? 1U : 0U) + 1U;
-      i += GroupLen;
-    }
-
-    Plan.Valid = Plan.Cost < (5U + Pow2);
-    return Plan;
-  };
-
-  DirectPlan BestPlan = BuildDirectPlan(Op->FallbackBlock);
-
-  IR::OrderedNodeWrapper BestGuestTarget {};
-  uint32_t BestGuestCount = 0;
-  for (uint32_t i = 0; i < EffectiveCount; ++i) {
-    const auto Cand = Targets[i];
-    if (Cand == Op->FallbackBlock) {
-      continue;
-    }
-    uint32_t Freq = 0;
-    for (uint32_t j = i; j < EffectiveCount; ++j) {
-      if (Targets[j] == Cand) {
-        ++Freq;
-      }
-    }
-    if (Freq > BestGuestCount) {
-      BestGuestCount = Freq;
-      BestGuestTarget = Cand;
-    }
-  }
-  if (BestGuestCount >= 2) {
-    const auto GuestPlan = BuildDirectPlan(BestGuestTarget);
-    if (GuestPlan.Valid && (!BestPlan.Valid || GuestPlan.Cost < BestPlan.Cost)) {
-      BestPlan = GuestPlan;
-    }
-  }
-
-  if (BestPlan.Valid) {
-    if (BestPlan.DefaultTarget != Op->FallbackBlock) {
-      lsr(EmitSize, TMP1, IdxReg, Shift);
+    PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
+    return;
+  case SwitchJumpDirectPlan::Kind::BitPeel4:
+    // General 4-case bit-peeling: after proving Idx < 4, cbz catches 0, tbz #1 catches 1 among {1,2,3},
+    // tbz #0 catches 2 among {2,3}, and slot 3 falls straight through with zero indirect `br`.
+    lsr(EmitSize, TMP1, IdxReg, 2);
+    cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+    cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Plan.BranchTarget0));
+    tbz_OrRestart(IdxReg, 1, JumpTarget(Plan.BranchTarget1));
+    tbz_OrRestart(IdxReg, 0, JumpTarget(Plan.BranchTarget2));
+    PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
+    return;
+  case SwitchJumpDirectPlan::Kind::DirectGroups: {
+    const bool HasBoundsCheck = Plan.FallthroughTarget != Op->FallbackBlock;
+    if (HasBoundsCheck) {
+      lsr(EmitSize, TMP1, IdxReg, Plan.Shift);
       cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
     }
-    for (uint32_t g = 0; g < BestPlan.NumGroups; ++g) {
-      const auto& Group = BestPlan.Groups[g];
-      if (Group.Shift == 0) {
+    for (uint32_t g = 0; g < Plan.NumGroups; ++g) {
+      const auto& Group = Plan.Groups[g];
+      if (HasBoundsCheck && Plan.Shift >= 2 && Group.Shift == Plan.Shift - 1 && Group.Index == 0) {
+        tbz_OrRestart(IdxReg, Plan.Shift - 1, JumpTarget(Group.Target));
+      } else if (HasBoundsCheck && Plan.Shift >= 2 && Group.Shift == Plan.Shift - 1 && Group.Index == (Plan.Pow2 >> 1)) {
+        tbnz_OrRestart(IdxReg, Plan.Shift - 1, JumpTarget(Group.Target));
+      } else if (Group.Shift == 0) {
         if (Group.Index == 0) {
           cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Group.Target));
         } else {
@@ -949,12 +903,14 @@ DEF_OP(SwitchJump) {
         cbz_OrRestart(EmitSize, TMP1, JumpTarget(Group.Target));
       }
     }
-    PendingTargetLabel = JumpTarget(BestPlan.DefaultTarget);
+    PendingTargetLabel = JumpTarget(Plan.FallthroughTarget);
     return;
+  }
+  case SwitchJumpDirectPlan::Kind::TrampolineTable: break;
   }
 
   // Flag-preserving bounds guard: any index >= Pow2 branches to FallbackBlock.
-  lsr(EmitSize, TMP1, IdxReg, Shift);
+  lsr(EmitSize, TMP1, IdxReg, Plan.Shift);
   cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
 
   // PC-relative branch trampoline table of Pow2 single-instruction 4-byte `b` entries.
@@ -969,8 +925,8 @@ DEF_OP(SwitchJump) {
   br(TMP1);
 
   BindOrRestart(&TableLabel);
-  for (uint32_t i = 0; i < Pow2; ++i) {
-    auto* const SlotLabel = i < EffectiveCount ? JumpTarget(Targets[i]) : FallbackLabel;
+  for (uint32_t i = 0; i < Plan.Pow2; ++i) {
+    auto* const SlotLabel = i < Plan.EffectiveCount ? JumpTarget(Targets[i]) : FallbackLabel;
     b_OrRestart(SlotLabel);
   }
 }
@@ -1000,49 +956,274 @@ bool Arm64JITCore::HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const {
     }
   }
 
-  uint32_t DefinedDynGPR = 0;
-  uint32_t DefinedDynFPR = 0;
-
-  auto It = IR->at(IR->WrapNode(Node));
-  const auto End = IR->end();
-  if (It != End) {
-    ++It;
+  // Pinned FPRs occupy the tail of GeneralFPRegisters and remain live across blocks/ops.
+  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+    const auto* BlockOp = BlockHeader->C<IR::IROp_CodeBlock>();
+    if (BlockOp->NumPinnedFPRs != 0 || BlockOp->PinnedFPRSlots != 0) {
+      return true;
+    }
   }
 
-  for (; It != End; ++It) {
-    auto [AfterNode, AfterOp] = It();
-    if (AfterOp->Op == IR::OP_GUESTOPCODE || AfterOp->Op == IR::OP_INLINECONSTANT || AfterOp->Op == IR::OP_INLINEENTRYPOINTOFFSET) {
-      continue;
-    }
-
-    const int NumArgs = IR::GetRAArgs(AfterOp->Op);
-    for (int s = 0; s < NumArgs; ++s) {
-      const auto Arg = AfterOp->Args[s];
-      if (!Arg.IsImmediate()) {
+  auto ScanRange = [&](IR::OrderedNodeWrapper CurWrap, uint32_t DefinedDynGPR, uint32_t DefinedDynFPR) -> bool {
+    for (; !CurWrap.IsInvalid();) {
+      IR::Ref CurNode = IR->GetNode(CurWrap);
+      CurWrap = CurNode->Header.Next;
+      const auto* CurOp = IR->GetOp<IR::IROp_Header>(CurNode);
+      const auto OpCode = CurOp->Op;
+      if (OpCode == IR::OP_ENDBLOCK) {
+        break;
+      }
+      if (OpCode == IR::OP_GUESTOPCODE || OpCode == IR::OP_INLINECONSTANT || OpCode == IR::OP_INLINEENTRYPOINTOFFSET ||
+          OpCode == IR::OP_INVALIDATEFLAGS) {
         continue;
       }
-      const IR::PhysicalRegister Reg(Arg);
-      const auto Class = Reg.AsRegClass();
-      if (Class == IR::RegClass::GPR) {
-        const uint32_t Bit = 1U << Reg.Reg;
-        if ((NonPreservedGPRMask & Bit) != 0 && (DefinedDynGPR & Bit) == 0) {
+
+      auto CheckArgUse = [&](IR::OrderedNodeWrapper Arg) -> bool {
+        if (!Arg.IsImmediate()) {
+          return false;
+        }
+        const IR::PhysicalRegister Reg(Arg);
+        const auto Class = Reg.AsRegClass();
+        if (Class == IR::RegClass::GPR) {
+          const uint32_t Bit = 1U << Reg.Reg;
+          return (NonPreservedGPRMask & Bit) != 0 && (DefinedDynGPR & Bit) == 0;
+        }
+        if (Class == IR::RegClass::FPR) {
+          const uint32_t Bit = 1U << Reg.Reg;
+          return (DefinedDynFPR & Bit) == 0;
+        }
+        return false;
+      };
+
+      auto MarkArgDef = [&](IR::OrderedNodeWrapper Arg) {
+        if (!Arg.IsImmediate()) {
+          return;
+        }
+        const IR::PhysicalRegister Reg(Arg);
+        const auto Class = Reg.AsRegClass();
+        if (Class == IR::RegClass::GPR) {
+          DefinedDynGPR |= (1U << Reg.Reg);
+        } else if (Class == IR::RegClass::FPR) {
+          DefinedDynFPR |= (1U << Reg.Reg);
+        }
+      };
+
+      switch (OpCode) {
+      case IR::OP_LOADCONTEXTPAIR: {
+        const auto* Op = CurOp->C<IR::IROp_LoadContextPair>();
+        MarkArgDef(Op->OutValue1);
+        MarkArgDef(Op->OutValue2);
+        continue;
+      }
+      case IR::OP_FILLREGISTERPAIR: {
+        const auto* Op = CurOp->C<IR::IROp_FillRegisterPair>();
+        MarkArgDef(Op->OutValue1);
+        MarkArgDef(Op->OutValue2);
+        continue;
+      }
+      case IR::OP_LOADMEMPAIR: {
+        const auto* Op = CurOp->C<IR::IROp_LoadMemPair>();
+        if (CheckArgUse(Op->Addr)) {
           return true;
         }
-      } else if (Class == IR::RegClass::FPR) {
-        const uint32_t Bit = 1U << Reg.Reg;
-        if ((DefinedDynFPR & Bit) == 0) {
+        MarkArgDef(Op->OutValue1);
+        MarkArgDef(Op->OutValue2);
+        continue;
+      }
+      case IR::OP_POP: {
+        const auto* Op = CurOp->C<IR::IROp_Pop>();
+        if (CheckArgUse(Op->InoutAddr)) {
+          return true;
+        }
+        MarkArgDef(Op->OutValue);
+        continue;
+      }
+      case IR::OP_POPTWO: {
+        const auto* Op = CurOp->C<IR::IROp_PopTwo>();
+        if (CheckArgUse(Op->InoutAddr)) {
+          return true;
+        }
+        MarkArgDef(Op->OutValue1);
+        MarkArgDef(Op->OutValue2);
+        continue;
+      }
+      case IR::OP_PUSHTWO: {
+        const auto* Op = CurOp->C<IR::IROp_PushTwo>();
+        if (CheckArgUse(Op->Value1) || CheckArgUse(Op->Value2) || CheckArgUse(Op->Addr)) {
+          return true;
+        }
+        continue;
+      }
+      case IR::OP_MEMCPY: {
+        const auto* Op = CurOp->C<IR::IROp_MemCpy>();
+        if (CheckArgUse(Op->Dest) || CheckArgUse(Op->Src) || CheckArgUse(Op->Length) || CheckArgUse(Op->Direction)) {
+          return true;
+        }
+        MarkArgDef(Op->OutDstAddress);
+        MarkArgDef(Op->OutSrcAddress);
+        continue;
+      }
+      case IR::OP_REPSCAS: {
+        const auto* Op = CurOp->C<IR::IROp_RepScas>();
+        if (CheckArgUse(Op->Value) || CheckArgUse(Op->InoutAddr) || CheckArgUse(Op->InoutLength) || CheckArgUse(Op->Direction)) {
+          return true;
+        }
+        MarkArgDef(Op->OutLastMem);
+        continue;
+      }
+      case IR::OP_REPCMPS: {
+        const auto* Op = CurOp->C<IR::IROp_RepCmps>();
+        if (CheckArgUse(Op->InoutDstAddr) || CheckArgUse(Op->InoutSrcAddr) || CheckArgUse(Op->InoutLength) || CheckArgUse(Op->Direction)) {
+          return true;
+        }
+        MarkArgDef(Op->OutLastSrc);
+        MarkArgDef(Op->OutLastDst);
+        continue;
+      }
+      case IR::OP_VLOADVECTORMASKEDPAIR: {
+        const auto* Op = CurOp->C<IR::IROp_VLoadVectorMaskedPair>();
+        if (CheckArgUse(Op->Mask1) || CheckArgUse(Op->Mask2) || CheckArgUse(Op->Addr)) {
+          return true;
+        }
+        MarkArgDef(Op->OutValue1);
+        MarkArgDef(Op->OutValue2);
+        continue;
+      }
+      case IR::OP_VLOADVECTORGATHERMASKEDPAIR: {
+        const auto* Op = CurOp->C<IR::IROp_VLoadVectorGatherMaskedPair>();
+        if (CheckArgUse(Op->Incoming1) || CheckArgUse(Op->Incoming2) || CheckArgUse(Op->Mask1) || CheckArgUse(Op->Mask2) ||
+            CheckArgUse(Op->AddrBase) || CheckArgUse(Op->VectorIndexLow) || CheckArgUse(Op->VectorIndexHigh)) {
+          return true;
+        }
+        MarkArgDef(Op->OutValue1);
+        MarkArgDef(Op->OutValue2);
+        continue;
+      }
+      case IR::OP_VSTRINGEQUALANY: {
+        const auto* Op = CurOp->C<IR::IROp_VStringEqualAny>();
+        if (CheckArgUse(Op->Src1) || CheckArgUse(Op->Src2) || CheckArgUse(Op->Inv1)) {
+          return true;
+        }
+        MarkArgDef(Op->OutMatches);
+        MarkArgDef(Op->OutTemp);
+        continue;
+      }
+      case IR::OP_VSTRINGRANGES: {
+        const auto* Op = CurOp->C<IR::IROp_VStringRanges>();
+        if (CheckArgUse(Op->Src1) || CheckArgUse(Op->Src2) || CheckArgUse(Op->Inv1)) {
+          return true;
+        }
+        MarkArgDef(Op->OutMatches);
+        MarkArgDef(Op->OutTemp);
+        continue;
+      }
+      case IR::OP_F64SINCOS: {
+        const auto* Op = CurOp->C<IR::IROp_F64SINCOS>();
+        if (CheckArgUse(Op->Src)) {
+          return true;
+        }
+        MarkArgDef(Op->OutSin);
+        MarkArgDef(Op->OutCos);
+        continue;
+      }
+      case IR::OP_F80SINCOS: {
+        const auto* Op = CurOp->C<IR::IROp_F80SINCOS>();
+        if (CheckArgUse(Op->X80Src)) {
+          return true;
+        }
+        MarkArgDef(Op->OutSin);
+        MarkArgDef(Op->OutCos);
+        continue;
+      }
+      case IR::OP_XGETBV: {
+        const auto* Op = CurOp->C<IR::IROp_XGetBV>();
+        if (CheckArgUse(Op->Function)) {
+          return true;
+        }
+        MarkArgDef(Op->OutEAX);
+        MarkArgDef(Op->OutEDX);
+        continue;
+      }
+      case IR::OP_DIV: {
+        const auto* Op = CurOp->C<IR::IROp_Div>();
+        if (CheckArgUse(Op->Lower) || CheckArgUse(Op->Upper) || CheckArgUse(Op->Divisor)) {
+          return true;
+        }
+        MarkArgDef(Op->OutQuotient);
+        MarkArgDef(Op->OutRemainder);
+        continue;
+      }
+      case IR::OP_UDIV: {
+        const auto* Op = CurOp->C<IR::IROp_UDiv>();
+        if (CheckArgUse(Op->Lower) || CheckArgUse(Op->Upper) || CheckArgUse(Op->Divisor)) {
+          return true;
+        }
+        MarkArgDef(Op->OutQuotient);
+        MarkArgDef(Op->OutRemainder);
+        continue;
+      }
+      case IR::OP_CASPAIR: {
+        const auto* Op = CurOp->C<IR::IROp_CASPair>();
+        if (CheckArgUse(Op->ExpectedLo) || CheckArgUse(Op->ExpectedHi) || CheckArgUse(Op->DesiredLo) || CheckArgUse(Op->DesiredHi) ||
+            CheckArgUse(Op->Addr)) {
+          return true;
+        }
+        MarkArgDef(Op->OutLo);
+        MarkArgDef(Op->OutHi);
+        continue;
+      }
+      default: break;
+      }
+
+      const int NumArgs = IR::GetRAArgs(OpCode);
+      for (int s = 0; s < NumArgs; ++s) {
+        if (CheckArgUse(CurOp->Args[s])) {
           return true;
         }
       }
-    }
 
-    if (IR::GetHasDest(AfterOp->Op)) {
-      const IR::PhysicalRegister Dst(AfterNode);
-      const auto Class = Dst.AsRegClass();
-      if (Class == IR::RegClass::GPR) {
-        DefinedDynGPR |= (1U << Dst.Reg);
-      } else if (Class == IR::RegClass::FPR) {
-        DefinedDynFPR |= (1U << Dst.Reg);
+      if (IR::GetHasDest(OpCode)) {
+        const IR::PhysicalRegister Dst(CurNode);
+        const auto Class = Dst.AsRegClass();
+        if (Class == IR::RegClass::GPR) {
+          DefinedDynGPR |= (1U << Dst.Reg);
+        } else if (Class == IR::RegClass::FPR) {
+          DefinedDynFPR |= (1U << Dst.Reg);
+        }
+      }
+    }
+    return false;
+  };
+
+  // Node writes its own output register(s) after the call returns, so they need not be preserved.
+  uint32_t InitialDynGPR = 0;
+  const auto* SelfOp = IR->GetOp<IR::IROp_Header>(Node);
+  if (SelfOp->Op == IR::OP_XGETBV) {
+    const auto* XGetBVOp = SelfOp->C<IR::IROp_XGetBV>();
+    for (const auto OutArg : {XGetBVOp->OutEAX, XGetBVOp->OutEDX}) {
+      if (OutArg.IsImmediate()) {
+        const IR::PhysicalRegister Reg(OutArg);
+        if (Reg.AsRegClass() == IR::RegClass::GPR) {
+          InitialDynGPR |= (1U << Reg.Reg);
+        }
+      }
+    }
+  } else if (IR::GetHasDest(SelfOp->Op)) {
+    const IR::PhysicalRegister Dst(Node);
+    if (Dst.AsRegClass() == IR::RegClass::GPR) {
+      InitialDynGPR |= (1U << Dst.Reg);
+    }
+  }
+
+  if (ScanRange(Node->Header.Next, InitialDynGPR, 0)) {
+    return true;
+  }
+
+  if (HasMultipleBlocks) {
+    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+      const auto* BlockOp = BlockHeader->C<IR::IROp_CodeBlock>();
+      if (ScanRange(BlockOp->Begin, 0, 0)) {
+        return true;
       }
     }
   }
@@ -1264,8 +1445,27 @@ DEF_OP(CPUID) {
 DEF_OP(XGetBV) {
   auto Op = IROp->C<IR::IROp_XGetBV>();
 
-  PushDynamicRegs(TMP4);
-  SpillStaticRegs(TMP4);
+  // CPUIDEmu::RunXCRFunction is a pure integer getter that never executes FP/SIMD or touches FPCR.
+  // Skip PushDynamicRegs/PopDynamicRegs when no caller-saved dynamic registers are live across
+  // the call, and spill only caller-saved static GPRs (preserving NZCV and caller-saved static FPRs).
+  const bool NeedPushDynamicRegs = HasLiveCallerSavedDynamicRegsAfter(Node);
+  if (NeedPushDynamicRegs) {
+    PushDynamicRegs(TMP4);
+  }
+#ifdef ARCHITECTURE_arm64ec
+  // On ARM64EC without APFLG, REG_PF (r9) is caller-saved while REG_AF (r24) is callee-saved,
+  // and SpillStaticRegs/FillStaticRegs require spilling PF and AF together with NZCV.
+  const bool NeedSavePFAF = !CTX->HostFeatures.SupportsAPFLG;
+  const uint32_t GPRMask = CALLER_GPR_MASK | (NeedSavePFAF ? ((1U << REG_PF.Idx()) | (1U << REG_AF.Idx())) : 0U);
+#else
+  const uint32_t GPRMask = CALLER_GPR_MASK;
+#endif
+  SpillStaticRegs(TMP4, {
+                          .GPRSpillMask = GPRMask,
+                          .FPRs = true,
+                          .NZCV = true,
+                          .FPCR = false,
+                        });
 
   mov(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r1, GetReg(Op->Function));
 
@@ -1283,12 +1483,18 @@ DEF_OP(XGetBV) {
     mov(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::r0);
   }
 
-  FillStaticRegs();
-  InvalidateBlockAFPEnsured();
+  FillStaticRegs({
+    .GPRFillMask = GPRMask,
+    .FPRs = true,
+    .NZCV = true,
+    .FPCR = false,
+  });
 
-  PopDynamicRegs();
+  if (NeedPushDynamicRegs) {
+    PopDynamicRegs();
+  }
 
-  // Results are in x0, need to split into i32 parts
+  // Results are in TMP1 (x0 when TMP_ABIARGS is true), need to split into i32 parts.
   mov(ARMEmitter::Size::i32Bit, GetReg(Op->OutEAX), TMP1);
   ubfx(ARMEmitter::Size::i64Bit, GetReg(Op->OutEDX), TMP1, 32, 32);
 }

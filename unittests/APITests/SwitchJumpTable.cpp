@@ -985,7 +985,8 @@ TEST_CASE("SwitchJumpTable - 32-bit guest mode (direct pointer table and PIC cal
     CHECK(Decoded->SwitchTables.at(Env.CodeAddr(JmpOff)).IndexSize == FEXCore::IR::OpSize::i32Bit);
 
 #ifdef VIXL_DISASSEMBLER
-    CHECK(Env.HasDisasm("uxtw #2"));
+    CHECK(Env.HasDisasm("lsr w0, w4, #2"));
+    CHECK_FALSE(Env.HasDisasm("br x0"));
 #endif
 
 #ifdef VIXL_SIMULATOR
@@ -993,6 +994,50 @@ TEST_CASE("SwitchJumpTable - 32-bit guest mode (direct pointer table and PIC cal
       CHECK(Env.RunGuest(0x000, /*EAX=*/i).RAX == 0x400 + i * 7);
     }
     CHECK(Env.RunGuest(0x000, /*EAX=*/4).RAX == 0x99);
+#endif
+  }
+
+  SECTION("32-bit 5-case direct pointer table uses uxtw #2 trampoline") {
+    Env.ResetCodeCache();
+    constexpr size_t NumCases5 = 5;
+    constexpr size_t DefaultOff5 = 0x260;
+    for (size_t i = 0; i < NumCases5; ++i) {
+      std::vector<uint8_t> CaseCode {0xB8};
+      EmitU32(CaseCode, static_cast<uint32_t>(0x500 + i * 11));
+      CaseCode.push_back(0xC3);
+      Env.WriteCodeVec(CaseBaseOff + i * CaseStride, CaseCode);
+      const uint32_t Target32 = static_cast<uint32_t>(Env.CodeAddr(CaseBaseOff + i * CaseStride));
+      std::memcpy(Env.TableBuf + TableOff + i * 4, &Target32, 4);
+    }
+    Env.WriteCode(DefaultOff5, {0xB8, 0x99, 0x00, 0x00, 0x00, 0xC3});
+
+    std::vector<uint8_t> Switch;
+    Switch.insert(Switch.end(), {0x83, 0xF8, 0x04}); // cmp eax, 4
+    Switch.insert(Switch.end(), {0x0F, 0x87});
+    const size_t JaDisp = Switch.size();
+    EmitI32(Switch, 0);
+    const size_t AfterJa = Switch.size();
+    const size_t JmpOff = Switch.size();
+    Switch.insert(Switch.end(), {0xFF, 0x24, 0x85});
+    EmitU32(Switch, static_cast<uint32_t>(Env.TableAddr(TableOff)));
+
+    Env.WriteCodeVec(0x000, Switch);
+    EmitRel32At(Env.CodeBuf, JaDisp, AfterJa, DefaultOff5);
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    REQUIRE(Decoded->SwitchTables.contains(Env.CodeAddr(JmpOff)));
+    CHECK(Decoded->SwitchTables.at(Env.CodeAddr(JmpOff)).IndexSize == FEXCore::IR::OpSize::i32Bit);
+
+#ifdef VIXL_DISASSEMBLER
+    CHECK(Env.HasDisasm("uxtw #2"));
+#endif
+
+#ifdef VIXL_SIMULATOR
+    for (uint64_t i = 0; i < NumCases5; ++i) {
+      CHECK(Env.RunGuest(0x000, /*EAX=*/i).RAX == 0x500 + i * 11);
+    }
+    CHECK(Env.RunGuest(0x000, /*EAX=*/5).RAX == 0x99);
 #endif
   }
 

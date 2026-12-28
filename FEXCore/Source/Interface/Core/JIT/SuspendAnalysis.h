@@ -323,12 +323,14 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
         } else {
           AllBlocksLeafEligible = false;
         }
+      } else if (ExitFnOp->Hint == IR::BranchHint::Serialize) {
+        // Exits JIT cleanly via DispatcherSerialize, which checks suspend before re-entering JIT.
       } else {
         // BranchHint::CheckTF or unknown hint.
         AllBlocksLeafEligible = false;
       }
-    } else if (ExitOp->Op == IR::OP_SYSCALL || ExitOp->Op == IR::OP_BREAK || ExitOp->Op == IR::OP_CALLBACKRETURN) {
-      // Exits JIT cleanly (syscall/exception/callback return).
+    } else if (ExitOp->Op == IR::OP_SYSCALL || ExitOp->Op == IR::OP_BREAK || ExitOp->Op == IR::OP_CALLBACKRETURN || ExitOp->Op == IR::OP_CPUID) {
+      // Exits JIT cleanly (syscall/exception/callback/CPUID handler).
     } else {
       AllBlocksLeafEligible = false;
     }
