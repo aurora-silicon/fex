@@ -329,30 +329,57 @@ TEST_CASE("AdvSIMD Gather Codegen - paired 256-bit single mask check, 128-bit QP
     auto Res = Env.Compile(Code);
     const auto Insns = InstructionsUntilExit(Res.CompiledCode, Env.CodeRIP());
     size_t TbzCount = 0;
-    for (uint32_t W : Insns) {
+    const uint32_t* TbzPtr = nullptr;
+    uint32_t TbzWord = 0;
+    for (const uint32_t& W : Insns) {
       if ((W & 0x7F000000U) == 0x36000000U) {
         ++TbzCount;
+        TbzPtr = &W;
+        TbzWord = W;
       }
     }
     INFO("Case=" << C.Name);
-    CHECK(TbzCount == 1);
+    REQUIRE(TbzCount == 1);
 
-    // Scan the entire compiled block (inline + out-of-line cold stub):
+    // Scan only emitted instructions (inline block + out-of-line gather cold stub reached by the TBZ),
+    // excluding JITCodeHeader, trailing symbol literals, JITCodeTail, and JITRIPEntries (whose ASLR
+    // 64-bit addresses can spuriously match ARM64 instruction encodings like 64-bit EOR-immediate):
     // - Both 32-bit and 64-bit paired gathers must emit exactly 1 UZP2 total (reused across both halves).
     // - 64-bit paired gathers (2 lanes/half) must emit 0 64-bit EOR-immediate instructions
     //   (no per-half CheckHalfAllOnes branch overhead in the cold stub).
-    const auto* FullWords = reinterpret_cast<const uint32_t*>(Res.CompiledCode.BlockBegin);
-    const size_t FullCount = Res.CompiledCode.Size / sizeof(uint32_t);
+    const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(Res.CompiledCode.BlockBegin);
+    const auto* TailEnd = reinterpret_cast<const uint32_t*>(Res.CompiledCode.BlockBegin + Header->OffsetToBlockTail);
+    const int32_t TbzImm14 = static_cast<int32_t>(((TbzWord >> 5) & 0x3FFFU) << 18) >> 18;
+    const uint32_t* ColdStart = TbzPtr + TbzImm14;
+    REQUIRE(ColdStart >= Insns.data() + Insns.size());
+    REQUIRE(ColdStart < TailEnd);
+
     size_t Uzp2Count = 0;
     size_t EorImm64Count = 0;
-    for (size_t i = 0; i < FullCount; ++i) {
-      const uint32_t W = FullWords[i];
+    auto InspectInsn = [&](uint32_t W) {
       if ((W & 0xFF20FC00U) == 0x4E005800U) {
         ++Uzp2Count;
       } else if ((W & 0xFF800000U) == 0xD2000000U) {
         ++EorImm64Count;
       }
+    };
+    for (uint32_t W : Insns) {
+      InspectInsn(W);
     }
+    bool FoundColdResume = false;
+    for (const uint32_t* P = ColdStart; P < TailEnd; ++P) {
+      const uint32_t W = *P;
+      if ((W & 0xFC000000U) == 0x14000000U) {
+        const int32_t Imm26 = static_cast<int32_t>((W & 0x03FFFFFFU) << 6) >> 6;
+        const uint32_t* Target = P + Imm26;
+        if (Target >= Insns.data() && Target < Insns.data() + Insns.size()) {
+          FoundColdResume = true;
+          break;
+        }
+      }
+      InspectInsn(W);
+    }
+    REQUIRE(FoundColdResume);
     CHECK(Uzp2Count == 1);
     if (C.W) {
       CHECK(EorImm64Count == 0);
