@@ -112,6 +112,10 @@ DEF_OP(ExitFunction) {
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
     if (!CompilingCheckTF && Op->Hint != IR::BranchHint::CheckTF && NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
+      // Baking a compile-time RtlIsEcCode(NewRIP) exit into this block assumes NewRIP stays
+      // native ARM64EC code. Record NewRIP's page so freeing/unmapping/replacing that native
+      // region with x86 code invalidates this caller block instead of executing x86 bytes as ARM64.
+      CodeData.ExtraCodePages.push_back(NewRIP & FEXCore::Utils::FEX_PAGE_MASK);
       auto LeafKind = (CTX->SyscallHandler && !CTX->CodeCache.IsGeneratingCache) ? CTX->SyscallHandler->ClassifyArm64ECFastLeaf(NewRIP) :
                                                                                      FEXCore::HLE::Arm64ECFastLeafKind::None;
       if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
