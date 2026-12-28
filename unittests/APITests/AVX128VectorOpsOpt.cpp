@@ -170,6 +170,10 @@ struct OptEnv {
     HostFeatures.IsInstCountCI = UseDisasm;
     HostFeatures.SupportsAFP = false;
     HostFeatures.SupportsSHA3 = WithSHA3;
+    if (UseDisasm) {
+      HostFeatures.SupportsAES = true;
+      HostFeatures.SupportsPMULL_128Bit = true;
+    }
     HostFeatures.ProcessFeatures.SupportsAVX = true;
     HostFeatures.ProcessFeatures.SupportsSVE128 = false;
     HostFeatures.ProcessFeatures.SupportsSVE256 = false;
@@ -421,6 +425,94 @@ void EmitVPMaddWD(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S
 }
 void EmitVCmpPS(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2, uint8_t Imm) {
   EmitVex3(Out, 1, 0, Y256 ? 1 : 0, 0, S1, 0xC2, Dst, S2, Imm);
+}
+void EmitVPackSSDW(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 1, 0, Y256 ? 1 : 0, 1, S1, 0x6B, Dst, S2);
+}
+void EmitVPackSSWB(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 1, 0, Y256 ? 1 : 0, 1, S1, 0x63, Dst, S2);
+}
+void EmitVPackUSWB(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 1, 0, Y256 ? 1 : 0, 1, S1, 0x67, Dst, S2);
+}
+void EmitVPackUSDW(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 2, 0, Y256 ? 1 : 0, 1, S1, 0x2B, Dst, S2);
+}
+void EmitVPMulUDQ(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 1, 0, Y256 ? 1 : 0, 1, S1, 0xF4, Dst, S2);
+}
+void EmitVPMulDQ(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 2, 0, Y256 ? 1 : 0, 1, S1, 0x28, Dst, S2);
+}
+void EmitVPBroadcastD(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t Src) {
+  EmitVex3(Out, 2, 0, Y256 ? 1 : 0, 1, 0, 0x58, Dst, Src);
+}
+void EmitVPerm2I128(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t S1, uint8_t S2, uint8_t Imm) {
+  EmitVex3(Out, 3, 0, 1, 1, S1, 0x46, Dst, S2, Imm);
+}
+void EmitVex3MemRAX(fextl::vector<uint8_t>& Out, uint8_t Map, uint8_t W, uint8_t L, uint8_t PP, uint8_t Vvvv, uint8_t Op, uint8_t Reg) {
+  Out.push_back(0xC4);
+  Out.push_back(static_cast<uint8_t>(0xE0U | (Map & 0x1FU)));
+  Out.push_back(static_cast<uint8_t>(((W & 1U) << 7) | (((~Vvvv) & 0xFU) << 3) | ((L & 1U) << 2) | (PP & 3U)));
+  Out.push_back(Op);
+  Out.push_back(static_cast<uint8_t>((Reg & 7U) << 3)); // Mod=00, Rm=000 ([rax])
+}
+void EmitVMaskMovPSLoadRAX(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t Mask) {
+  EmitVex3MemRAX(Out, 2, 0, Y256 ? 1 : 0, 1, Mask, 0x2C, Dst);
+}
+void EmitVMaskMovPSStoreRAX(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Mask, uint8_t Src) {
+  EmitVex3MemRAX(Out, 2, 0, Y256 ? 1 : 0, 1, Mask, 0x2E, Src);
+}
+void EmitVPMaskMovDLoadRAX(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t Mask) {
+  EmitVex3MemRAX(Out, 2, 0, Y256 ? 1 : 0, 1, Mask, 0x8C, Dst);
+}
+void EmitVPMaskMovDStoreRAX(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Mask, uint8_t Src) {
+  EmitVex3MemRAX(Out, 2, 0, Y256 ? 1 : 0, 1, Mask, 0x8E, Src);
+}
+void EmitVAESEnc(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 2, 0, Y256 ? 1 : 0, 1, S1, 0xDC, Dst, S2);
+}
+void EmitVAESEncLast(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 2, 0, Y256 ? 1 : 0, 1, S1, 0xDD, Dst, S2);
+}
+void EmitVAESDec(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 2, 0, Y256 ? 1 : 0, 1, S1, 0xDE, Dst, S2);
+}
+void EmitVAESDecLast(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2) {
+  EmitVex3(Out, 2, 0, Y256 ? 1 : 0, 1, S1, 0xDF, Dst, S2);
+}
+void EmitVAESImc(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src) {
+  EmitVex3(Out, 2, 0, 0, 1, 0, 0xDB, Dst, Src);
+}
+void EmitVAESKeyGenAssist(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src, uint8_t Rcon) {
+  EmitVex3(Out, 3, 0, 0, 1, 0, 0xDF, Dst, Src, Rcon);
+}
+void EmitVPShufD(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t Src, uint8_t Imm) {
+  EmitVex3(Out, 1, 0, Y256 ? 1 : 0, 1, 0, 0x70, Dst, Src, Imm);
+}
+void EmitVPCLMulQDQ(fextl::vector<uint8_t>& Out, bool Y256, uint8_t Dst, uint8_t S1, uint8_t S2, uint8_t Imm) {
+  EmitVex3(Out, 3, 0, Y256 ? 1 : 0, 1, S1, 0x44, Dst, S2, Imm);
+}
+void EmitVZeroUpper(fextl::vector<uint8_t>& Out) {
+  Out.push_back(0xC5);
+  Out.push_back(0xF8);
+  Out.push_back(0x77);
+}
+void EmitMovECXImm32(fextl::vector<uint8_t>& Out, uint32_t Imm) {
+  Out.push_back(0xB9);
+  for (int i = 0; i < 4; ++i) {
+    Out.push_back(static_cast<uint8_t>((Imm >> (i * 8)) & 0xFFU));
+  }
+}
+void EmitDecECX(fextl::vector<uint8_t>& Out) {
+  Out.push_back(0xFF);
+  Out.push_back(0xC9);
+}
+void EmitJnzRel8(fextl::vector<uint8_t>& Out, size_t TargetOffset) {
+  Out.push_back(0x75);
+  const intptr_t Rel = static_cast<intptr_t>(TargetOffset) - static_cast<intptr_t>(Out.size() + 1);
+  REQUIRE((Rel >= -128 && Rel <= 127));
+  Out.push_back(static_cast<uint8_t>(static_cast<int8_t>(Rel)));
 }
 
 size_t CountMnemonic(const fextl::vector<fextl::string>& Lines, std::string_view Prefix) {
@@ -1083,6 +1175,792 @@ TEST_CASE("AVXHighPromotion TraceZeroOut preserves non-zero high halves across m
 
   CHECK(Out.YMM[7] == ExpectedYmm7);
   CHECK(Stored == ExpectedYmm7);
+}
+
+TEST_CASE("AVX128 R5: VPACKSS/VPACKUS, VPMULL, VPERM2, VMASKMOV, VAES, PCLMUL, and VectorImm64 execution", "[AVX128VectorOpsOpt]") {
+  OptEnv Env;
+
+  // 1. VPACKSS / VPACKUS fast paths (canonical masks, zero Src2, both zero).
+  {
+    MachineState In {};
+    In.YMM[1] = PackU32({0x00007FFFU, 0xFFFF8000U, 0x00012345U, 0xFFFE0000U, 0x00000010U, 0xFFFFFFF0U, 0x7FFFFFFFU, 0x80000000U});
+    In.YMM[2] = PackU32({0x00007FFFU, 0xFFFF8001U, 0x00012345U, 0xFFFE0001U, 0x00000010U, 0xFFFFFFF1U, 0x7FFFFFFFU, 0x80000001U});
+
+    // VPACKSSDW (x, 0) 256-bit
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPXor(Code, true, 3, 3, 3);
+      EmitVPackSSDW(Code, true, 0, 1, 3);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      const Vec32 Expected = PackU16({0x7FFF, 0x8000, 0x7FFF, 0x8000, 0, 0, 0, 0, 0x0010, 0xFFF0, 0x7FFF, 0x8000, 0, 0, 0, 0});
+      CHECK(Out.YMM[0] == Expected);
+    }
+
+    // VPACKSSDW (canonical_mask, canonical_mask) 256-bit -> uzp1
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPCmpEqD(Code, true, 3, 1, 2); // lanes 0,2,4,6 == -1; 1,3,5,7 == 0
+      EmitVPCmpEqD(Code, true, 4, 2, 2); // all -1
+      EmitVPackSSDW(Code, true, 0, 3, 4);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      const Vec32 Expected =
+        PackU16({0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF});
+      CHECK(Out.YMM[0] == Expected);
+    }
+
+    // VPACKUSWB (x, -1) and (x, 0) 256-bit -> sqxtun
+    {
+      MachineState PackIn {};
+      PackIn.YMM[1] = PackU16({0, 1, 255, 256, 0x7FFF, 0x8000, 0xFFFF, 42, 10, 200, 300, 0x8001, 0xFFFE, 0, 127, 128});
+      fextl::vector<uint8_t> Code;
+      EmitVPCmpEqD(Code, true, 3, 3, 3); // all -1 (saturates to 0 under VPACKUSWB)
+      EmitVPackUSWB(Code, true, 0, 1, 3);
+      EmitVPXor(Code, true, 4, 4, 4);
+      EmitVPackSSWB(Code, true, 2, 1, 4);
+      EmitVPackUSDW(Code, true, 5, 1, 3);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, PackIn);
+      const Vec32 Expected = {0,  1,   255, 255, 255, 0, 0,   42,  0, 0, 0, 0, 0, 0, 0, 0,
+                              10, 200, 255, 0,   0,   0, 127, 128, 0, 0, 0, 0, 0, 0, 0, 0};
+      CHECK(Out.YMM[0] == Expected);
+      CHECK(Out.YMM[2] ==
+            Vec32 {0, 1, 127, 127, 127, 128, 255, 42, 0, 0, 0, 0, 0, 0, 0, 0, 10, 127, 127, 128, 254, 0, 127, 127, 0, 0, 0, 0, 0, 0, 0, 0});
+      // In PackIn.YMM[1] as i32: {0x00010000, 0x010000FF, 0x80007FFF, 0x002AFFFF, 0x00C8000A, 0x8001012C, 0x0000FFFE, 0x0080007F}
+      // Positive > 0xFFFF -> 0xFFFF, negative (bit 31 set) -> 0, <= 0xFFFF -> value; Src2 = all -1 -> 0.
+      CHECK(Out.YMM[5] == PackU16({0xFFFF, 0xFFFF, 0, 0xFFFF, 0, 0, 0, 0, 0xFFFF, 0, 0xFFFE, 0xFFFF, 0, 0, 0, 0}));
+    }
+  }
+
+  // 2. VPMULL 256-bit same-halves & broadcast-32 fast paths.
+  {
+    MachineState In {};
+    In.YMM[1] = PackU32({3, 99, 7, 88, 11, 77, 13, 66});
+    In.YMM[2] = PackU32({0xFFFFFFFDU, 55, 5, 44, 0x11111111U, 22, 0x22222222U, 33});
+
+    // Both operands same-halves -> single 128-bit PMULL duplicated across halves.
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVInsertI128(Code, 1, 1, 1, 1);
+      EmitVInsertI128(Code, 2, 2, 2, 1);
+      EmitVPMulUDQ(Code, true, 0, 1, 2);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      const uint64_t P0 = static_cast<uint64_t>(3U) * static_cast<uint64_t>(0xFFFFFFFDU);
+      const uint64_t P1 = static_cast<uint64_t>(7U) * static_cast<uint64_t>(5U);
+      CHECK(Out.YMM[0] == PackU64(P0, P1, P0, P1));
+    }
+
+    // Broadcast-32 Src2 -> skips UZP1 on Src2 (unsigned & signed).
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPBroadcastD(Code, true, 3, 2); // broadcast 0xFFFFFFFD (-3)
+      EmitVPMulUDQ(Code, true, 0, 1, 3);
+      EmitVPMulDQ(Code, true, 4, 1, 3);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      const uint64_t K = 0xFFFFFFFDU;
+      CHECK(Out.YMM[0] == PackU64(3ULL * K, 7ULL * K, 11ULL * K, 13ULL * K));
+      CHECK(Out.YMM[4] == PackU64(static_cast<uint64_t>(3LL * -3LL), static_cast<uint64_t>(7LL * -3LL), static_cast<uint64_t>(11LL * -3LL),
+                                  static_cast<uint64_t>(13LL * -3LL)));
+    }
+  }
+
+  // 3. VPERM2 same-halves canonicalization & known-zero elision.
+  {
+    MachineState In {};
+    In.YMM[1] = PackU64(0x1111, 0x2222, 0x3333, 0x4444);
+    In.YMM[2] = PackU64(0x5555, 0x6666, 0x7777, 0x8888);
+
+    fextl::vector<uint8_t> Code;
+    EmitVInsertI128(Code, 1, 1, 1, 1);   // ymm1 = [L1, L1]
+    EmitVPerm2I128(Code, 0, 1, 2, 0x31); // low = ymm1.hi (= L1), high = ymm2.hi
+    EmitVPerm2I128(Code, 1, 1, 2, 0x00); // self no-op since ymm1.lo == ymm1.hi
+    EmitVPXor(Code, true, 3, 3, 3);
+    EmitVPerm2I128(Code, 3, 1, 2, 0x88); // zero-select into already-zero ymm3
+    EmitRet(Code);
+    const auto Out = Env.ExecuteX86(Code, In);
+    CHECK(Out.YMM[0] == PackU64(0x1111, 0x2222, 0x7777, 0x8888));
+    CHECK(Out.YMM[1] == PackU64(0x1111, 0x2222, 0x1111, 0x2222));
+    CHECK(Out.YMM[3] == PackU64(0, 0, 0, 0));
+  }
+
+  // 4. VMASKMOV / VPMASKMOV all-ones, half-all-ones/half-zero, and mixed dynamic halves.
+  {
+    const uint64_t BufAddr = Env.StackPtr() + 64;
+    const Vec32 SrcMem = PackU32({10, 20, 30, 40, 50, 60, 70, 80});
+    const Vec32 Sentinel = PackU32({0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8});
+
+    // 256-bit all-ones load & store
+    std::memcpy(reinterpret_cast<void*>(BufAddr), SrcMem.data(), 32);
+    MachineState In {};
+    In.RAX = BufAddr;
+    In.YMM[5] = PackU32({1, 2, 3, 4, 5, 6, 7, 8});
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPCmpEqD(Code, true, 3, 3, 3);
+      EmitVMaskMovPSLoadRAX(Code, true, 0, 3);
+      EmitVPMaskMovDStoreRAX(Code, true, 3, 5);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      CHECK(Out.YMM[0] == SrcMem);
+      Vec32 Stored {};
+      std::memcpy(Stored.data(), reinterpret_cast<const void*>(BufAddr), 32);
+      CHECK(Stored == In.YMM[5]);
+    }
+
+    // 256-bit low all-ones, high zero (load zeros high; store leaves high memory untouched)
+    std::memcpy(reinterpret_cast<void*>(BufAddr), Sentinel.data(), 32);
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPCmpEqD(Code, false, 3, 3, 3); // 128-bit -> low all-ones, high zero
+      EmitVPMaskMovDLoadRAX(Code, true, 0, 3);
+      EmitVMaskMovPSStoreRAX(Code, true, 3, 5);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      CHECK(Out.YMM[0] == PackU32({0xA1, 0xA2, 0xA3, 0xA4, 0, 0, 0, 0}));
+      Vec32 Stored {};
+      std::memcpy(Stored.data(), reinterpret_cast<const void*>(BufAddr), 32);
+      CHECK(Stored == PackU32({1, 2, 3, 4, 0xA5, 0xA6, 0xA7, 0xA8}));
+    }
+
+    // 256-bit low zero, high all-ones (load zeros low; store leaves low memory untouched)
+    std::memcpy(reinterpret_cast<void*>(BufAddr), Sentinel.data(), 32);
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPXor(Code, false, 4, 4, 4);
+      EmitVPCmpEqD(Code, false, 3, 3, 3);
+      EmitVInsertI128(Code, 3, 4, 3, 1); // low zero, high all-ones
+      EmitVMaskMovPSLoadRAX(Code, true, 0, 3);
+      EmitVPMaskMovDStoreRAX(Code, true, 3, 5);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      CHECK(Out.YMM[0] == PackU32({0, 0, 0, 0, 0xA5, 0xA6, 0xA7, 0xA8}));
+      Vec32 Stored {};
+      std::memcpy(Stored.data(), reinterpret_cast<const void*>(BufAddr), 32);
+      CHECK(Stored == PackU32({0xA1, 0xA2, 0xA3, 0xA4, 5, 6, 7, 8}));
+    }
+
+    // 256-bit mixed: low all-ones, high dynamic partial mask
+    std::memcpy(reinterpret_cast<void*>(BufAddr), Sentinel.data(), 32);
+    In.YMM[6] = PackU32({0x80000000U, 0, 0x80000000U, 0, 0x80000000U, 0, 0, 0x80000000U});
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPCmpEqD(Code, false, 3, 3, 3);
+      EmitVPerm2I128(Code, 3, 3, 6, 0x30); // low = all-ones (ymm3.lo), high = dynamic (ymm6.hi)
+      EmitVPMaskMovDLoadRAX(Code, true, 0, 3);
+      EmitVPMaskMovDStoreRAX(Code, true, 3, 5);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      CHECK(Out.YMM[0] == PackU32({0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0, 0, 0xA8}));
+      Vec32 Stored {};
+      std::memcpy(Stored.data(), reinterpret_cast<const void*>(BufAddr), 32);
+      CHECK(Stored == PackU32({1, 2, 3, 4, 5, 0xA6, 0xA7, 8}));
+    }
+  }
+
+  // 5. VAES 256-bit ping-pong fusion, vinserti128-broadcast key fusion, vaesimc(0), vaeskeygenassist(0).
+  if (Env.Impl()->HostFeatures.SupportsAES) {
+    MachineState In {};
+    In.YMM[0] = PackU64(0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL, 0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL);
+    In.YMM[4] = PackU64(0x0F1E2D3C4B5A6978ULL, 0x8796A5B4C3D2E1F0ULL, 0xAA55AA55AA55AA55ULL, 0x55AA55AA55AA55AAULL);
+    In.YMM[5] = PackU64(0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, 0xDEADBEEFCAFEBABEULL, 0x0102030405060708ULL);
+    In.YMM[6] = PackU64(0xCAFEBABEDEADBEEFULL, 0x13579BDF2468ACE0ULL, 0xF0E1D2C3B4A59687ULL, 0x78695A4B3C2D1E0FULL);
+    In.YMM[7] = PackU64(0x2468ACE013579BDFULL, 0x0011223344556677ULL, 0x8899AABBCCDDEEFFULL, 0x3141592653589793ULL);
+
+    // Compare 256-bit ping-pong VAESEnc chain against in-place VAESEnc chain (identical semantics).
+    fextl::vector<uint8_t> PingPongEnc;
+    EmitVPXor(PingPongEnc, true, 1, 0, 4);
+    EmitVAESEnc(PingPongEnc, true, 0, 1, 5);
+    EmitVAESEnc(PingPongEnc, true, 1, 0, 6);
+    EmitVAESEncLast(PingPongEnc, true, 0, 1, 7);
+    EmitRet(PingPongEnc);
+
+    fextl::vector<uint8_t> InPlaceEnc;
+    EmitVPXor(InPlaceEnc, true, 0, 0, 4);
+    EmitVAESEnc(InPlaceEnc, true, 0, 0, 5);
+    EmitVAESEnc(InPlaceEnc, true, 0, 0, 6);
+    EmitVAESEncLast(InPlaceEnc, true, 0, 0, 7);
+    EmitRet(InPlaceEnc);
+
+    const auto OutPP = Env.ExecuteX86(PingPongEnc, In);
+    const auto OutIP = Env.ExecuteX86(InPlaceEnc, In);
+    CHECK(OutPP.YMM[0] == OutIP.YMM[0]);
+
+    // Compare 256-bit ping-pong VAESDec chain against in-place VAESDec chain.
+    fextl::vector<uint8_t> PingPongDec;
+    EmitVPXor(PingPongDec, true, 1, 0, 4);
+    EmitVAESDec(PingPongDec, true, 0, 1, 5);
+    EmitVAESDec(PingPongDec, true, 1, 0, 6);
+    EmitVAESDecLast(PingPongDec, true, 0, 1, 7);
+    EmitRet(PingPongDec);
+
+    fextl::vector<uint8_t> InPlaceDec;
+    EmitVPXor(InPlaceDec, true, 0, 0, 4);
+    EmitVAESDec(InPlaceDec, true, 0, 0, 5);
+    EmitVAESDec(InPlaceDec, true, 0, 0, 6);
+    EmitVAESDecLast(InPlaceDec, true, 0, 0, 7);
+    EmitRet(InPlaceDec);
+
+    CHECK(Env.ExecuteX86(PingPongDec, In).YMM[0] == Env.ExecuteX86(InPlaceDec, In).YMM[0]);
+
+    // 256-bit vinserti128 broadcast-key chain:
+    // (a) identical state & keys -> high half must match low half identically.
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVInsertI128(Code, 0, 0, 0, 1);
+      EmitVInsertI128(Code, 4, 4, 4, 1);
+      EmitVInsertI128(Code, 5, 5, 5, 1);
+      EmitVInsertI128(Code, 6, 6, 6, 1);
+      EmitVPXor(Code, true, 0, 0, 4);
+      EmitVAESEnc(Code, true, 0, 0, 5);
+      EmitVAESEncLast(Code, true, 0, 0, 6);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      CHECK(std::memcmp(Out.YMM[0].data(), Out.YMM[0].data() + 16, 16) == 0);
+    }
+
+    // (b) distinct state halves with vinserti128 broadcast keys, plus clobbering xmm5 low half
+    // after vinserti128 ymm5 to verify CanRefreshPullableArg never pulls a stale overwritten FPR.
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVInsertI128(Code, 4, 4, 4, 1);
+      EmitVInsertI128(Code, 5, 5, 5, 1);
+      EmitVPXor(Code, false, 5, 5, 7); // 128-bit VEX vpxor overwrites xmm5.lo and zeros ymm5.hi
+      EmitVPXor(Code, true, 0, 0, 4);
+      EmitVAESEnc(Code, true, 0, 0, 5);
+      EmitVAESEncLast(Code, true, 0, 0, 6);
+      EmitRet(Code);
+      // Compare against explicit non-broadcast reference (where ymm4 = [k4.lo, k4.lo] and ymm5 = [k5.lo^k7.lo, 0]).
+      MachineState RefIn = In;
+      std::memcpy(RefIn.YMM[4].data() + 16, RefIn.YMM[4].data(), 16);
+      for (size_t i = 0; i < 16; ++i) {
+        RefIn.YMM[5][i] ^= RefIn.YMM[7][i];
+        RefIn.YMM[5][16 + i] = 0;
+      }
+      fextl::vector<uint8_t> RefCode;
+      EmitVPXor(RefCode, true, 0, 0, 4);
+      EmitVAESEnc(RefCode, true, 0, 0, 5);
+      EmitVAESEncLast(RefCode, true, 0, 0, 6);
+      EmitRet(RefCode);
+      CHECK(Env.ExecuteX86(Code, In).YMM[0] == Env.ExecuteX86(RefCode, RefIn).YMM[0]);
+    }
+    {
+      // Same test using legacy SSE `pxor xmm5, xmm7` (66 0F EF EF) so ymm5.hi keeps the old xmm5
+      // while xmm5.lo is overwritten before vaesenc.
+      fextl::vector<uint8_t> Code;
+      EmitVInsertI128(Code, 4, 4, 4, 1);
+      EmitVInsertI128(Code, 5, 5, 5, 1);
+      Code.insert(Code.end(), {0x66, 0x0F, 0xEF, 0xEF}); // pxor xmm5, xmm7 (preserves ymm5[255:128])
+      EmitVPXor(Code, true, 0, 0, 4);
+      EmitVAESEnc(Code, true, 0, 0, 5);
+      EmitVAESEncLast(Code, true, 0, 0, 6);
+      EmitRet(Code);
+
+      MachineState RefIn = In;
+      std::memcpy(RefIn.YMM[4].data() + 16, RefIn.YMM[4].data(), 16);
+      std::memcpy(RefIn.YMM[5].data() + 16, RefIn.YMM[5].data(), 16);
+      for (size_t i = 0; i < 16; ++i) {
+        RefIn.YMM[5][i] ^= RefIn.YMM[7][i];
+      }
+      fextl::vector<uint8_t> RefCode;
+      EmitVPXor(RefCode, true, 0, 0, 4);
+      EmitVAESEnc(RefCode, true, 0, 0, 5);
+      EmitVAESEncLast(RefCode, true, 0, 0, 6);
+      EmitRet(RefCode);
+      CHECK(Env.ExecuteX86(Code, In).YMM[0] == Env.ExecuteX86(RefCode, RefIn).YMM[0]);
+    }
+
+    // VAESImc(0) and VAESKeyGenAssist(0, RCON)
+    {
+      fextl::vector<uint8_t> Code;
+      EmitVPXor(Code, false, 1, 1, 1);
+      EmitVAESImc(Code, 0, 1);
+      EmitVAESKeyGenAssist(Code, 2, 1, 0x00);
+      EmitVAESKeyGenAssist(Code, 3, 1, 0x1B);
+      EmitVAESKeyGenAssist(Code, 4, 1, 0xFF);
+      EmitRet(Code);
+      const auto Out = Env.ExecuteX86(Code, In);
+      CHECK(Out.YMM[0] == PackU64(0, 0, 0, 0));
+      CHECK(Out.YMM[2] == PackU32({0x63636363U, 0x63636363U, 0x63636363U, 0x63636363U, 0, 0, 0, 0}));
+      CHECK(Out.YMM[3] == PackU32({0x63636363U, 0x63636363U ^ 0x1BU, 0x63636363U, 0x63636363U ^ 0x1BU, 0, 0, 0, 0}));
+      CHECK(Out.YMM[4] == PackU32({0x63636363U, 0x63636363U ^ 0xFFU, 0x63636363U, 0x63636363U ^ 0xFFU, 0, 0, 0, 0}));
+    }
+  }
+
+  // 6. PCLMUL128 pshufd 0x4e opposite-lane bypass and 256-bit VPCLMULQDQ same-halves.
+  if (Env.Impl()->HostFeatures.SupportsPMULL_128Bit) {
+    MachineState In {};
+    In.YMM[1] = PackU64(0x123456789ABCDEF1ULL, 0x0FEDCBA987654321ULL, 0xAAAABBBBCCCCDDDDULL, 0x1111222233334444ULL);
+    In.YMM[3] = PackU64(0xDEADBEEFCAFEBABEULL, 0x13579BDF2468ACE1ULL, 0x5555666677778888ULL, 0x9999AAAABBBBCCCCULL);
+
+    fextl::vector<uint8_t> ShufPclmul;
+    EmitVPShufD(ShufPclmul, false, 2, 1, 0x4E);
+    EmitVPCLMulQDQ(ShufPclmul, false, 0, 3, 2, 0x01); // high64(ymm3) * low64(pshufd(ymm1, 0x4e)) == high64(ymm3) * high64(ymm1)
+    EmitVPCLMulQDQ(ShufPclmul, false, 4, 3, 2, 0x10); // low64(ymm3) * high64(pshufd(ymm1, 0x4e)) == low64(ymm3) * low64(ymm1)
+    EmitRet(ShufPclmul);
+
+    fextl::vector<uint8_t> DirectPclmul;
+    EmitVPCLMulQDQ(DirectPclmul, false, 0, 3, 1, 0x11);
+    EmitVPCLMulQDQ(DirectPclmul, false, 4, 3, 1, 0x00);
+    EmitRet(DirectPclmul);
+
+    const auto OutShuf = Env.ExecuteX86(ShufPclmul, In);
+    const auto OutDir = Env.ExecuteX86(DirectPclmul, In);
+    CHECK(OutShuf.YMM[0] == OutDir.YMM[0]);
+    CHECK(OutShuf.YMM[4] == OutDir.YMM[4]);
+
+    // pshufd 0x4B lowers via OP_VTBL1 (high 64-bit lane == original low 64-bit lane).
+    fextl::vector<uint8_t> TblPclmul;
+    EmitVPShufD(TblPclmul, false, 2, 1, 0x4B);
+    EmitVPCLMulQDQ(TblPclmul, false, 4, 3, 2, 0x10);
+    EmitRet(TblPclmul);
+    CHECK(Env.ExecuteX86(TblPclmul, In).YMM[4] == OutDir.YMM[4]);
+
+    // 256-bit same-halves VPCLMULQDQ
+    fextl::vector<uint8_t> SameHalfPclmul;
+    EmitVInsertI128(SameHalfPclmul, 1, 1, 1, 1);
+    EmitVInsertI128(SameHalfPclmul, 3, 3, 3, 1);
+    EmitVPCLMulQDQ(SameHalfPclmul, true, 0, 3, 1, 0x00);
+    EmitRet(SameHalfPclmul);
+    const auto OutSame = Env.ExecuteX86(SameHalfPclmul, In);
+    CHECK(std::memcmp(OutSame.YMM[0].data(), OutDir.YMM[4].data(), 16) == 0);
+    CHECK(std::memcmp(OutSame.YMM[0].data() + 16, OutDir.YMM[4].data(), 16) == 0);
+  }
+
+  // 7. VectorImm 64-bit pure-SIMD byte-shifted synthesis across all shifts + cross-byte fallback.
+  {
+    const std::array<std::pair<uint8_t, uint8_t>, 10> Cases = {{
+      {0x5A, 0},
+      {0x5A, 8},
+      {0x5A, 16},
+      {0x5A, 24},
+      {0x5A, 32},
+      {0x5A, 40},
+      {0x5A, 48},
+      {0x80, 56},
+      {0x01, 52}, // single-byte non-multiple-of-8 shift -> 0x0010000000000000
+      {0x03, 7},  // spans byte boundary -> 0x180 fallback
+    }};
+    for (const auto [Imm, Shift] : Cases) {
+      const uint64_t ExpectedVal = static_cast<uint64_t>(Imm) << Shift;
+      const auto Out = Env.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          Env.StoreXmm(Emit, 0, Emit->_VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, Imm, Shift));
+        },
+        MachineState {});
+      CHECK(Out.YMM[0] == PackU64(ExpectedVal, ExpectedVal, 0, 0));
+    }
+  }
+}
+
+TEST_CASE("AVX128 R5: Disassembly checks for packing, broadcast VPMULL, VMASKMOV, VAES high ping-pong, PCLMUL, and VectorImm64", "[AVX128Ve"
+                                                                                                                                 "ctorOpsOp"
+                                                                                                                                 "t]") {
+  OptEnv Env(/*EnableDisasm=*/true);
+
+  // 1. VPACKSS canonical mask -> uzp1; (x, 0) -> single sqxtn; VPACKUS (x, -1) -> single sqxtun.
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPCmpEqD(Code, true, 3, 1, 2);
+    EmitVPCmpEqD(Code, true, 4, 2, 2);
+    EmitVPackSSDW(Code, true, 0, 3, 4);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "sqxtn ") == 0);
+    CHECK(CountMnemonic(Lines, "sqxtn2 ") == 0);
+    CHECK(CountMnemonic(Lines, "uzp1 ") >= 2);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPXor(Code, true, 3, 3, 3);
+    EmitVPackSSDW(Code, true, 0, 1, 3);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "sqxtn ") == 2);
+    CHECK(CountMnemonic(Lines, "sqxtn2 ") == 0);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPCmpEqD(Code, true, 3, 3, 3);
+    EmitVPackUSWB(Code, true, 0, 1, 3);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "sqxtun ") == 2);
+    CHECK(CountMnemonic(Lines, "sqxtun2 ") == 0);
+  }
+
+  // 2. VPMULL 256-bit broadcast-32 skips UZP1 on broadcast operand; both same-halves computes once.
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPBroadcastD(Code, true, 3, 2);
+    EmitVPMulUDQ(Code, true, 0, 1, 3);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "uzp1 ") == 1);
+    CHECK(CountMnemonic(Lines, "umull ") == 1);
+    CHECK(CountMnemonic(Lines, "umull2 ") == 1);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVInsertI128(Code, 1, 1, 1, 1);
+    EmitVInsertI128(Code, 2, 2, 2, 1);
+    EmitVPMulUDQ(Code, true, 0, 1, 2);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "umull ") == 1);
+    CHECK(CountMnemonic(Lines, "umull2 ") == 0);
+  }
+
+  // 3. VMASKMOV all-ones 256-bit lowers to direct ldp/stp with zero smaxv/tbz branches.
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPCmpEqD(Code, true, 3, 3, 3);
+    EmitVMaskMovPSLoadRAX(Code, true, 0, 3);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "smaxv ") == 0);
+    CHECK(CountMnemonic(Lines, "tbz ") == 0);
+    CHECK(CountMnemonic(Lines, "ldp ") >= 1);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPCmpEqD(Code, true, 3, 3, 3);
+    EmitVPMaskMovDStoreRAX(Code, true, 3, 5);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "smaxv ") == 0);
+    CHECK(CountMnemonic(Lines, "tbz ") == 0);
+    CHECK(CountMnemonic(Lines, "stp ") >= 1);
+  }
+
+  // 4. 256-bit VAES ping-pong chain fuses whitening + intermediate round keys on BOTH low & high halves.
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPXor(Code, true, 1, 0, 4);
+    EmitVAESEnc(Code, true, 0, 1, 5);
+    EmitVAESEnc(Code, true, 1, 0, 6);
+    EmitVAESEnc(Code, true, 0, 1, 7);
+    EmitVAESEncLast(Code, true, 1, 0, 3);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "aese ") == 8);
+    CHECK(CountMnemonic(Lines, "aesmc ") == 6);
+    // Only the final live ymm0 (round 3) & ymm1 (round 4) key XORs remain across 5 x86 ops (4 vs 10 unfused).
+    CHECK(CountMnemonic(Lines, "eor ") == 4);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVInsertI128(Code, 4, 4, 4, 1);
+    EmitVInsertI128(Code, 5, 5, 5, 1);
+    EmitVPXor(Code, true, 0, 0, 4);
+    EmitVAESEnc(Code, true, 0, 0, 5);
+    EmitVAESEncLast(Code, true, 0, 0, 6);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "aese ") == 4);
+    CHECK(CountMnemonic(Lines, "eor ") == 2);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVInsertI128(Code, 0, 0, 0, 1);
+    EmitVInsertI128(Code, 4, 4, 4, 1);
+    EmitVInsertI128(Code, 5, 5, 5, 1);
+    EmitVInsertI128(Code, 6, 6, 6, 1);
+    EmitVPXor(Code, true, 0, 0, 4);
+    EmitVAESEnc(Code, true, 0, 0, 5);
+    EmitVAESEncLast(Code, true, 0, 0, 6);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "aese ") == 2);
+    CHECK(CountMnemonic(Lines, "eor ") == 1);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPXor(Code, false, 1, 1, 1);
+    EmitVAESImc(Code, 0, 1);
+    EmitVAESKeyGenAssist(Code, 2, 1, 0x1B);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "aesimc ") == 0);
+    CHECK(CountMnemonic(Lines, "aese ") == 0);
+    CHECK(CountMnemonic(Lines, "tbl ") == 0);
+  }
+
+  // 5. PCLMUL pshufd 0x4e / 0x4b opposite-lane bypass + 256-bit VPCLMULQDQ same-halves.
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPShufD(Code, false, 2, 1, 0x4E);
+    EmitVPCLMulQDQ(Code, false, 0, 3, 2, 0x01);
+    EmitVPCLMulQDQ(Code, false, 4, 3, 2, 0x10);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    // Only vpshufd's own live result emits ext; both vpclmulqdq bypass directly via pmull2/pmull.
+    CHECK(CountMnemonic(Lines, "ext ") == 1);
+    CHECK(CountMnemonic(Lines, "pmull2 ") == 1);
+    CHECK(CountMnemonic(Lines, "pmull ") == 1);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVPShufD(Code, false, 2, 1, 0x4B);
+    EmitVPCLMulQDQ(Code, false, 4, 3, 2, 0x10);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "ext ") == 0);
+    CHECK(CountMnemonic(Lines, "pmull ") == 1);
+  }
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVInsertI128(Code, 1, 1, 1, 1);
+    EmitVInsertI128(Code, 3, 3, 3, 1);
+    EmitVPCLMulQDQ(Code, true, 0, 3, 1, 0x00);
+    EmitRet(Code);
+    const auto Lines = Env.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "pmull ") == 1);
+  }
+
+  // 6. VectorImm 64-bit byte-shifted synthesis uses pure SIMD movi + ushr/shl (zero GPR dup).
+  {
+    const auto Lines = Env.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+      Env.StoreXmm(Emit, 0, Emit->_VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, 0x5A, 16));
+      Env.StoreXmm(Emit, 1, Emit->_VectorImm(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, 0x5A, 48));
+    });
+    CHECK(CountMnemonic(Lines, "dup ") == 0);
+    CHECK(CountMnemonic(Lines, "ushr ") == 1);
+    CHECK(CountMnemonic(Lines, "shl ") == 1);
+  }
+}
+
+TEST_CASE("AVXHighPromotion R5: partial-overlap loop handoffs, successor pin ordering, acyclic-to-loop handoff, and narrowing zero-fold",
+          "[AVX128VectorOpsOpt]") {
+  OptEnv ExecEnv;
+  OptEnv DisasmEnv(/*EnableDisasm=*/true);
+
+  auto CountAvxHighMemOps = [](const fextl::vector<fextl::string>& Lines, std::string_view Op) {
+    size_t Count = 0;
+    for (const auto& Line : Lines) {
+      if (Line.find("udf #0x420f") != fextl::string::npos) {
+        break;
+      }
+      if (Line.starts_with(Op) && Line.find("x28") != fextl::string::npos) {
+        ++Count;
+      }
+    }
+    return Count;
+  };
+
+  // 1. Partial-overlap 2-loop handoff: Loop1 pins {0, 1, 2, 3} -> Loop2 pins {0, 1, 4, 5}.
+  // Shared prefix {0, 1} stays pinned across the transition; only {2, 3} spill and only {4, 5} load.
+  {
+    fextl::vector<uint8_t> Code;
+    EmitMovECXImm32(Code, 4);
+    const size_t Loop1 = Code.size();
+    EmitVPAddD(Code, true, 0, 0, 1);
+    EmitVPAddD(Code, true, 1, 1, 2);
+    EmitVPAddD(Code, true, 2, 2, 3);
+    EmitVPAddD(Code, true, 3, 3, 0);
+    EmitDecECX(Code);
+    EmitJnzRel8(Code, Loop1);
+
+    EmitMovECXImm32(Code, 4);
+    const size_t Loop2 = Code.size();
+    EmitVPAddD(Code, true, 0, 0, 4);
+    EmitVPAddD(Code, true, 1, 1, 5);
+    EmitVPAddD(Code, true, 4, 4, 0);
+    EmitVPAddD(Code, true, 5, 5, 1);
+    EmitDecECX(Code);
+    EmitJnzRel8(Code, Loop2);
+    EmitRet(Code);
+
+    MachineState In {};
+    for (uint32_t r = 0; r < 6; ++r) {
+      In.YMM[r] = PackU32({r + 1, r + 2, r + 3, r + 4, r + 101, r + 102, r + 103, r + 104});
+    }
+    const auto Out = ExecEnv.ExecuteX86(Code, In);
+
+    auto Ref = In.YMM;
+    auto AddU32 = [](Vec32& D, const Vec32& A, const Vec32& B) {
+      for (size_t i = 0; i < 8; ++i) {
+        WriteElem<uint32_t>(D, i, ReadElem<uint32_t>(A, i) + ReadElem<uint32_t>(B, i));
+      }
+    };
+    for (int i = 0; i < 4; ++i) {
+      AddU32(Ref[0], Ref[0], Ref[1]);
+      AddU32(Ref[1], Ref[1], Ref[2]);
+      AddU32(Ref[2], Ref[2], Ref[3]);
+      AddU32(Ref[3], Ref[3], Ref[0]);
+    }
+    for (int i = 0; i < 4; ++i) {
+      AddU32(Ref[0], Ref[0], Ref[4]);
+      AddU32(Ref[1], Ref[1], Ref[5]);
+      AddU32(Ref[4], Ref[4], Ref[0]);
+      AddU32(Ref[5], Ref[5], Ref[1]);
+    }
+    for (uint32_t r = 0; r < 6; ++r) {
+      CHECK(Out.YMM[r] == Ref[r]);
+    }
+
+    // Total avx_high loads across entire function: 4 on entry to Loop1 + 2 on handoff to Loop2 = 6 (vs 8 without handoff).
+    // Total avx_high stores across entire function: 2 on handoff + 4 on exit from Loop2 = 6 (vs 8 without handoff).
+    const auto Lines = DisasmEnv.CompileX86Disasm(Code);
+    const size_t HighLoads = CountAvxHighMemOps(Lines, "ldr q") + 2 * CountAvxHighMemOps(Lines, "ldp q");
+    const size_t HighStores = CountAvxHighMemOps(Lines, "str q") + 2 * CountAvxHighMemOps(Lines, "stp q");
+    CHECK(HighLoads <= 6);
+    CHECK(HighStores <= 6);
+  }
+
+  // 2. Non-prefix overlap via OrderPinsForUnpromotedSuccs: Loop1 {0, 2, 5} -> Loop2 {2, 5, 7}.
+  // OrderPinsForUnpromotedSuccs places {2, 5} first in Loop1 so Loop2 aligns to {2, 5, 7} and
+  // keeps both ymm2.hi and ymm5.hi pinned across the handoff (4 loads + 4 stores total instead of 6 + 6).
+  {
+    fextl::vector<uint8_t> Code;
+    EmitMovECXImm32(Code, 4);
+    const size_t Loop1 = Code.size();
+    EmitVPAddD(Code, true, 0, 0, 2);
+    EmitVPAddD(Code, true, 2, 2, 5);
+    EmitVPAddD(Code, true, 5, 5, 0);
+    EmitDecECX(Code);
+    EmitJnzRel8(Code, Loop1);
+
+    EmitMovECXImm32(Code, 4);
+    const size_t Loop2 = Code.size();
+    EmitVPAddD(Code, true, 2, 2, 7);
+    EmitVPAddD(Code, true, 5, 5, 2);
+    EmitVPAddD(Code, true, 7, 7, 5);
+    EmitDecECX(Code);
+    EmitJnzRel8(Code, Loop2);
+    EmitRet(Code);
+
+    MachineState In {};
+    for (uint32_t r : {0U, 2U, 5U, 7U}) {
+      In.YMM[r] = PackU32({r + 10, r + 20, r + 30, r + 40, r + 201, r + 202, r + 203, r + 204});
+    }
+    const auto Out = ExecEnv.ExecuteX86(Code, In);
+
+    auto Ref = In.YMM;
+    auto AddU32 = [](Vec32& D, const Vec32& A, const Vec32& B) {
+      for (size_t i = 0; i < 8; ++i) {
+        WriteElem<uint32_t>(D, i, ReadElem<uint32_t>(A, i) + ReadElem<uint32_t>(B, i));
+      }
+    };
+    for (int i = 0; i < 4; ++i) {
+      AddU32(Ref[0], Ref[0], Ref[2]);
+      AddU32(Ref[2], Ref[2], Ref[5]);
+      AddU32(Ref[5], Ref[5], Ref[0]);
+    }
+    for (int i = 0; i < 4; ++i) {
+      AddU32(Ref[2], Ref[2], Ref[7]);
+      AddU32(Ref[5], Ref[5], Ref[2]);
+      AddU32(Ref[7], Ref[7], Ref[5]);
+    }
+    for (uint32_t r : {0U, 2U, 5U, 7U}) {
+      CHECK(Out.YMM[r] == Ref[r]);
+    }
+
+    const auto Lines = DisasmEnv.CompileX86Disasm(Code);
+    const size_t HighLoads = CountAvxHighMemOps(Lines, "ldr q") + 2 * CountAvxHighMemOps(Lines, "ldp q");
+    const size_t HighStores = CountAvxHighMemOps(Lines, "str q") + 2 * CountAvxHighMemOps(Lines, "stp q");
+    CHECK(HighLoads <= 4);
+    CHECK(HighStores <= 4);
+  }
+
+  // 3. Acyclic setup -> promoted loop handoff via AlignPinsToPromotedSucc:
+  // 2-block acyclic setup touches {0, 2, 5} and exits into Loop {2, 5, 7}.
+  // AlignPinsToPromotedSucc aligns the acyclic region to {2, 5, 0} so {2, 5} stay pinned into the loop.
+  {
+    fextl::vector<uint8_t> Code;
+    // Block 0: touch {0, 2, 5}, conditional branch over a 1-instruction block into Block 2 (all touching {0, 2, 5})
+    EmitVPAddD(Code, true, 0, 0, 2);
+    EmitVPAddD(Code, true, 2, 2, 5);
+    EmitVPAddD(Code, true, 5, 5, 0);
+    // test eax, eax; jnz +5 (skip nop block when eax != 0; with eax == 0 falls through)
+    Code.push_back(0x85);
+    Code.push_back(0xC0);
+    const size_t JnzIdx = Code.size();
+    Code.push_back(0x75);
+    Code.push_back(0x00); // patched below
+    EmitVPAddD(Code, true, 0, 0, 5);
+    Code[JnzIdx + 1] = static_cast<uint8_t>(Code.size() - (JnzIdx + 2));
+    EmitVPAddD(Code, true, 2, 2, 0);
+    EmitVPAddD(Code, true, 5, 5, 2);
+
+    EmitMovECXImm32(Code, 4);
+    const size_t Loop = Code.size();
+    EmitVPAddD(Code, true, 2, 2, 7);
+    EmitVPAddD(Code, true, 5, 5, 2);
+    EmitVPAddD(Code, true, 7, 7, 5);
+    EmitDecECX(Code);
+    EmitJnzRel8(Code, Loop);
+    EmitRet(Code);
+
+    MachineState In {};
+    In.RAX = 0;
+    for (uint32_t r : {0U, 2U, 5U, 7U}) {
+      In.YMM[r] = PackU32({r + 1, r + 3, r + 5, r + 7, r + 301, r + 303, r + 305, r + 307});
+    }
+    const auto Out = ExecEnv.ExecuteX86(Code, In);
+
+    auto Ref = In.YMM;
+    auto AddU32 = [](Vec32& D, const Vec32& A, const Vec32& B) {
+      for (size_t i = 0; i < 8; ++i) {
+        WriteElem<uint32_t>(D, i, ReadElem<uint32_t>(A, i) + ReadElem<uint32_t>(B, i));
+      }
+    };
+    AddU32(Ref[0], Ref[0], Ref[2]);
+    AddU32(Ref[2], Ref[2], Ref[5]);
+    AddU32(Ref[5], Ref[5], Ref[0]);
+    AddU32(Ref[0], Ref[0], Ref[5]);
+    AddU32(Ref[2], Ref[2], Ref[0]);
+    AddU32(Ref[5], Ref[5], Ref[2]);
+    for (int i = 0; i < 4; ++i) {
+      AddU32(Ref[2], Ref[2], Ref[7]);
+      AddU32(Ref[5], Ref[5], Ref[2]);
+      AddU32(Ref[7], Ref[7], Ref[5]);
+    }
+    for (uint32_t r : {0U, 2U, 5U, 7U}) {
+      CHECK(Out.YMM[r] == Ref[r]);
+    }
+
+    const auto Lines = DisasmEnv.CompileX86Disasm(Code);
+    const size_t HighLoads = CountAvxHighMemOps(Lines, "ldr q") + 2 * CountAvxHighMemOps(Lines, "ldp q");
+    const size_t HighStores = CountAvxHighMemOps(Lines, "str q") + 2 * CountAvxHighMemOps(Lines, "stp q");
+    CHECK(HighLoads <= 4);
+    CHECK(HighStores <= 4);
+  }
+
+  // 4. Cross-block TryFoldZeroVectorOp for OP_VSQXTNPAIR / OP_VSQXTUNPAIR when Src2's high half is
+  // proven zero across a CFG branch (vzeroupper + non-taken branch + vpackssdw).
+  {
+    fextl::vector<uint8_t> Code;
+    EmitVZeroUpper(Code);
+    EmitVInsertI128(Code, 1, 1, 3, 1); // ymm1.hi = xmm3 (non-zero!)
+    // test eax, eax; jnz +2 (not taken when eax == 0, splits into a 2-block CFG)
+    Code.push_back(0x85);
+    Code.push_back(0xC0);
+    Code.push_back(0x75);
+    Code.push_back(0x02);
+    // nop; nop
+    Code.push_back(0x90);
+    Code.push_back(0x90);
+    // Block 2: ymm2.hi is proven zero from vzeroupper across CFG!
+    EmitVPackSSDW(Code, true, 0, 1, 2);
+    EmitRet(Code);
+
+    MachineState In {};
+    In.RAX = 0;
+    In.YMM[1] = PackU32({100, 0xFFFF0000U, 40000, 0xFFF00000U, 0, 0, 0, 0});
+    In.YMM[2] = PackU32({5, 6, 7, 8, 9, 10, 11, 12});
+    In.YMM[3] = PackU32({123, 0xFFFFFF00U, 50000, 0x80000000U, 0, 0, 0, 0});
+    const auto Out = ExecEnv.ExecuteX86(Code, In);
+    // Low half: packssdw(ymm1.lo, ymm2.lo); High half: packssdw(ymm3.lo, 0) -> upper 4 words are 0.
+    const Vec32 Expected = PackU16({100, 0x8000, 0x7FFF, 0x8000, 5, 6, 7, 8, 123, 0xFF00, 0x7FFF, 0x8000, 0, 0, 0, 0});
+    CHECK(Out.YMM[0] == Expected);
+
+    // High half folds OP_VSQXTNPAIR(Lower, 0) -> OP_VSQXTN (sqxtn), leaving only 1 sqxtn2 (for low half).
+    const auto Lines = DisasmEnv.CompileX86Disasm(Code);
+    CHECK(CountMnemonic(Lines, "sqxtn2 ") == 1);
+  }
 }
 
 #endif
