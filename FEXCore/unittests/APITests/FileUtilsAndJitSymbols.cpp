@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sched.h>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -85,17 +86,31 @@ TEST_CASE("FileUtils - root is told apart from the user that a folder belongs to
   using FEXCore::FileUtils::IsRootInFolderOfUser;
   ScopedTempDir Root("owner");
   const fextl::string Mine {Root.Path.string()};
-  const auto IDs = "0 " + std::to_string(geteuid()) + " 1";
-  if (geteuid() == 0) {
+  const uid_t SelfUid = geteuid();
+  if (SelfUid == 0) {
     SKIP("needs a user other than root");
   }
+  const auto IDs = "0 " + std::to_string(SelfUid) + " 1";
   CHECK_FALSE(IsRootInFolderOfUser(Mine));
   CHECK_FALSE(IsRootInFolderOfUser("/proc/missing/missing/"));
 
-  // In a user namespace, this user can be root, and the real root is somebody else. /proc always belongs to that one, and so does the
-  // outermost folder with the temporary ones.
+  // Check whether any existing non-root ancestor of Mine belongs to a different user (e.g. /tmp on a normal host, unlike /build in a Nix
+  // sandbox where the top-level temporary directory is owned by the build user).
+  bool MineHasOtherOwnerAncestor = false;
+  for (fextl::string Path = Mine; !Path.empty();) {
+    struct stat Stat {};
+    if (stat(Path.c_str(), &Stat) == 0 && Stat.st_uid != SelfUid) {
+      MineHasOtherOwnerAncestor = true;
+      break;
+    }
+    const auto Separator = Path.rfind('/');
+    Path.resize(Separator == fextl::string::npos ? 0 : Separator);
+  }
+
+  // In a user namespace, this user can be root, and the real root is somebody else. /proc always belongs to that one, while /proc/self
+  // belongs to this user (uid 0 inside the namespace), giving a uid-0 directory under a foreign-owned ancestor regardless of $TMPDIR.
   std::filesystem::create_directory(Root.Path / "folder");
-  enum ChildResult { Good, NoNamespace, WrongForOther, WrongInOther, WrongForMine };
+  enum ChildResult { Good, NoNamespace, WrongForOther, WrongSelfOwner, WrongInOther, WrongForTempDir, WrongForMine };
   const pid_t Child = fork();
   REQUIRE(Child >= 0);
   if (Child == 0) {
@@ -109,8 +124,20 @@ TEST_CASE("FileUtils - root is told apart from the user that a folder belongs to
     if (!IsRootInFolderOfUser("/proc") || !IsRootInFolderOfUser("/proc/missing/missing/")) {
       _exit(WrongForOther);
     }
-    if (!IsRootInFolderOfUser(Mine) || !IsRootInFolderOfUser(Mine + "/missing/missing/")) {
+    struct stat ProcStat {};
+    struct stat SelfStat {};
+    if (stat("/proc", &ProcStat) != 0 || ProcStat.st_uid == 0 || stat("/proc/self", &SelfStat) != 0 || SelfStat.st_uid != 0) {
+      _exit(WrongSelfOwner);
+    }
+    if (!IsRootInFolderOfUser("/proc/self") || !IsRootInFolderOfUser("/proc/self/missing/missing/")) {
       _exit(WrongInOther);
+    }
+    if (MineHasOtherOwnerAncestor) {
+      if (!IsRootInFolderOfUser(Mine) || !IsRootInFolderOfUser(Mine + "/missing/missing/")) {
+        _exit(WrongForTempDir);
+      }
+    } else if (IsRootInFolderOfUser(Mine) || IsRootInFolderOfUser(Mine + "/missing/missing/")) {
+      _exit(WrongForTempDir);
     }
     if (chroot(Mine.c_str()) != 0) {
       _exit(NoNamespace);
