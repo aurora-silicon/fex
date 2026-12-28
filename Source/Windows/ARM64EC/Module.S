@@ -101,13 +101,10 @@ ExitFunctionEC:
   // to hide load-use latency while preserving strict exception/suspend ordering:
   //   1. Clear FPCR.NEP|AH and AFPActive BEFORE clearing InSimulation = 0.
   //   2. Check SuspendDoorbell AFTER clearing InSimulation = 0.
+  // Keep the common AFPActive == 0 path straight-line with zero taken branches.
   ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo (hoisted to hide load latency)
-  cbz w17, 1f
-  mrs x17, fpcr
-  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
-  msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  cbnz w17, exit_ec_clear_afp
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
@@ -149,6 +146,13 @@ ret_sp_misaligned:
   ldr lr, [lr, #:lo12:X64ReturnInstr]
   br x17
 
+exit_ec_clear_afp:
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b 1b
+
 .global ExitFunctionSuspendPoint
 ExitFunctionSuspendPoint:
   brk #0xCAFE
@@ -162,11 +166,7 @@ ExitFunctionSuspendPoint:
 ExitFunctionECDirect:
   ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  cbz w17, 1f
-  mrs x17, fpcr
-  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
-  msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  cbnz w17, direct_clear_afp
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
@@ -177,6 +177,13 @@ ExitFunctionECDirect:
   ldr lr, [x4], #0x8 // Pop the return address into lr.
   mov sp, x4
   br x10
+
+direct_clear_afp:
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b 1b
 
 direct_sp_misaligned:
   adrp lr, X64ReturnInstr
@@ -191,16 +198,19 @@ direct_sp_misaligned:
 ExitFunctionECReturn:
   ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  cbz w17, 1f
-  mrs x17, fpcr
-  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
-  msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  cbnz w17, return_clear_afp
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
   ret x9
+
+return_clear_afp:
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b 1b
 
   // Shared fast-return epilogue tail for ExitFunctionECFused_<Kind>.
   // Precondition: fused entry stubs are only installed when RetToEntryFastReturnEnabled != 0,
@@ -352,11 +362,7 @@ ExitFunctionNoFPMisaligned:
 ExitFunctionECFused_\Name:
   ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  cbz w17, 1f
-  mrs x17, fpcr
-  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
-  msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  cbnz w17, 2f
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell
@@ -406,6 +412,12 @@ ExitFunctionECFused_\Name\()_Body:
   .seh_endepilogue
   b ExitFunctionECFusedFastReturn
 .seh_endproc
+2:
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b 1b
 .endm
 
 DEFINE_EXIT_FUNCTION_EC_FUSED Void4, 4, 0
@@ -444,11 +456,7 @@ DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovD0D2,           FmovD0D2,           0
 ExitFunctionECFused_\Name:
   ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  cbz w17, 1f
-  mrs x17, fpcr
-  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
-  msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  cbnz w17, 2f
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell
@@ -500,6 +508,12 @@ ExitFunctionECFused_\Name\()_Body:
   .seh_endepilogue
   b ExitFunctionECFusedFastReturn
 .seh_endproc
+2:
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b 1b
 .endm
 
 DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret0, 0
@@ -654,15 +668,14 @@ DIRECT_SYSCALL_WRAPPER("#NtProtectVirtualMemoryNative", WineNtProtectVirtualMemo
 .global "CheckCall"
 "CheckCall":
   adrp x9, NtDllBase
-  ldr x9, [x9, #:lo12:NtDllBase]
-  subs x16, x11, x9
-  b.lo end
   adrp x17, NtDllRedirectionLUTSize
+  ldr x9, [x9, #:lo12:NtDllBase]
   ldr w17, [x17, #:lo12:NtDllRedirectionLUTSize]
-  cmp x16, x17
-  b.hs end
+  subs x16, x11, x9
+  ccmp x16, x17, #2, hs
   adrp x17, NtDllRedirectionLUT
   ldr x17, [x17, #:lo12:NtDllRedirectionLUT]
+  b.hs end
   ldr w11, [x17, x16, lsl #2]
   add x11, x11, x9
 end:

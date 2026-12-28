@@ -59,11 +59,15 @@ namespace CPU {
       using fextl::vector<std::pair<uint64_t, uint8_t*>>::vector;
 
       // Returns nullptr if the unit can't be entered at GuestRIP.
-      uint8_t* at(uint64_t GuestRIP) const {
-        const auto It = std::ranges::find(*this, GuestRIP, &value_type::first);
-        return It == end() ? nullptr : It->second;
+      uint8_t* at(uint64_t GuestRIP) const noexcept {
+        for (const auto& [EntryRIP, HostPtr] : *this) {
+          if (EntryRIP == GuestRIP) {
+            return HostPtr;
+          }
+        }
+        return nullptr;
       }
-      bool contains(uint64_t GuestRIP) const {
+      bool contains(uint64_t GuestRIP) const noexcept {
         return at(GuestRIP) != nullptr;
       }
     };

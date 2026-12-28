@@ -19,13 +19,13 @@ struct CallRetStackInfo {
   uint64_t DefaultLocation;
 };
 
-CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
+inline CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
   const auto Bounds = FEXCore::Utils::WinSyncSHM::ComputeCallRetStackBounds(
     reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, CALLRET_STACK_GUARD_SIZE);
   return {Bounds.AllocationBase, Bounds.AllocationEnd, Bounds.DefaultLocation};
 }
 
-void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+inline void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
   // Allocate the call-ret stack with 64 KB guard pages on both sides
   const size_t TotalAllocSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * CALLRET_STACK_GUARD_SIZE;
   void* CallRetStackAlloc = ::VirtualAlloc(nullptr, TotalAllocSize, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
@@ -48,19 +48,20 @@ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
 
 // Takes what GetInfoThread returned, as this must run after the DestroyThread of the context: until then, FEXCore can clear the call-ret
 // stack of the thread from another one. If the memory was free, that could hit whatever has been allocated there since.
-void Free(const CallRetStackInfo& Info) {
+inline void Free(const CallRetStackInfo& Info) {
   if (Info.AllocationBase) {
     ::VirtualFree(reinterpret_cast<void*>(Info.AllocationBase), 0, MEM_RELEASE);
   }
 }
 
-bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t& CallRetSPReg) {
-  if (!Thread->CallRetStackBase) {
+inline bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t& CallRetSPReg) {
+  const auto Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
+  if (!Base) [[unlikely]] {
     return false;
   }
-  const auto Bounds = FEXCore::Utils::WinSyncSHM::ComputeCallRetStackBounds(
-    reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, CALLRET_STACK_GUARD_SIZE);
-  if (Bounds.Valid && Address >= Bounds.AllocationBase && Address < Bounds.AllocationEnd) {
+  const auto Bounds = FEXCore::Utils::WinSyncSHM::ComputeCallRetStackBounds(Base, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE,
+                                                                            CALLRET_STACK_GUARD_SIZE);
+  if (Bounds.Valid && (Address - Bounds.AllocationBase) < (Bounds.AllocationEnd - Bounds.AllocationBase)) [[unlikely]] {
     LogMan::Msg::DFmt("Call-ret stack inbalance: {:X}", Address);
     CallRetSPReg = Bounds.DefaultLocation;
     return true;
