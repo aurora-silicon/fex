@@ -5,6 +5,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/LogManager.h>
 
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
@@ -14,6 +15,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <poll.h>
 #include <signal.h>
 #include <string>
@@ -21,10 +23,12 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 // The first x86 program starts FEXServer, which then outlives it. In these tests a child of the test stands for that program. It starts the
 // FEXServer in the directory of the test, with a home directory and a socket of its own.
@@ -307,6 +311,14 @@ private:
   // The program runs until the write end is closed.
   Channel Quit;
 };
+
+sockaddr_un SocketAddress(std::string_view Path) {
+  sockaddr_un Address {};
+  Address.sun_family = AF_UNIX;
+  REQUIRE(Path.size() < sizeof(Address.sun_path));
+  Path.copy(Address.sun_path, Path.size());
+  return Address;
+}
 } // namespace
 
 TEST_CASE("FEXServerStart - FEXServer says that it can't mount the RootFS") {
@@ -489,3 +501,141 @@ TEST_CASE("FEXServerStart - FEXServer stays in the working directory if one of i
   });
   CHECK(Test.ServerLink("cwd") == std::filesystem::canonical(Test.Root).string());
 }
+
+TEST_CASE("FEXServerStart - Only the user of FEXServer can connect") {
+  ServerTest Test;
+  Test.StartProgram([] {});
+
+  const auto SocketPath = FEXServerClient::GetServerSocketPath(false);
+  struct stat Stat {};
+  REQUIRE(stat(SocketPath.c_str(), &Stat) == 0);
+  CHECK((Stat.st_mode & 0777) == 0600);
+
+  if (geteuid() != 0) {
+    SKIP("Needs root to become another user");
+  }
+
+  // Let the other user reach the socket, so that only the check in FEXServer is left.
+  REQUIRE(SocketPath.starts_with(Test.Root.string() + "/"));
+  for (std::filesystem::path Path = SocketPath.c_str(); Path != Test.Root.parent_path() && Path != Path.parent_path(); Path = Path.parent_path()) {
+    REQUIRE(chmod(Path.c_str(), 0777) == 0);
+  }
+  const auto Address = SocketAddress(SocketPath);
+  Channel Answer;
+  const pid_t PID = fork();
+  REQUIRE(PID != -1);
+  if (PID == 0) {
+    const int FD = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (setresuid(1234, 1234, 1234) == 0 && connect(FD, reinterpret_cast<const sockaddr*>(&Address), sizeof(Address)) == 0) {
+      const auto Text = "connected, RootFS: " + std::string {FEXServerClient::RequestRootFSPath(FD)};
+      [[maybe_unused]] ssize_t Ignored = write(Answer.Write, Text.data(), Text.size());
+    }
+    _exit(0);
+  }
+  CHECK(Answer.ReadToEnd() == "connected, RootFS: ");
+  waitpid(PID, nullptr, 0);
+  CHECK(Test.ServerAnswers());
+}
+
+TEST_CASE("FEXServerStart - The FEXServer of another user isn't used") {
+  if (geteuid() != 0) {
+    SKIP("Needs root to become another user");
+  }
+  ServerTest Test;
+  const auto SocketPath = FEXServerClient::GetServerSocketPath(false);
+  std::filesystem::create_directories(std::filesystem::path(SocketPath.c_str()).parent_path());
+  const auto Address = SocketAddress(SocketPath);
+
+  // The kernel reports the user that called listen().
+  const auto Owner = GENERATE(0, 1234);
+  Channel Ready;
+  Channel Quit;
+  const pid_t PID = fork();
+  REQUIRE(PID != -1);
+  if (PID == 0) {
+    Quit.CloseWrite();
+    const int FD = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (bind(FD, reinterpret_cast<const sockaddr*>(&Address), sizeof(Address)) == 0 && setresuid(Owner, Owner, Owner) == 0 && listen(FD, 1) == 0) {
+      [[maybe_unused]] ssize_t Ignored = write(Ready.Write, "ready", 5);
+    }
+    Ready.CloseWrite();
+    Quit.ReadToEnd();
+    _exit(0);
+  }
+  REQUIRE(Ready.ReadToEnd() == "ready");
+
+  const int FD = FEXServerClient::ConnectToServer(FEXServerClient::ConnectionOption::NoPrintConnectionError);
+  CHECK((FD != -1) == (Owner == 0));
+  if (FD != -1) {
+    close(FD);
+  }
+  Quit.CloseWrite();
+  waitpid(PID, nullptr, 0);
+}
+
+// Puts back what the tests below change, also if they end early.
+class RestoreSettings {
+public:
+  RestoreSettings() {
+    for (auto& [Name, Value] : Variables) {
+      if (const char* Current = getenv(Name)) {
+        Value = Current;
+      }
+    }
+  }
+
+  ~RestoreSettings() {
+    for (const auto& [Name, Value] : Variables) {
+      Value ? setenv(Name, Value->c_str(), 1) : unsetenv(Name);
+    }
+    FEXCore::Config::SetDataDirectory(DataDirectory, false);
+  }
+
+private:
+  std::array<std::pair<const char*, std::optional<std::string>>, 2> Variables {{{"SteamAppId", {}}, {"XDG_RUNTIME_DIR", {}}}};
+  const fextl::string DataDirectory {FEXCore::Config::GetDataDirectory()};
+};
+
+#ifdef FEX_STEAM_SUPPORT
+TEST_CASE("FEXServerStart - A socket path that is too long moves to a private folder") {
+  ServerTest Test;
+  RestoreSettings Restore;
+  FEXCore::Config::SetDataDirectory((Test.Root / std::string(sizeof(sockaddr_un::sun_path), 'x')).string() + "/", false);
+  setenv("SteamAppId", "1234", 1);
+
+  // Not in /tmp, where the folder of this user can be in use.
+  const auto GetPath = [&Test] {
+    return FEXServerClient::GetUsableServerSocketPath(Test.Root.c_str());
+  };
+  const auto Folder = Test.Root / ("fex-" + std::to_string(geteuid()));
+  CHECK(GetPath() == (Folder / "1234.FEXServer.Socket").c_str());
+  struct stat Stat {};
+  REQUIRE(lstat(Folder.c_str(), &Stat) == 0);
+  CHECK((Stat.st_mode & 07777) == 0700);
+  // Nothing else moves.
+  CHECK(FEXServerClient::GetTempFolder() == Test.Root.c_str());
+  CHECK(FEXServerClient::GetServerMountFolder() == Test.Root.c_str());
+
+  // A folder that others can open isn't used.
+  REQUIRE(chmod(Folder.c_str(), 0755) == 0);
+  CHECK(GetPath().empty());
+  REQUIRE(chmod(Folder.c_str(), 0700) == 0);
+  CHECK_FALSE(GetPath().empty());
+
+  // The app number comes from the environment. It can neither make the path too long again nor leave the folder.
+  setenv("SteamAppId", std::string(sizeof(sockaddr_un::sun_path), '1').c_str(), 1);
+  CHECK(GetPath().empty());
+  setenv("SteamAppId", "../fex-elsewhere", 1);
+  CHECK(GetPath().empty());
+  // Nothing waits for a FEXServer that can't have a socket. This number is refused before /tmp is touched.
+  CHECK(FEXServerClient::StartServer("") == -1);
+}
+#else
+TEST_CASE("FEXServerStart - A socket path that is too long in the temp folder too isn't used") {
+  ServerTest Test;
+  RestoreSettings Restore;
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_SERVERSOCKETPATH, "");
+  setenv("XDG_RUNTIME_DIR", std::string(sizeof(sockaddr_un::sun_path), 'x').c_str(), 1);
+  CHECK(FEXServerClient::GetUsableServerSocketPath().empty());
+}
+#endif

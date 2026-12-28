@@ -26,6 +26,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <vector>
@@ -255,10 +256,9 @@ bool InitializeServerSocket(bool abstract) {
   if (abstract) {
     ServerSocketName = FEXServerClient::GetServerSocketName();
   } else {
-    ServerSocketName = FEXServerClient::GetServerSocketPath(false);
-    if (ServerSocketName.size() > sizeof(sockaddr_un::sun_path) - 1) {
-      LogMan::Msg::EFmt("Socket path '{}' too large for Unix domain sockets. Moving to tmp", ServerSocketName);
-      ServerSocketName = FEXServerClient::GetServerSocketPath(true);
+    ServerSocketName = FEXServerClient::GetUsableServerSocketPath();
+    if (ServerSocketName.empty()) {
+      return false;
     }
 
     // Unlink the socket file if it exists
@@ -266,7 +266,13 @@ bool InitializeServerSocket(bool abstract) {
     // We don't care if this failed or not
     unlink(ServerSocketName.c_str());
   }
+
+  // bind() creates the socket file with this umask. Mode 0600 keeps other users from connecting. An abstract socket has no file.
+  const auto OldMask = abstract ? 0 : umask(0177);
   auto Acceptor = fasio::tcp_acceptor::create(Reactor, abstract, ServerSocketName);
+  if (!abstract) {
+    umask(OldMask);
+  }
   if (!Acceptor) {
     LogMan::Msg::EFmt("Failed to create FEXServer socket: error {} ({})", errno, strerror(errno));
     return false;
@@ -282,6 +288,13 @@ bool InitializeServerSocket(bool abstract) {
     }
 
     int FD = Socket->FD;
+    if (!FEXServerClient::IsPeerSameUser(FD)) {
+      // An abstract socket has no permissions, so everyone can connect to it.
+      LogMan::Msg::EFmt("FEXServer refused a connection from another user");
+      close(FD);
+      return fasio::post_callback::repeat;
+    }
+
     ++NumClients;
     Reactor.bind_handler(
       pollfd {

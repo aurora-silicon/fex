@@ -150,7 +150,7 @@ fextl::string GetServerSocketName() {
   return ServerSocketPath;
 }
 
-fextl::string GetServerSocketPath(bool ForceTmp) {
+fextl::string GetServerSocketPath(bool ForceTmp, [[maybe_unused]] std::string_view SteamTmp) {
   fextl::string name {};
   fextl::string Folder {};
 #ifndef FEX_STEAM_SUPPORT
@@ -168,9 +168,22 @@ fextl::string GetServerSocketPath(bool ForceTmp) {
 #else
   if (ForceTmp) {
     // If we're forcing temporary directory usage then the server socket path has exceeded sun_path 108 byte limit.
+    // pressure-vessel has its own $XDG_RUNTIME_DIR, but `/tmp` is the same folder inside and outside of it.
+    // Every user can write there, so the socket goes in a folder that only this user can access.
     // Let's be a bit nice and put some more metadata in the server socket path.
-    const auto SteamID = getenv("SteamAppId") ?: "";
-    return fextl::fmt::format("{}/{}.FEXServer.Socket", GetTempFolder(), SteamID);
+    const std::string_view SteamID = getenv("SteamAppId") ?: "";
+    if (SteamID.find('/') != SteamID.npos) {
+      LogMan::Msg::EFmt("SteamAppId '{}' can't be used for the FEXServer socket: it would leave its folder", SteamID);
+      return {};
+    }
+
+    Folder = fextl::fmt::format("{}/fex-{}", SteamTmp, ::geteuid());
+    if (!FHU::Filesystem::CreatePrivateDirectory(Folder)) {
+      LogMan::Msg::EFmt("'{}' can't be used for the FEXServer socket: it must be a folder of this user with mode 0700", Folder);
+      return {};
+    }
+
+    return fextl::fmt::format("{}/{}.FEXServer.Socket", Folder, SteamID);
   } else {
     // Under Steam the FEXServer's socket is a game-specific directory.
     Folder = GetServerLockFolder();
@@ -184,8 +197,27 @@ fextl::string GetServerSocketPath(bool ForceTmp) {
   }
 }
 
+fextl::string GetUsableServerSocketPath(std::string_view SteamTmp) {
+  auto Path = GetServerSocketPath(false);
+  if (Path.size() > sizeof(sockaddr_un::sun_path) - 1) {
+    LogMan::Msg::EFmt("Socket path '{}' too large for Unix domain sockets. Moving to tmp", Path);
+    Path = GetServerSocketPath(true, SteamTmp);
+    if (Path.size() > sizeof(sockaddr_un::sun_path) - 1) {
+      LogMan::Msg::EFmt("Socket path '{}' is too large as well", Path);
+      return {};
+    }
+  }
+  return Path;
+}
+
 int GetServerFD() {
   return ServerFD;
+}
+
+bool IsPeerSameUser(int SocketFD) {
+  ucred Credentials {.uid = static_cast<uid_t>(-1)};
+  socklen_t Size = sizeof(Credentials);
+  return getsockopt(SocketFD, SOL_SOCKET, SO_PEERCRED, &Credentials, &Size) == 0 && Size == sizeof(Credentials) && Credentials.uid == ::geteuid();
 }
 
 int ConnectToServer(ConnectionOption ConnectionOption) {
@@ -220,17 +252,21 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
     if (ConnectionOption == ConnectionOption::Default || errno != ECONNREFUSED) {
       LogMan::Msg::EFmt("Couldn't connect to FEXServer socket {} {}", ServerSocketName, errno);
     }
-  } else {
+  } else if (IsPeerSameUser(SocketFD)) {
     return SocketFD;
+  } else {
+    LogMan::Msg::EFmt("Not using FEXServer socket {}: it belongs to another user", ServerSocketName);
+    close(SocketFD);
+    return -1;
   }
 #endif
 
   // Try again with a path-based socket, since abstract sockets will fail if we have been
   // placed in a new netns as part of a sandbox.
-  auto ServerSocketPath = GetServerSocketPath(false);
-  if (ServerSocketPath.size() > sizeof(sockaddr_un::sun_path) - 1) {
-    LogMan::Msg::EFmt("Socket path '{}' too large for Unix domain sockets. Moving to tmp", ServerSocketPath);
-    ServerSocketPath = FEXServerClient::GetServerSocketPath(true);
+  auto ServerSocketPath = GetUsableServerSocketPath();
+  if (ServerSocketPath.empty()) {
+    close(SocketFD);
+    return -1;
   }
 
   addr = {};
@@ -243,8 +279,10 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
     if (ConnectionOption == ConnectionOption::Default || (errno != ECONNREFUSED && errno != ENOENT)) {
       LogMan::Msg::EFmt("Couldn't connect to FEXServer socket {} {}", ServerSocketPath, errno);
     }
-  } else {
+  } else if (IsPeerSameUser(SocketFD)) {
     return SocketFD;
+  } else {
+    LogMan::Msg::EFmt("Not using FEXServer socket {}: it belongs to another user", ServerSocketPath);
   }
 
   close(SocketFD);
@@ -252,8 +290,7 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
 }
 
 void UnlinkServerSocketPath() {
-  ::unlink(GetServerSocketPath(false).c_str());
-  ::unlink(GetServerSocketPath(true).c_str());
+  ::unlink(GetUsableServerSocketPath().c_str());
 }
 
 bool SetupClient(std::string_view InterpreterPath) {
@@ -282,6 +319,11 @@ bool SetupClient(std::string_view InterpreterPath) {
 }
 
 int StartServer(std::string_view InterpreterPath, int watch_fd) {
+  if (GetUsableServerSocketPath().empty()) {
+    // FEXServer couldn't create its socket, so don't wait for it.
+    return -1;
+  }
+
   int LocalServerFD {-1};
   // Couldn't connect to the server. Start one
 
