@@ -5,7 +5,9 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <elf.h>
 #include <limits>
+#include <span>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -140,6 +142,30 @@ TEST_CASE("VDSOLayout - Kernel MAP_FIXED_NOREPLACE rejects sub-page hints and ac
   REQUIRE((Mapped == reinterpret_cast<void*>(Base) || Mapped == reinterpret_cast<void*>(Base + HostPageSize)));
   CHECK((reinterpret_cast<uint64_t>(Mapped) % HostPageSize) == 0);
   REQUIRE(::munmap(Mapped, HostPageSize) == 0);
+}
+
+TEST_CASE("VDSOLayout - Finds functions of a vDSO whether it was relocated or not") {
+  constexpr uint64_t Image = 0x7F71'4711'5000;
+  constexpr uint64_t Function = 0x4B8;
+  // Where a function is that the image has at this offset, if the image is linked for this address.
+  const auto FunctionAddress = [](uint64_t LinkedFor) {
+    const Elf64_Phdr Headers[] = {
+      {.p_type = PT_PHDR, .p_offset = 0x40, .p_vaddr = LinkedFor + 0x40},
+      {.p_type = PT_LOAD, .p_offset = 0, .p_vaddr = LinkedFor},
+      {.p_type = PT_DYNAMIC, .p_offset = 0x1A0, .p_vaddr = LinkedFor + 0x1A0},
+    };
+    const Elf64_Sym Symbol {.st_value = LinkedFor + Function};
+    return FEXCore::Utils::ComputeVDSOLoadBias(Image, std::span<const Elf64_Phdr> {Headers}) + Symbol.st_value;
+  };
+
+  // Linux
+  CHECK(FunctionAddress(0) == Image + Function);
+  // QEMU has relocated it to where it is.
+  CHECK(FunctionAddress(Image) == Image + Function);
+  // Old x86-64 kernels link theirs for this address.
+  CHECK(FunctionAddress(0xFFFF'FFFF'FF70'0000) == Image + Function);
+
+  CHECK(FEXCore::Utils::ComputeVDSOLoadBias(Image, std::span<const Elf64_Phdr> {}) == Image);
 }
 
 TEST_CASE("VDSOLayout - Symbol count and bounded string helpers prevent SIGFPE and OOB") {

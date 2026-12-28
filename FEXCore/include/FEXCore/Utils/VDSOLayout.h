@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace FEXCore::Utils {
@@ -117,6 +118,23 @@ inline void* ScanVDSOTopDown(const VDSOTopDownScanPlan& Plan, TryMapFn&& TryMap)
       return Result;
     }
   }
+}
+
+// What to add to the address of a symbol in the vDSO at ImageAddress, from its ELF program headers.
+//
+// The addresses count from the one that the first segment is linked for. That is 0 in the vDSO of Linux. QEMU's user mode has one of its own
+// and relocates it when it loads it: the segments and symbols have their real addresses then, and there is nothing to add. The kernel's
+// parse_vdso.c does the same calculation.
+template<typename ProgramHeader>
+[[nodiscard]]
+constexpr uint64_t ComputeVDSOLoadBias(uint64_t ImageAddress, std::span<const ProgramHeader> ProgramHeaders) {
+  constexpr uint32_t TypeLoad = 1; // PT_LOAD
+  for (const auto& Header : ProgramHeaders) {
+    if (Header.p_type == TypeLoad) {
+      return ImageAddress + Header.p_offset - Header.p_vaddr;
+    }
+  }
+  return ImageAddress;
 }
 
 [[nodiscard]]
