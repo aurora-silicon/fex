@@ -128,6 +128,7 @@ private:
       NamedVectorConst,
       NamedVectorIndexedConst,
       LoadContext,
+      LoadDF,
       ReadOnlyLoadMem,
       ReadOnlyLoadMemSigned,
       ReadOnlyVBroadcastFromMem,

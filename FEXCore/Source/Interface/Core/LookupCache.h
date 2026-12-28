@@ -261,18 +261,21 @@ struct GuestToHostMap {
 
   private:
     // The common one-page mapping needs no page allocation under the map lock.
-    struct FreePages {
-      void operator()(uint64_t* Pages) const {
-        FEXCore::Allocator::aligned_free(Pages);
-      }
+    // Sharing InlinePage and OtherPages in a union keeps BlockEntry at 32 bytes
+    // (down from 48 bytes), improving L3 BlockList cache-line density.
+    union {
+      uint64_t InlinePage;
+      uint64_t* OtherPages;
     };
-    uint64_t InlinePage {};
-    fextl::unique_ptr<uint64_t[], FreePages> OtherPages;
-    size_t PageCount {};
 
   public:
     // Start of the compiled block this entry is in (0 if untracked, e.g. thunks).
     uint64_t BlockBegin {};
+
+  private:
+    uint32_t PageCount {};
+
+  public:
     // Set by the first L3 lookup that finds this entry, see MarkUsed.
     mutable uint8_t Used {};
     // The code counts how often it is entered, see Frontend::Decoder::UnitKind. No exit gets linked to it, as it is soon replaced or
@@ -281,20 +284,68 @@ struct GuestToHostMap {
 
     BlockEntry(uint64_t Host, std::span<const uint64_t> Pages, uint64_t Begin, bool Counted = false)
       : HostCode {Host}
-      , PageCount {Pages.size()}
+      , InlinePage {0}
       , BlockBegin {Begin}
+      , PageCount {static_cast<uint32_t>(Pages.size())}
       , Counted {Counted} {
+      LOGMAN_THROW_A_FMT(Pages.size() <= std::numeric_limits<uint32_t>::max(), "Too many code pages for BlockEntry");
       if (PageCount == 1) {
         InlinePage = Pages.front();
       } else if (PageCount > 1) {
-        OtherPages.reset(static_cast<uint64_t*>(FEXCore::Allocator::aligned_alloc(alignof(uint64_t), Pages.size_bytes())));
-        std::copy(Pages.begin(), Pages.end(), OtherPages.get());
+        OtherPages = static_cast<uint64_t*>(FEXCore::Allocator::aligned_alloc(alignof(uint64_t), Pages.size_bytes()));
+        std::copy(Pages.begin(), Pages.end(), OtherPages);
       }
+    }
+
+    ~BlockEntry() {
+      if (PageCount > 1) {
+        FEXCore::Allocator::aligned_free(OtherPages);
+      }
+    }
+
+    BlockEntry(const BlockEntry&) = delete;
+    BlockEntry& operator=(const BlockEntry&) = delete;
+
+    BlockEntry(BlockEntry&& Other) noexcept
+      : HostCode {Other.HostCode}
+      , BlockBegin {Other.BlockBegin}
+      , PageCount {Other.PageCount}
+      , Used {Other.Used}
+      , Counted {Other.Counted} {
+      if (PageCount > 1) {
+        OtherPages = Other.OtherPages;
+        Other.OtherPages = nullptr;
+        Other.PageCount = 0;
+      } else {
+        InlinePage = Other.InlinePage;
+      }
+    }
+
+    BlockEntry& operator=(BlockEntry&& Other) noexcept {
+      if (this == &Other) {
+        return *this;
+      }
+      if (PageCount > 1) {
+        FEXCore::Allocator::aligned_free(OtherPages);
+      }
+      HostCode = Other.HostCode;
+      BlockBegin = Other.BlockBegin;
+      PageCount = Other.PageCount;
+      Used = Other.Used;
+      Counted = Other.Counted;
+      if (PageCount > 1) {
+        OtherPages = Other.OtherPages;
+        Other.OtherPages = nullptr;
+        Other.PageCount = 0;
+      } else {
+        InlinePage = Other.InlinePage;
+      }
+      return *this;
     }
 
     // Build the view on demand. Inserting or erasing another mapping can move the inline value.
     std::span<const uint64_t> CodePages() const {
-      return {PageCount <= 1 ? &InlinePage : OtherPages.get(), PageCount};
+      return {PageCount <= 1 ? &InlinePage : OtherPages, PageCount};
     }
 
     // A thread found this entry in L3: it runs code that a cache miss brought back, so it is likely to run again. Readers set it
@@ -305,6 +356,7 @@ struct GuestToHostMap {
       }
     }
   };
+  static_assert(sizeof(BlockEntry) == 32);
 
   // How a block got into this generation
   enum class BlockOrigin : uint8_t {
@@ -1675,53 +1727,50 @@ public:
     }
     const bool HasNoWay = IsFull(L1Bucket);
 
-    // L2 and L3 need to be locked
+    // Try thread-local L2 before acquiring Shared->Lock (CodeInvalidationMutex is held shared,
+    // preventing cross-thread invalidation of this thread's L1/L2 caches).
     uintptr_t HostPtr {};
     bool FromL3 = false;
     bool IsNew = false;
     uint64_t InlineCodePages[4];
     size_t InlineCodePageCount = 0;
     fextl::vector<uint64_t> OverflowCodePages;
-    {
+
+    if (!DisableL2Cache()) {
+      const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
+      const auto PageOffset = Address & (0x0FFF);
+
+      const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+      auto LocalPagePointer = Pointers[PageIndex];
+
+      if (LocalPagePointer) {
+        auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+
+        if (BlockPointers[PageOffset].GuestCode == Address && BlockPointers[PageOffset].HostCode) {
+          HostPtr = BlockPointers[PageOffset].HostCode;
+          AddL1EntryToBucket(L1Bucket, Address, HostPtr);
+        }
+      }
+    }
+
+    if (!HostPtr) {
       std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
         Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
       auto lk = Shared->AcquireReadLock();
       LockTime.reset();
 
-      if (!DisableL2Cache()) {
-        // Try L2
-        const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
-        const auto PageOffset = Address & (0x0FFF);
-
-        const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
-        auto LocalPagePointer = Pointers[PageIndex];
-
-        // Do we a page pointer for this address?
-        if (LocalPagePointer) {
-          // Find there pointer for the address in the blocks
-          auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
-
-          if (BlockPointers[PageOffset].GuestCode == Address) {
-            HostPtr = BlockPointers[PageOffset].HostCode;
-            AddL1EntryToBucket(L1Bucket, Address, HostPtr);
-          }
-        }
-      }
-
-      if (!HostPtr) {
-        // Try L3
-        auto Entry = Shared->FindBlock(Address, lk);
-        if (Entry) {
-          Entry->MarkUsed();
-          HostPtr = Entry->HostCode;
-          FromL3 = true;
-          const auto Pages = Entry->CodePages();
-          if (Pages.size() <= std::size(InlineCodePages)) {
-            InlineCodePageCount = Pages.size();
-            std::copy(Pages.begin(), Pages.end(), InlineCodePages);
-          } else {
-            OverflowCodePages.assign(Pages.begin(), Pages.end());
-          }
+      // Try L3
+      auto Entry = Shared->FindBlock(Address, lk);
+      if (Entry) {
+        Entry->MarkUsed();
+        HostPtr = Entry->HostCode;
+        FromL3 = true;
+        const auto Pages = Entry->CodePages();
+        if (Pages.size() <= std::size(InlineCodePages)) {
+          InlineCodePageCount = Pages.size();
+          std::copy(Pages.begin(), Pages.end(), InlineCodePages);
+        } else {
+          OverflowCodePages.assign(Pages.begin(), Pages.end());
         }
       }
     }
@@ -1799,6 +1848,10 @@ public:
   __attribute__((always_inline, flatten))
 #endif
   uintptr_t TryFindBlockNoFP(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, bool* OutWakeSharedLock = nullptr) {
+    if (OutWakeSharedLock) {
+      *OutWakeSharedLock = false;
+    }
+
     // Try 2-way L1, no lock needed (rare here since NoBlock is entered after an L1 miss).
     // Capture L1Mask, L1Bucket, and initial Way tags once so the L1 refill below avoids
     // reloading L1Pointer/L1PointerMask and re-hashing Address across atomic lock barriers.
@@ -1814,37 +1867,19 @@ public:
     }
     const bool BucketFull = Way0Guest != 0 && Way1Guest != 0;
 
-    auto& Map = *Shared;
-    if (!Map.Lock.TryLockSharedNoFP(OutWakeSharedLock)) [[unlikely]] {
-      return 0;
-    }
-
-    auto Unlock = [&]() {
-      if (OutWakeSharedLock) {
-        *OutWakeSharedLock = Map.Lock.UnlockSharedNoFPNeedsWake();
-      } else {
-        Map.Lock.UnlockSharedNoFP();
-      }
-    };
-
     uintptr_t HostPtr {};
     LookupCacheEntry* L2Fill = nullptr;
     bool FromL3 = false;
-    bool LockHeld = true;
-    uint64_t InlinePage0 {};
-    uint64_t InlinePage1 {};
-    uint64_t InlinePage2 {};
-    uint64_t InlinePage3 {};
-    size_t InlinePageCount = 0;
-    std::span<const uint64_t> OverflowPages {};
 
+    // Probe thread-local L2 before acquiring GuestToHostMap::Lock (CodeInvalidationMutex is held
+    // shared by LookupBlockNoFP, preventing cross-thread invalidation of this thread's L1/L2).
+    // This eliminates shared-lock atomic RMWs on both L2 hits and cold-page L2 misses.
     if (!DisableL2Cache()) [[unlikely]] {
       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
       const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
       const auto LocalPagePointer = Pointers[PageIndex];
       if (!LocalPagePointer) {
         // Only the slow path can allocate an L2 page, even if L3 has the block.
-        Unlock();
         return 0;
       }
 
@@ -1857,7 +1892,29 @@ public:
       }
     }
 
+    auto& Map = *Shared;
+    auto Unlock = [&]() {
+      if (OutWakeSharedLock) {
+        *OutWakeSharedLock = Map.Lock.UnlockSharedNoFPNeedsWake();
+      } else {
+        Map.Lock.UnlockSharedNoFP();
+      }
+    };
+
+    bool LockHeld = false;
+    uint64_t InlinePage0 {};
+    uint64_t InlinePage1 {};
+    uint64_t InlinePage2 {};
+    uint64_t InlinePage3 {};
+    size_t InlinePageCount = 0;
+    std::span<const uint64_t> OverflowPages {};
+
     if (!HostPtr) [[likely]] {
+      if (!Map.Lock.TryLockSharedNoFP(OutWakeSharedLock)) [[unlikely]] {
+        return 0;
+      }
+      LockHeld = true;
+
       // Try L3 (shared GuestToHostMap::BlockList)
       auto It = Map.BlockList.find(Address);
       if (It == Map.BlockList.end()) {
@@ -1903,9 +1960,6 @@ public:
       } else {
         OverflowPages = Pages;
       }
-    } else {
-      Unlock();
-      LockHeld = false;
     }
 
     // Require every guest code page of this block to already be tracked in this thread's
@@ -1915,9 +1969,59 @@ public:
       const auto CheckCachedPage = [&](uint64_t CodePage, bool UpdateHint) -> bool {
         const uint64_t Page = CodePage >> 12;
         const auto& PageVals = CachedCodePages.values();
-        if (LastCachedPageIdx < PageVals.size() && PageVals[LastCachedPageIdx].first == Page) [[likely]] {
-          return PageVals[LastCachedPageIdx].second.contains(Address);
+        const size_t NumCachedPages = PageVals.size();
+
+        // Check 4-way inline MRU dense-index cache before touching Bloom filter or hash buckets.
+        // Slot indices are always bounds- and key-validated so rehashes/erases never dangle.
+        if (RecentCachedPages[0] == Page) [[likely]] {
+          const uint32_t Idx = RecentCachedPageIdx[0];
+          if (Idx < NumCachedPages && PageVals[Idx].first == Page) [[likely]] {
+            return PageVals[Idx].second.contains(Address);
+          }
+        } else if (RecentCachedPages[1] == Page) {
+          const uint32_t Idx = RecentCachedPageIdx[1];
+          if (Idx < NumCachedPages && PageVals[Idx].first == Page) {
+            const bool Found = PageVals[Idx].second.contains(Address);
+            if (Found && UpdateHint) {
+              RecentCachedPages[1] = RecentCachedPages[0];
+              RecentCachedPageIdx[1] = RecentCachedPageIdx[0];
+              RecentCachedPages[0] = Page;
+              RecentCachedPageIdx[0] = Idx;
+            }
+            return Found;
+          }
+        } else if (RecentCachedPages[2] == Page) {
+          const uint32_t Idx = RecentCachedPageIdx[2];
+          if (Idx < NumCachedPages && PageVals[Idx].first == Page) {
+            const bool Found = PageVals[Idx].second.contains(Address);
+            if (Found && UpdateHint) {
+              RecentCachedPages[2] = RecentCachedPages[1];
+              RecentCachedPageIdx[2] = RecentCachedPageIdx[1];
+              RecentCachedPages[1] = RecentCachedPages[0];
+              RecentCachedPageIdx[1] = RecentCachedPageIdx[0];
+              RecentCachedPages[0] = Page;
+              RecentCachedPageIdx[0] = Idx;
+            }
+            return Found;
+          }
+        } else if (RecentCachedPages[3] == Page) {
+          const uint32_t Idx = RecentCachedPageIdx[3];
+          if (Idx < NumCachedPages && PageVals[Idx].first == Page) {
+            const bool Found = PageVals[Idx].second.contains(Address);
+            if (Found && UpdateHint) {
+              RecentCachedPages[3] = RecentCachedPages[2];
+              RecentCachedPageIdx[3] = RecentCachedPageIdx[2];
+              RecentCachedPages[2] = RecentCachedPages[1];
+              RecentCachedPageIdx[2] = RecentCachedPageIdx[1];
+              RecentCachedPages[1] = RecentCachedPages[0];
+              RecentCachedPageIdx[1] = RecentCachedPageIdx[0];
+              RecentCachedPages[0] = Page;
+              RecentCachedPageIdx[0] = Idx;
+            }
+            return Found;
+          }
         }
+
         if (!MayHaveCachedPage(Page)) {
           return false;
         }
@@ -1926,7 +2030,7 @@ public:
           return false;
         }
         if (UpdateHint) {
-          LastCachedPageIdx = static_cast<uint32_t>(PageIt - CachedCodePages.begin());
+          RecordRecentCachedPage(Page, static_cast<uint32_t>(PageIt - CachedCodePages.begin()));
         }
         return true;
       };
@@ -2023,7 +2127,39 @@ public:
   // isn't possible. The cache still works then, but isn't worth keeping for another thread.
   bool GiveBackGrownL1(FEXCore::Core::InternalThreadState* Thread);
 
+  // Hot lookup state packed into the first 128-byte cache line (Apple Silicon / ARM64)
+  // so TryFindBlockNoFP / FindBlock / LookupL1 touch a single cache line for pointers,
+  // DynamicL1 counters, config flags, and the 4-way MRU page hint before touching CachedCodePages.
   GuestToHostMap* Shared = nullptr;
+
+private:
+  static constexpr size_t RECENT_CACHED_PAGES = 4;
+
+  uintptr_t L1Pointer {};
+  uintptr_t L1PointerMask {};
+  uintptr_t PagePointer {};
+  uint64_t VirtualMemSize {};
+  uint64_t L2L3CacheHits {};
+  // Lookups since the last change of the size where the block was missing because others took its place in L1
+  size_t NumReplaced {};
+#ifdef ARCHITECTURE_arm64
+  uint64_t LastPeriodTicks {};
+#else
+  std::chrono::steady_clock::time_point LastPeriod {};
+#endif
+  // 4-way MRU dense-vector index hints into CachedCodePages for hot indirect-branch / vtable
+  // dispatch spanning multiple code pages. Always bounds- and key-validated before use.
+  std::array<uint64_t, RECENT_CACHED_PAGES> RecentCachedPages {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+  std::array<uint32_t, RECENT_CACHED_PAGES> RecentCachedPageIdx {~0U, ~0U, ~0U, ~0U};
+  // True only when DisableL2Cache() is enabled and every GuestCode tag in L1 is known to be 0.
+  // Synchronized by CodeInvalidationMutex (shared for owning thread, exclusive for cross-thread).
+  bool L1Cleared {};
+  // Some of CachedCodePages are only listed, to be looked up by RetargetCarriedCode
+  bool RetargetPending {};
+  FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
+  FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
+
+public:
 
   // Whether a block was compiled from the guest page containing Address
   bool HasCodePage(uint64_t Address) {
@@ -2289,6 +2425,7 @@ public:
           }
 
           CachedCodePages.swap(NewCachedCodePages);
+          ResetRecentCachedPages();
           if (Cleanup) {
             Cleanup->OldMaps.emplace_back(std::move(NewCachedCodePages));
           }
@@ -2649,8 +2786,10 @@ public:
       if (It == CachedCodePages.end()) {
         return false;
       }
-      for (const auto Entry : It->second) {
-        DropCacheEntry(Entry);
+      if (!L1Cleared) {
+        for (const auto Entry : It->second) {
+          DropCacheEntry(Entry);
+        }
       }
       CachedCodePages.erase(It);
       NoteCachedPageErased(1);
@@ -2658,9 +2797,16 @@ public:
     }
 
     if (StartPage == 0 && EndPage >= (std::numeric_limits<uint64_t>::max() >> 12)) {
-      for (const auto& [Page, Entries] : CachedCodePages) {
-        for (const auto Entry : Entries) {
-          DropCacheEntry(Entry);
+      if (!L1Cleared) {
+        if (!ClearDenseL1()) {
+          for (const auto& [Page, Entries] : CachedCodePages) {
+            for (const auto Entry : Entries) {
+              DropCacheEntry(Entry);
+            }
+          }
+        }
+        if (DisableL2Cache()) {
+          L1Cleared = true;
         }
       }
       CachedCodePages.clear();
@@ -2669,7 +2815,7 @@ public:
     }
 
     const uint64_t PageCount = (EndPage - StartPage) + 1;
-    if (PageCount <= 16 && PageCount < CachedCodePages.size()) {
+    if (PageCount <= 256 && (PageCount <= 16 ? PageCount < CachedCodePages.size() : PageCount * 4 < CachedCodePages.size())) {
       size_t Erased = 0;
       for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
         if (!MayHaveCachedPage(Page)) {
@@ -2679,8 +2825,10 @@ public:
         if (It == CachedCodePages.end()) {
           continue;
         }
-        for (const auto Entry : It->second) {
-          DropCacheEntry(Entry);
+        if (!L1Cleared) {
+          for (const auto Entry : It->second) {
+            DropCacheEntry(Entry);
+          }
         }
         CachedCodePages.erase(It);
         ++Erased;
@@ -2695,8 +2843,10 @@ public:
     size_t Erased = 0;
     for (auto It = CachedCodePages.begin(); It != CachedCodePages.end();) {
       if (It->first >= StartPage && It->first <= EndPage) {
-        for (const auto Entry : It->second) {
-          DropCacheEntry(Entry);
+        if (!L1Cleared) {
+          for (const auto Entry : It->second) {
+            DropCacheEntry(Entry);
+          }
         }
         It = CachedCodePages.erase(It);
         ++Erased;
@@ -2733,7 +2883,9 @@ public:
         auto& PageEntries = It->second;
         for (const auto Entry : Entries) {
           if (PageEntries.erase(Entry) != 0) {
-            DropCacheEntry(Entry);
+            if (!L1Cleared) {
+              DropCacheEntry(Entry);
+            }
             Dropped = true;
           }
         }
@@ -3028,9 +3180,40 @@ private:
            ((CachedPageBloom[(H >> 15) & (BLOOM_WORDS - 1)] & (1ULL << ((H >> 9) & 63))) != 0);
   }
 
+  void ResetRecentCachedPages() {
+    RecentCachedPages = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+    RecentCachedPageIdx = {~0U, ~0U, ~0U, ~0U};
+  }
+
+  void RecordRecentCachedPage(uint64_t Page, uint32_t Idx) {
+    if (RecentCachedPages[0] == Page) {
+      RecentCachedPageIdx[0] = Idx;
+      return;
+    }
+    if (RecentCachedPages[1] == Page) {
+      RecentCachedPages[1] = RecentCachedPages[0];
+      RecentCachedPageIdx[1] = RecentCachedPageIdx[0];
+    } else if (RecentCachedPages[2] == Page) {
+      RecentCachedPages[2] = RecentCachedPages[1];
+      RecentCachedPageIdx[2] = RecentCachedPageIdx[1];
+      RecentCachedPages[1] = RecentCachedPages[0];
+      RecentCachedPageIdx[1] = RecentCachedPageIdx[0];
+    } else {
+      RecentCachedPages[3] = RecentCachedPages[2];
+      RecentCachedPageIdx[3] = RecentCachedPageIdx[2];
+      RecentCachedPages[2] = RecentCachedPages[1];
+      RecentCachedPageIdx[2] = RecentCachedPageIdx[1];
+      RecentCachedPages[1] = RecentCachedPages[0];
+      RecentCachedPageIdx[1] = RecentCachedPageIdx[0];
+    }
+    RecentCachedPages[0] = Page;
+    RecentCachedPageIdx[0] = Idx;
+  }
+
   void ClearCachedPageBloom() {
     CachedPageBloom.fill(0);
     CachedPageBloomErases = 0;
+    ResetRecentCachedPages();
   }
 
   void RebuildCachedPageBloom() {
@@ -3052,17 +3235,27 @@ private:
   }
 
   bool InsertCachedCodePage(uint64_t Page, uint64_t Address) {
-    if (LastCachedPageIdx < CachedCodePages.size()) {
-      auto HintIt = CachedCodePages.begin() + static_cast<ptrdiff_t>(LastCachedPageIdx);
-      if (HintIt->first == Page) [[likely]] {
-        return HintIt->second.insert(Address).second;
+    const size_t NumCachedPages = CachedCodePages.size();
+    for (size_t Slot = 0; Slot < RECENT_CACHED_PAGES; ++Slot) {
+      if (RecentCachedPages[Slot] == Page) {
+        const uint32_t Idx = RecentCachedPageIdx[Slot];
+        if (Idx < NumCachedPages) {
+          auto HintIt = CachedCodePages.begin() + static_cast<ptrdiff_t>(Idx);
+          if (HintIt->first == Page) [[likely]] {
+            if (Slot != 0) {
+              RecordRecentCachedPage(Page, Idx);
+            }
+            return HintIt->second.insert(Address).second;
+          }
+        }
+        break;
       }
     }
     auto [It, Inserted] = CachedCodePages.try_emplace(Page);
     if (Inserted) {
       MarkCachedPageBloom(Page);
     }
-    LastCachedPageIdx = static_cast<uint32_t>(It - CachedCodePages.begin());
+    RecordRecentCachedPage(Page, static_cast<uint32_t>(It - CachedCodePages.begin()));
     return It->second.insert(Address).second;
   }
 
@@ -3072,23 +3265,11 @@ private:
   alignas(128) fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
   std::array<uint64_t, BLOOM_WORDS> CachedPageBloom {};
   size_t CachedPageBloomErases {};
-  // Dense-vector index hint into CachedCodePages for same-page L1 conflict misses.
-  // Always bounds- and key-validated before use, so map rehashes/erases never dangle.
-  uint32_t LastCachedPageIdx {};
-  // Some of CachedCodePages are only listed, to be looked up by RetargetCarriedCode
-  bool RetargetPending {};
-  // True only when DisableL2Cache() is enabled and every GuestCode tag in L1 is known to be 0.
-  // Synchronized by CodeInvalidationMutex (shared for owning thread, exclusive for cross-thread).
-  bool L1Cleared {};
   // Optional off-lock cleanup sink attached by DeferredCleanupGuard while holding CodeInvalidationMutex.
   DeferredCacheCleanup* ActiveCleanup {};
 
-  uintptr_t PagePointer;
-  uintptr_t PageMemory;
-  uintptr_t L1Pointer;
-  uintptr_t L1PointerMask;
-
-  size_t TotalCacheSize;
+  uintptr_t PageMemory {};
+  size_t TotalCacheSize {};
 
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
@@ -3107,11 +3288,7 @@ private:
   size_t L1Committed {};
 
   FEXCore::Context::ContextImpl* ctx;
-  uint64_t VirtualMemSize {};
 
-  uint64_t L2L3CacheHits {};
-  // Lookups since the last change of the size where the block was missing because others took its place in L1
-  size_t NumReplaced {};
   constexpr static uint64_t SAMPLE_CHECK_STRIDE = 32; // Must be a power of 2
   static_assert((SAMPLE_CHECK_STRIDE & (SAMPLE_CHECK_STRIDE - 1)) == 0, "SAMPLE_CHECK_STRIDE must be a power of 2");
 #ifdef ARCHITECTURE_arm64
@@ -3123,15 +3300,10 @@ private:
     return Result;
   }
 
-  uint64_t LastPeriodTicks {};
   constexpr static uint64_t SamplePeriodSeconds {1};
 #else
-  std::chrono::steady_clock::time_point LastPeriod {};
   constexpr static std::chrono::seconds SamplePeriod {1};
 #endif
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
-
-  FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
-  FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
 };
 } // namespace FEXCore

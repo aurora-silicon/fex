@@ -129,8 +129,8 @@ namespace {
       if (Width && Width + Lsb <= Bits) {
         return (UINT64_MAX >> (64 - Width)) << Lsb;
       }
-    } else if (Op->Op == OP_LSHR || Op->Op == OP_LSHL || Op->Op == OP_AND || Op->Op == OP_OR || Op->Op == OP_PEXT || Op->Op == OP_PDEP ||
-               Op->Op == OP_ANDSHIFT) {
+    } else if (Op->Op == OP_LSHR || Op->Op == OP_LSHL || Op->Op == OP_AND || Op->Op == OP_ANDN || Op->Op == OP_OR || Op->Op == OP_PEXT ||
+               Op->Op == OP_PDEP || Op->Op == OP_ANDSHIFT) {
       const auto Arg = Op->Args[1 - Index];
       if (Arg.IsInvalid() || Arg.IsImmediate()) {
         return UINT64_MAX;
@@ -161,7 +161,7 @@ namespace {
       if (Op->Op == OP_AND || Op->Op == OP_PEXT) {
         return Mask & Imm;
       }
-      if (Op->Op == OP_OR) {
+      if (Op->Op == OP_OR || Op->Op == OP_ANDN) {
         return Mask & ~Imm;
       }
       if (Op->Op == OP_PDEP) {
@@ -487,6 +487,12 @@ namespace {
     case OP_UMUL:
     case OP_SMULL:
     case OP_UMULL:
+    case OP_MULADD:
+    case OP_MULSUB:
+    case OP_SMULADDL:
+    case OP_SMULSUBL:
+    case OP_UMULADDL:
+    case OP_UMULSUBL:
     case OP_MULH:
     case OP_UMULH:
     case OP_SMIN:
@@ -607,6 +613,12 @@ namespace {
       return IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit && IROp->C<IROp_VMLAElement>()->Index < 4;
     case OP_VMLSELEMENT:
       return IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit && IROp->C<IROp_VMLSElement>()->Index < 4;
+    case OP_VMULELEMENT:
+      return IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit && IROp->C<IROp_VMulElement>()->Index < 4;
+    case OP_VSMLAL:
+    case OP_VSMLAL2: return IROp->Size == OpSize::i128Bit && IROp->ElementSize >= OpSize::i16Bit && IROp->ElementSize <= OpSize::i64Bit;
+    case OP_VPOPCOUNT: return (IROp->Size == OpSize::i64Bit || IROp->Size == OpSize::i128Bit) && IROp->ElementSize == OpSize::i8Bit;
+    case OP_VUMAXP: return IROp->Size == OpSize::i64Bit || IROp->Size == OpSize::i128Bit;
     case OP_VSQDMULH: return IROp->Size == OpSize::i64Bit || IROp->Size == OpSize::i128Bit;
     case OP_VUADDLP:
     case OP_VUABAL: return IROp->Size == OpSize::i128Bit && IROp->ElementSize >= OpSize::i16Bit && IROp->ElementSize <= OpSize::i64Bit;
@@ -665,6 +677,9 @@ namespace {
     case OP_VUSHLS:
     case OP_VUSHRS:
     case OP_VSSHRS:
+    case OP_VUSHRSWIDE:
+    case OP_VSSHRSWIDE:
+    case OP_VUSHLSWIDE:
     case OP_VSRSHR:
     case OP_VSQSHL:
     case OP_VUQSHL:
@@ -886,6 +901,9 @@ namespace {
     case OP_VFSQRT:
     case OP_VFSQRTSCALARINSERT: return 6;
     case OP_VBLENDIMM:
+    case OP_VUSHRSWIDE:
+    case OP_VSSHRSWIDE:
+    case OP_VUSHLSWIDE:
     case OP_PDEP:
     case OP_PEXT:
     case OP_VAESKEYGENASSIST:
@@ -969,6 +987,11 @@ namespace {
     case OP_VMLS:
     case OP_VMLAELEMENT:
     case OP_VMLSELEMENT:
+    case OP_VMULELEMENT:
+    case OP_VSMLAL:
+    case OP_VSMLAL2:
+    case OP_VPOPCOUNT:
+    case OP_VUMAXP:
     case OP_VMUL:
     case OP_VUMULL:
     case OP_VSMULL:
@@ -2296,6 +2319,15 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         return true;
       }
 
+      if (E.Op == OP_NEG || E.Op == OP_NOT) {
+        uint64_t A = 0;
+        if (!Self(Self, E.Child0, A)) {
+          return false;
+        }
+        OutAddr = Trunc(E.Op == OP_NEG ? (0ULL - A) : ~A);
+        return true;
+      }
+
       uint64_t A = 0;
       uint64_t B = 0;
       if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
@@ -2307,6 +2339,18 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       }
       if (E.Op == OP_SUB) {
         OutAddr = Trunc(A - B);
+        return true;
+      }
+      if (E.Op == OP_MUL || E.Op == OP_UMUL) {
+        OutAddr = Trunc(A * B);
+        return true;
+      }
+      if (E.Op == OP_ORLSHL && E.Aux0 < Bits) {
+        OutAddr = Trunc(A | (Trunc(B) << E.Aux0));
+        return true;
+      }
+      if (E.Op == OP_ORLSHR && E.Aux0 < Bits && (!Is32 || ExprTable[E.Child1].ExprKind != ExprEntry::Kind::InlineConst || B <= 0xFFFF'FFFFULL)) {
+        OutAddr = Trunc(A | (Trunc(B) >> E.Aux0));
         return true;
       }
       if (E.Op == OP_ADDSHIFT || E.Op == OP_SUBSHIFT) {
@@ -2617,6 +2661,22 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         E.Imm0 = LC->Offset;
         E.Depth = 0;
         E.Cost = 2U; // Context memory load from STATE.
+        E.StandaloneEligible = true;
+        return InternExpr(E);
+      }
+      return -1;
+    }
+
+    if (Op == OP_LOADDF) {
+      if (!ContextOverlapsWrite(AllContextWritten, offsetof(Core::CPUState, flags) + X86State::RFLAG_DF_RAW_LOC, 1)) {
+        ExprEntry E {};
+        E.ExprKind = ExprEntry::Kind::LoadDF;
+        E.Op = OP_LOADDF;
+        E.Size = IROp->Size;
+        E.ElementSize = IROp->ElementSize;
+        E.Class = RegClass::GPR;
+        E.Depth = 0;
+        E.Cost = 2U; // Context memory load (ldrsb STATE, #DF).
         E.StandaloneEligible = true;
         return InternExpr(E);
       }
@@ -3095,6 +3155,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       case OP_VRSHRNPAIR: E.Aux0 = IROp->C<IROp_VRSHRNPair>()->BitShift; break;
       case OP_VMLAELEMENT: E.Aux0 = IROp->C<IROp_VMLAElement>()->Index; break;
       case OP_VMLSELEMENT: E.Aux0 = IROp->C<IROp_VMLSElement>()->Index; break;
+      case OP_VMULELEMENT: E.Aux0 = IROp->C<IROp_VMulElement>()->Index; break;
       case OP_VUSHL: E.Aux0 = IROp->C<IROp_VUShl>()->RangeCheck ? 1U : 0U; break;
       case OP_VUSHR: E.Aux0 = IROp->C<IROp_VUShr>()->RangeCheck ? 1U : 0U; break;
       case OP_VSSHR: E.Aux0 = IROp->C<IROp_VSShr>()->RangeCheck ? 1U : 0U; break;
@@ -3530,6 +3591,11 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         Result = Pair.Node;
         break;
       }
+      case ExprEntry::Kind::LoadDF: {
+        auto Pair = IREmit->_LoadDF();
+        Result = Pair.Node;
+        break;
+      }
       case ExprEntry::Kind::ReadOnlyLoadMem: {
         auto Pair = IREmit->_LoadMem(E.Class, E.Size, C0, C1 ? C1 : IREmit->Invalid(), static_cast<OpSize>(E.Aux0),
                                      static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
@@ -3823,6 +3889,11 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         case OP_VSDOT: Result = IREmit->_VSDot(E.Size, C0, C1, C2).Node; break;
         case OP_VMLAELEMENT: Result = IREmit->_VMLAElement(C0, C1, C2, E.Aux0).Node; break;
         case OP_VMLSELEMENT: Result = IREmit->_VMLSElement(C0, C1, C2, E.Aux0).Node; break;
+        case OP_VMULELEMENT: Result = IREmit->_VMulElement(C0, C1, E.Aux0).Node; break;
+        case OP_VSMLAL: Result = IREmit->_VSMLAL(E.ElementSize >> 1, C0, C1, C2).Node; break;
+        case OP_VSMLAL2: Result = IREmit->_VSMLAL2(E.ElementSize >> 1, C0, C1, C2).Node; break;
+        case OP_VPOPCOUNT: Result = IREmit->_VPopcount(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VUMAXP: Result = IREmit->_VUMaxP(E.Size, E.ElementSize, C0, C1).Node; break;
         case OP_VUSHL: Result = IREmit->_VUShl(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
         case OP_VSSHL: Result = IREmit->_VSShl(E.Size, E.ElementSize, C0, C1).Node; break;
         case OP_VUSHR: Result = IREmit->_VUShr(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
@@ -3830,6 +3901,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         case OP_VUSHLS: Result = IREmit->_VUShlS(E.Size, E.ElementSize, C0, C1).Node; break;
         case OP_VUSHRS: Result = IREmit->_VUShrS(E.Size, E.ElementSize, C0, C1).Node; break;
         case OP_VSSHRS: Result = IREmit->_VSShrS(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VUSHRSWIDE: Result = IREmit->_VUShrSWide(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VSSHRSWIDE: Result = IREmit->_VSShrSWide(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VUSHLSWIDE: Result = IREmit->_VUShlSWide(E.Size, E.ElementSize, C0, C1).Node; break;
         case OP_VSRSHR: Result = IREmit->_VSRSHR(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
         case OP_VSQSHL: Result = IREmit->_VSQSHL(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
         case OP_VUQSHL: Result = IREmit->_VUQSHL(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
@@ -4538,11 +4612,16 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
                E.DefCount >= 2U && E.NonStoreRegUses >= 2U && E.StoreRegUses == 0U;
       };
 
+      auto IsMultiUseGPRConst = [](const ExprEntry& E) -> bool {
+        return E.Class == RegClass::GPR && E.ExprKind == ExprEntry::Kind::Constant && E.Cost == 1U && E.Imm0 != 0ULL && E.DefCount >= 2U &&
+               E.NonStoreRegUses >= 2U && E.StoreRegUses == 0U;
+      };
+
       // Only hoist expressions shared by BOTH L1 and L2 before Guard so L1-only setup (e.g.
       // unrolled Limit = Bound - StepN) stays off the short-trip G -> L2 path.
       auto ScoreSharedExpr = [&](uint32_t ExprIdx) -> uint32_t {
         const auto& E = ExprTable[ExprIdx];
-        if (E.L1Uses == 0 || E.L2Uses == 0 || (!E.StandaloneEligible && !IsMultiUseFPRImm(E)) || !E.HasExternalConsumer) {
+        if (E.L1Uses == 0 || E.L2Uses == 0 || (!E.StandaloneEligible && !IsMultiUseFPRImm(E) && !IsMultiUseGPRConst(E)) || !E.HasExternalConsumer) {
           return 0;
         }
         if (PinnedFPRDiffers && ExprUsesPinnedSRAFPR(ExprUsesPinnedSRAFPR, static_cast<int32_t>(ExprIdx))) {
@@ -4698,7 +4777,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           C.HeaderUses += E.HeaderUses;
           C.BodyUses += E.BodyUses;
           C.NonStoreRegUses += E.HeaderUses + E.BodyUses;
-          if (C.StandaloneEligible || IsMultiUseFPRImm(C)) {
+          if (C.StandaloneEligible || IsMultiUseFPRImm(C) || IsMultiUseGPRConst(C)) {
             ExposedChild = true;
           }
         };
@@ -5005,7 +5084,8 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             E.Class == RegClass::FPR && E.Cost == 1U &&
             (E.ExprKind == ExprEntry::Kind::VectorImm || (E.ExprKind == ExprEntry::Kind::NamedVectorConst &&
                                                           static_cast<NamedVectorConstant>(E.Imm0) == NamedVectorConstant::NAMED_VECTOR_ZERO));
-          if ((!E.StandaloneEligible && !IsPromotableFPRImm) || E.Class != Class || E.PromotedFromInner || E.Admitted) {
+          const bool IsPromotableGPRConst = E.Class == RegClass::GPR && E.ExprKind == ExprEntry::Kind::Constant && E.Cost == 1U && E.Imm0 != 0ULL;
+          if ((!E.StandaloneEligible && !IsPromotableFPRImm && !IsPromotableGPRConst) || E.Class != Class || E.PromotedFromInner || E.Admitted) {
             continue;
           }
           if (PinnedFPRDiffers && ExprUsesPinnedSRAFPR(ExprUsesPinnedSRAFPR, ExprIdx)) {
@@ -5109,9 +5189,14 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
              E.DefCount >= 2U && E.NonStoreRegUses >= 2U && E.StoreRegUses == 0U;
     };
 
+    auto IsMultiUseGPRConst = [](const ExprEntry& E) -> bool {
+      return E.Class == RegClass::GPR && E.ExprKind == ExprEntry::Kind::Constant && E.Cost == 1U && E.Imm0 != 0ULL && E.DefCount >= 2U &&
+             E.NonStoreRegUses >= 2U && E.StoreRegUses == 0U;
+    };
+
     auto ScoreExpr = [&](const ExprEntry& E) -> uint32_t {
       const uint32_t TotalUses = E.HeaderUses + E.BodyUses;
-      if (TotalUses == 0 || (!E.StandaloneEligible && !IsMultiUseFPRImm(E)) || !E.HasExternalConsumer) {
+      if (TotalUses == 0 || (!E.StandaloneEligible && !IsMultiUseFPRImm(E) && !IsMultiUseGPRConst(E)) || !E.HasExternalConsumer) {
         return 0;
       }
       if (E.Cost < 2 && (E.NonStoreRegUses == 0 || E.StoreRegUses >= E.DefCount)) {
@@ -5265,7 +5350,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         C.HeaderUses += E.HeaderUses;
         C.BodyUses += E.BodyUses;
         C.NonStoreRegUses += E.HeaderUses + E.BodyUses;
-        if (C.StandaloneEligible || IsMultiUseFPRImm(C)) {
+        if (C.StandaloneEligible || IsMultiUseFPRImm(C) || IsMultiUseGPRConst(C)) {
           ExposedChild = true;
         }
       };

@@ -1597,3 +1597,97 @@ TEST_CASE("HotSMCMutationTracker - concurrent mutations, range invalidations, an
   CHECK(Tracker->TrackedCount.load(std::memory_order_acquire) == 0);
   CHECK_FALSE(Tracker->HasHotRIPs.load(std::memory_order_acquire));
 }
+
+TEST_CASE("GuestToHostMap - BlockEntry 32-byte layout, move semantics, and multi-page integrity") {
+  static_assert(sizeof(FEXCore::GuestToHostMap::BlockEntry) == 32);
+
+  using BlockEntry = FEXCore::GuestToHostMap::BlockEntry;
+
+  // 0-page and 1-page entries store pages inline with zero heap allocation.
+  {
+    BlockEntry Empty(0x1000, {}, 0x1000);
+    CHECK(Empty.CodePages().empty());
+
+    const std::array<uint64_t, 1> SinglePage {0x2000'0000ULL};
+    BlockEntry One(0x1100, SinglePage, 0x1100, true);
+    REQUIRE(One.CodePages().size() == 1);
+    CHECK(One.CodePages()[0] == 0x2000'0000ULL);
+    CHECK(One.Counted);
+
+    BlockEntry MovedOne(std::move(One));
+    REQUIRE(MovedOne.CodePages().size() == 1);
+    CHECK(MovedOne.CodePages()[0] == 0x2000'0000ULL);
+    CHECK(MovedOne.HostCode == 0x1100);
+    CHECK(MovedOne.Counted);
+  }
+
+  // Multi-page entry transfers ownership cleanly across move ctor, move assign, self-move, and overwrite.
+  {
+    const std::array<uint64_t, 5> MultiPages {0x3000'0000ULL, 0x3000'1000ULL, 0x3000'2000ULL, 0x3000'3000ULL, 0x3000'4000ULL};
+    const std::array<uint64_t, 1> SinglePage {0x3100'0000ULL};
+
+    BlockEntry A(0x2000, MultiPages, 0x2000);
+    A.MarkUsed();
+    REQUIRE(A.CodePages().size() == 5);
+    CHECK(A.CodePages()[0] == 0x3000'0000ULL);
+    CHECK(A.CodePages()[4] == 0x3000'4000ULL);
+    CHECK(A.Used == 1);
+
+    BlockEntry B(std::move(A));
+    CHECK(A.CodePages().empty());
+    REQUIRE(B.CodePages().size() == 5);
+    CHECK(B.CodePages()[2] == 0x3000'2000ULL);
+    CHECK(B.Used == 1);
+
+    // Move-assign multi-page over inline entry, then self-move, then inline over multi-page.
+    BlockEntry C(0x2100, SinglePage, 0x2100);
+    C = std::move(B);
+    CHECK(B.CodePages().empty());
+    REQUIRE(C.CodePages().size() == 5);
+    CHECK(C.CodePages()[4] == 0x3000'4000ULL);
+
+    BlockEntry* SelfPtr = &C;
+    C = std::move(*SelfPtr);
+    REQUIRE(C.CodePages().size() == 5);
+    CHECK(C.CodePages()[1] == 0x3000'1000ULL);
+
+    BlockEntry D(0x2200, SinglePage, 0x2200);
+    C = std::move(D);
+    REQUIRE(C.CodePages().size() == 1);
+    CHECK(C.CodePages()[0] == 0x3100'0000ULL);
+    CHECK(C.HostCode == 0x2200);
+  }
+
+  // Rehash/erase inside GuestToHostMap::BlockList preserves inline and multi-page spans.
+  FEXCore::GuestToHostMap Map;
+  {
+    auto WLk = Map.AcquireWriteLock();
+    for (uint64_t i = 0; i < 64; ++i) {
+      const uint64_t Base = 0x4000'0000ULL + (i << 14);
+      if ((i & 1) == 0) {
+        const std::array<uint64_t, 1> Pages {Base};
+        Map.AddBlockMapping(Base + 0x10, Pages, reinterpret_cast<void*>(0x8000'0000ULL + i * 0x40), WLk, 0x8000'0000ULL + i * 0x40);
+      } else {
+        const std::array<uint64_t, 3> Pages {Base, Base + 0x1000ULL, Base + 0x2000ULL};
+        Map.AddBlockMapping(Base + 0x20, Pages, reinterpret_cast<void*>(0x8000'0000ULL + i * 0x40), WLk, 0x8000'0000ULL + i * 0x40);
+      }
+    }
+  }
+  {
+    auto RLk = Map.AcquireReadLock();
+    for (uint64_t i = 0; i < 64; ++i) {
+      const uint64_t Base = 0x4000'0000ULL + (i << 14);
+      const auto* E = Map.FindBlock((i & 1) == 0 ? (Base + 0x10) : (Base + 0x20), RLk);
+      REQUIRE(E != nullptr);
+      CHECK(E->HostCode == 0x8000'0000ULL + i * 0x40);
+      if ((i & 1) == 0) {
+        REQUIRE(E->CodePages().size() == 1);
+        CHECK(E->CodePages()[0] == Base);
+      } else {
+        REQUIRE(E->CodePages().size() == 3);
+        CHECK(E->CodePages()[0] == Base);
+        CHECK(E->CodePages()[2] == Base + 0x2000ULL);
+      }
+    }
+  }
+}

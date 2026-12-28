@@ -19,6 +19,7 @@ $end_info$
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -102,11 +103,54 @@ namespace {
     switch (Op) {
     case OP_BFE:
     case OP_SBFE:
+    case OP_BFI:
+    case OP_BFXIL:
     case OP_NOT:
     case OP_NEG:
+    case OP_ADD:
+    case OP_AND:
+    case OP_OR:
     case OP_XOR:
     case OP_SUB:
-    case OP_ANDN: return true;
+    case OP_ANDN:
+    case OP_MUL:
+    case OP_UMUL:
+    case OP_LSHL:
+    case OP_LSHR:
+    case OP_ASHR:
+    case OP_ROR:
+    case OP_ADDSHIFT:
+    case OP_SUBSHIFT:
+    case OP_ANDSHIFT:
+    case OP_XORSHIFT:
+    case OP_XORNSHIFT:
+    case OP_ORLSHL:
+    case OP_ORLSHR:
+    case OP_ORNROR: return true;
+    default: return false;
+    }
+  }
+
+  bool TryApplyShift(uint64_t Val, uint32_t Bits, ShiftType Shift, uint8_t ShiftAmount, uint64_t& OutVal) {
+    if (ShiftAmount >= Bits) {
+      return false;
+    }
+    const bool Is32 = (Bits == 32);
+    switch (Shift) {
+    case ShiftType::LSL:
+      OutVal = Is32 ? static_cast<uint64_t>(static_cast<uint32_t>(Val) << ShiftAmount) : (Val << ShiftAmount);
+      return true;
+    case ShiftType::LSR:
+      OutVal = Is32 ? static_cast<uint64_t>(static_cast<uint32_t>(Val) >> ShiftAmount) : (Val >> ShiftAmount);
+      return true;
+    case ShiftType::ASR:
+      OutVal = Is32 ? static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<uint32_t>(Val)) >> ShiftAmount)) :
+                      static_cast<uint64_t>(static_cast<int64_t>(Val) >> ShiftAmount);
+      return true;
+    case ShiftType::ROR:
+      OutVal = Is32 ? static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(Val), static_cast<int>(ShiftAmount))) :
+                      std::rotr(Val, static_cast<int>(ShiftAmount));
+      return true;
     default: return false;
     }
   }
@@ -274,6 +318,143 @@ namespace {
         PendingShrinks.clear();
         uint32_t OpIdx = 0;
 
+        // AtomicConstantFoldPass runs after RFCE with no subsequent DCE pass; recursively
+        // prune dead single-use pure producer chains when an atomic operand is folded away.
+        auto RemoveDeadPureChain = [&](auto&& Self, Ref Node, unsigned Depth) -> void {
+          if (!Node || Depth >= 6 || Node->GetUses() != 0) {
+            return;
+          }
+          const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+          const auto Op = H->Op;
+          if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op] || IR::CanFault_[Op] || Op == OP_INLINECONSTANT ||
+              Op == OP_INLINEENTRYPOINTOFFSET || Op == OP_ALLOCATEGPR || Op == OP_ALLOCATEFPR || Op == OP_ALLOCATEGPRAFTER) {
+            return;
+          }
+          std::array<Ref, 4> Children {};
+          size_t NumChildren = 0;
+          const int NumArgs = std::min<int>(IR::GetRAArgs(Op), 4);
+          for (int k = 0; k < NumArgs; ++k) {
+            const auto Arg = H->Args[k];
+            if (Arg.IsInvalid() || Arg.IsImmediate()) {
+              continue;
+            }
+            Ref Child = CurrentIR.GetNode(Arg);
+            bool Dup = false;
+            for (size_t c = 0; c < NumChildren; ++c) {
+              if (Children[c] == Child) {
+                Dup = true;
+                break;
+              }
+            }
+            if (!Dup) {
+              Children[NumChildren++] = Child;
+            }
+          }
+          IREmit->Remove(Node);
+          for (size_t c = 0; c < NumChildren; ++c) {
+            Self(Self, Children[c], Depth + 1);
+          }
+        };
+
+        auto RemoveDeadChain = [&](Ref Node) {
+          RemoveDeadPureChain(RemoveDeadPureChain, Node, 0);
+        };
+
+        // Estimates the ARM64 instruction count of the pure producer DAG that becomes dead once
+        // ConsumedUses of Root are replaced. Never counts side-effecting ops, SRA loads, or Copy.
+        auto EstimateDeadPureChainCost = [&](Ref Root, uint32_t ConsumedUses) -> uint32_t {
+          if (!Root || ConsumedUses == 0 || Root->GetUses() != ConsumedUses) {
+            return 0;
+          }
+          std::array<Ref, 8> Visited {};
+          size_t NumVisited = 0;
+
+          auto Walk = [&](auto&& Self, Ref Node, unsigned Depth) -> uint32_t {
+            if (!Node || Depth >= 6 || NumVisited >= Visited.size()) {
+              return 0;
+            }
+            for (size_t i = 0; i < NumVisited; ++i) {
+              if (Visited[i] == Node) {
+                return 0;
+              }
+            }
+            const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+            const auto Op = H->Op;
+            if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op] || IR::CanFault_[Op] || Op == OP_INLINECONSTANT || Op == OP_INLINEENTRYPOINTOFFSET ||
+                Op == OP_LOADREGISTER || Op == OP_ALLOCATEGPR || Op == OP_ALLOCATEFPR || Op == OP_ALLOCATEGPRAFTER) {
+              return 0;
+            }
+            Visited[NumVisited++] = Node;
+
+            if (Op == OP_CONSTANT) {
+              return EstimateLoadConstantCost64(H->C<IROp_Constant>()->Constant);
+            }
+
+            uint32_t Cost = 0;
+            if (IsMaterializedALUOp(Op)) {
+              Cost = 1;
+            } else if (Op != OP_COPY) {
+              return 0;
+            }
+
+            std::array<Ref, 4> Children {};
+            std::array<uint32_t, 4> ChildRefs {};
+            size_t NumChildren = 0;
+            const int NumArgs = std::min<int>(IR::GetRAArgs(Op), 4);
+            for (int k = 0; k < NumArgs; ++k) {
+              const auto Arg = H->Args[k];
+              if (Arg.IsInvalid() || Arg.IsImmediate()) {
+                continue;
+              }
+              Ref Child = CurrentIR.GetNode(Arg);
+              size_t Found = NumChildren;
+              for (size_t c = 0; c < NumChildren; ++c) {
+                if (Children[c] == Child) {
+                  Found = c;
+                  break;
+                }
+              }
+              if (Found == NumChildren) {
+                Children[NumChildren] = Child;
+                ChildRefs[NumChildren] = 1;
+                ++NumChildren;
+              } else {
+                ++ChildRefs[Found];
+              }
+            }
+            for (size_t c = 0; c < NumChildren; ++c) {
+              if (Children[c]->GetUses() == ChildRefs[c]) {
+                Cost += Self(Self, Children[c], Depth + 1);
+              }
+            }
+            return Cost;
+          };
+
+          return Walk(Walk, Root, 0);
+        };
+
+        auto TryFoldDerivedConstToConstant = [&](Ref AtomicNode, uint8_t ArgIdx, Ref ValNode, OpSize Size, uint64_t ConstVal) -> bool {
+          const auto* ValH = CurrentIR.GetOp<IROp_Header>(ValNode);
+          uint32_t DummyReg = 0;
+          if (ValH->Op == OP_CONSTANT || ValH->Op == OP_INLINECONSTANT || IsSRAGPRLoad(ValH, DummyReg)) {
+            return false;
+          }
+          const uint32_t OldCost = EstimateDeadPureChainCost(ValNode, 1);
+          if (OldCost <= 1) {
+            return false;
+          }
+          uint32_t NewCost = 0;
+          const uint64_t NewConst = PickCheapestConstRepr(ConstVal, Size, NewCost);
+          if (NewCost >= OldCost) {
+            return false;
+          }
+          IREmit->SetWriteCursorBefore(AtomicNode);
+          Ref NewConstNode = IREmit->_Constant(NewConst);
+          IREmit->ReplaceNodeArgument(AtomicNode, ArgIdx, NewConstNode);
+          RemoveDeadChain(ValNode);
+          return true;
+        };
+
         auto TryResolveConstArg = [&](auto&& Self, OrderedNodeWrapper Arg, OpSize ReqSize, uint64_t& OutVal, unsigned Depth) -> bool {
           if (Depth >= 6 || Arg.IsInvalid() || Arg.IsImmediate()) {
             return false;
@@ -371,6 +552,204 @@ namespace {
               return true;
             }
             return false;
+          }
+
+          if (H->Op == OP_ADD || H->Op == OP_ADDWITHFLAGS || H->Op == OP_MUL || H->Op == OP_UMUL) {
+            uint64_t A = 0;
+            uint64_t B = 0;
+            if (Self(Self, H->Args[0], ReqSize, A, Depth + 1) && Self(Self, H->Args[1], ReqSize, B, Depth + 1)) {
+              OutVal = (H->Op == OP_ADD || H->Op == OP_ADDWITHFLAGS) ? (A + B) : (A * B);
+              return true;
+            }
+            return false;
+          }
+
+          if (H->Op == OP_AND || H->Op == OP_ANDWITHFLAGS) {
+            const uint64_t ReqMask = SizeMask(ReqSize);
+            uint64_t A = 0;
+            uint64_t B = 0;
+            const bool HasA = Self(Self, H->Args[0], ReqSize, A, Depth + 1);
+            if (HasA && (A & ReqMask) == 0) {
+              OutVal = 0;
+              return true;
+            }
+            const bool HasB = Self(Self, H->Args[1], ReqSize, B, Depth + 1);
+            if (HasB && (B & ReqMask) == 0) {
+              OutVal = 0;
+              return true;
+            }
+            if (HasA && HasB) {
+              OutVal = A & B;
+              return true;
+            }
+            return false;
+          }
+
+          if (H->Op == OP_OR) {
+            const uint64_t ReqMask = SizeMask(ReqSize);
+            uint64_t A = 0;
+            uint64_t B = 0;
+            const bool HasA = Self(Self, H->Args[0], ReqSize, A, Depth + 1);
+            if (HasA && (A & ReqMask) == ReqMask) {
+              OutVal = ~0ULL;
+              return true;
+            }
+            const bool HasB = Self(Self, H->Args[1], ReqSize, B, Depth + 1);
+            if (HasB && (B & ReqMask) == ReqMask) {
+              OutVal = ~0ULL;
+              return true;
+            }
+            if (HasA && HasB) {
+              OutVal = A | B;
+              return true;
+            }
+            return false;
+          }
+
+          if (H->Size == OpSize::i32Bit || H->Size == OpSize::i64Bit) {
+            const bool Is32 = (H->Size == OpSize::i32Bit);
+            const uint32_t Bits = Is32 ? 32U : 64U;
+
+            if (H->Op == OP_LSHL || H->Op == OP_LSHR || H->Op == OP_ASHR || H->Op == OP_ROR) {
+              uint64_t Val = 0;
+              uint64_t ShiftVal = 0;
+              const OpSize ValReqSize = (H->Op == OP_LSHL) ? ReqSize : H->Size;
+              if (Self(Self, H->Args[0], ValReqSize, Val, Depth + 1) && Self(Self, H->Args[1], OpSize::i8Bit, ShiftVal, Depth + 1)) {
+                const uint8_t Amt = static_cast<uint8_t>(ShiftVal & (Bits - 1U));
+                const ShiftType Kind = (H->Op == OP_LSHL) ? ShiftType::LSL :
+                                       (H->Op == OP_LSHR) ? ShiftType::LSR :
+                                       (H->Op == OP_ASHR) ? ShiftType::ASR :
+                                                            ShiftType::ROR;
+                return TryApplyShift(Val, Bits, Kind, Amt, OutVal);
+              }
+              return false;
+            }
+
+            if (H->Op == OP_BFI) {
+              const auto* Bfi = H->C<IROp_Bfi>();
+              if (Bfi->Width == 0 || static_cast<uint32_t>(Bfi->lsb) + Bfi->Width > Bits) {
+                return false;
+              }
+              uint64_t DestVal = 0;
+              uint64_t SrcVal = 0;
+              if (Self(Self, Bfi->Dest, H->Size, DestVal, Depth + 1) && Self(Self, Bfi->Src, H->Size, SrcVal, Depth + 1)) {
+                const uint64_t WMask = (Bfi->Width == 64) ? ~0ULL : ((1ULL << Bfi->Width) - 1ULL);
+                const uint64_t Res = (DestVal & ~(WMask << Bfi->lsb)) | ((SrcVal & WMask) << Bfi->lsb);
+                OutVal = Res & SizeMask(H->Size);
+                return true;
+              }
+              return false;
+            }
+
+            if (H->Op == OP_BFXIL) {
+              const auto* Bfxil = H->C<IROp_Bfxil>();
+              if (Bfxil->Width == 0 || static_cast<uint32_t>(Bfxil->lsb) + Bfxil->Width > Bits) {
+                return false;
+              }
+              uint64_t DestVal = 0;
+              uint64_t SrcVal = 0;
+              if (Self(Self, Bfxil->Dest, H->Size, DestVal, Depth + 1) && Self(Self, Bfxil->Src, H->Size, SrcVal, Depth + 1)) {
+                const uint64_t WMask = (Bfxil->Width == 64) ? ~0ULL : ((1ULL << Bfxil->Width) - 1ULL);
+                const uint64_t Res = (DestVal & ~WMask) | ((SrcVal >> Bfxil->lsb) & WMask);
+                OutVal = Res & SizeMask(H->Size);
+                return true;
+              }
+              return false;
+            }
+
+            if (H->Op == OP_ADDSHIFT || H->Op == OP_SUBSHIFT || H->Op == OP_ANDSHIFT || H->Op == OP_XORSHIFT || H->Op == OP_XORNSHIFT) {
+              ShiftType Shift {};
+              uint8_t ShiftAmount = 0;
+              if (H->Op == OP_ADDSHIFT) {
+                const auto* Op = H->C<IROp_AddShift>();
+                Shift = Op->Shift;
+                ShiftAmount = Op->ShiftAmount;
+                if (Shift == ShiftType::ROR) {
+                  return false;
+                }
+              } else if (H->Op == OP_SUBSHIFT) {
+                const auto* Op = H->C<IROp_SubShift>();
+                Shift = Op->Shift;
+                ShiftAmount = Op->ShiftAmount;
+                if (Shift == ShiftType::ROR) {
+                  return false;
+                }
+              } else if (H->Op == OP_ANDSHIFT) {
+                const auto* Op = H->C<IROp_AndShift>();
+                Shift = Op->Shift;
+                ShiftAmount = Op->ShiftAmount;
+              } else if (H->Op == OP_XORSHIFT) {
+                const auto* Op = H->C<IROp_XorShift>();
+                Shift = Op->Shift;
+                ShiftAmount = Op->ShiftAmount;
+              } else {
+                const auto* Op = H->C<IROp_XornShift>();
+                Shift = Op->Shift;
+                ShiftAmount = Op->ShiftAmount;
+              }
+              if (ShiftAmount >= Bits) {
+                return false;
+              }
+
+              uint64_t A = 0;
+              const bool HasA = Self(Self, H->Args[0], H->Size, A, Depth + 1);
+              if (H->Op == OP_ANDSHIFT && HasA && (A & SizeMask(ReqSize)) == 0) {
+                OutVal = 0;
+                return true;
+              }
+              uint64_t B = 0;
+              if (!Self(Self, H->Args[1], H->Size, B, Depth + 1)) {
+                return false;
+              }
+              uint64_t ShiftedB = 0;
+              if (!TryApplyShift(B, Bits, Shift, ShiftAmount, ShiftedB)) {
+                return false;
+              }
+              if (H->Op == OP_ANDSHIFT && (ShiftedB & SizeMask(ReqSize)) == 0) {
+                OutVal = 0;
+                return true;
+              }
+              if (!HasA) {
+                return false;
+              }
+              if (H->Op == OP_ADDSHIFT) {
+                OutVal = (A + ShiftedB) & SizeMask(H->Size);
+              } else if (H->Op == OP_SUBSHIFT) {
+                OutVal = (A - ShiftedB) & SizeMask(H->Size);
+              } else if (H->Op == OP_ANDSHIFT) {
+                OutVal = (A & ShiftedB) & SizeMask(H->Size);
+              } else if (H->Op == OP_XORSHIFT) {
+                OutVal = (A ^ ShiftedB) & SizeMask(H->Size);
+              } else {
+                OutVal = (A ^ ~ShiftedB) & SizeMask(H->Size);
+              }
+              return true;
+            }
+
+            if (H->Op == OP_ORLSHL || H->Op == OP_ORLSHR || H->Op == OP_ORNROR) {
+              const uint8_t BitShift = (H->Op == OP_ORLSHL) ? H->C<IROp_Orlshl>()->BitShift :
+                                       (H->Op == OP_ORLSHR) ? H->C<IROp_Orlshr>()->BitShift :
+                                                              H->C<IROp_Ornror>()->BitShift;
+              if (BitShift >= Bits) {
+                return false;
+              }
+              uint64_t A = 0;
+              uint64_t B = 0;
+              if (!Self(Self, H->Args[0], H->Size, A, Depth + 1) || !Self(Self, H->Args[1], H->Size, B, Depth + 1)) {
+                return false;
+              }
+              if (H->Op == OP_ORLSHR && Is32 && !H->Args[1].IsInvalid() && !H->Args[1].IsImmediate() &&
+                  CurrentIR.GetOp<IROp_Header>(H->Args[1])->Op == OP_INLINECONSTANT && B > 0xFFFF'FFFFULL) {
+                return false;
+              }
+              const ShiftType Kind = (H->Op == OP_ORLSHL) ? ShiftType::LSL : (H->Op == OP_ORLSHR) ? ShiftType::LSR : ShiftType::ROR;
+              uint64_t ShiftedB = 0;
+              if (!TryApplyShift(B, Bits, Kind, BitShift, ShiftedB)) {
+                return false;
+              }
+              OutVal = (H->Op == OP_ORNROR) ? ((A | ~ShiftedB) & SizeMask(H->Size)) : ((A | ShiftedB) & SizeMask(H->Size));
+              return true;
+            }
           }
 
           return false;
@@ -595,9 +974,7 @@ namespace {
           }
 
           IREmit->ReplaceNodeArgument(AtomicNode, ArgIdx, SrcNode);
-          if (ValNode->GetUses() == 0 && !IR::HasSideEffects_[ValH->Op]) {
-            IREmit->Remove(ValNode);
-          }
+          RemoveDeadChain(ValNode);
           return true;
         };
 
@@ -676,34 +1053,57 @@ namespace {
             continue;
           }
 
+          auto TryOptimizeCASOperand = [&](uint8_t ArgIdx, OpSize ElemSize) {
+            if (IROp->Args[ArgIdx].IsInvalid() || IROp->Args[ArgIdx].IsImmediate()) {
+              return;
+            }
+            Ref ArgNode = CurrentIR.GetNode(IROp->Args[ArgIdx]);
+            const auto* ArgH = CurrentIR.GetOp<IROp_Header>(ArgNode);
+            if (ArgH->Op == OP_CONSTANT) {
+              if (ElemSize < OpSize::i64Bit) {
+                PendingShrinks.push_back(PendingConstShrink {
+                  .AtomicNode = CodeNode,
+                  .ArgIdx = ArgIdx,
+                  .OrigValNode = ArgNode,
+                  .Size = ElemSize,
+                  .OpIdx = CurOpIdx,
+                  .OrigConst = static_cast<uint64_t>(ArgH->C<IROp_Constant>()->Constant),
+                });
+              }
+              return;
+            }
+            uint32_t DummyReg = 0;
+            uint64_t DerivedConst = 0;
+            if (!IsSRAGPRLoad(ArgH, DummyReg) && TryResolveConstValue(IROp->Args[ArgIdx], ElemSize, DerivedConst) &&
+                TryFoldDerivedConstToConstant(CodeNode, ArgIdx, ArgNode, ElemSize, DerivedConst)) {
+              return;
+            }
+            if (ElemSize < OpSize::i64Bit) {
+              TryBypassSingleUseExtract(CodeNode, ArgIdx, ElemSize, CurOpIdx);
+            }
+          };
+
+          // OP_CASPAIR uses 32-bit caspal/ldaxp/stlxp when ElementSize == i32Bit (64-bit when i64Bit),
+          // reading ExpectedLo/ExpectedHi/DesiredLo/DesiredHi from Args[0..3].
+          if (OpCode == OP_CASPAIR) {
+            if (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) {
+              for (uint8_t ArgIdx = 0; ArgIdx < 4; ++ArgIdx) {
+                TryOptimizeCASOperand(ArgIdx, IROp->ElementSize);
+              }
+            }
+            continue;
+          }
+
           const OpSize Size = IROp->Size;
           if (Size != OpSize::i8Bit && Size != OpSize::i16Bit && Size != OpSize::i32Bit && Size != OpSize::i64Bit) {
             continue;
           }
 
-          // OP_CAS uses GetReg (never InlineConstant(0)), so only shrink narrow wide constants
-          // or bypass redundant single-use narrow extracts on Expected (0) / Desired (1).
+          // OP_CAS uses GetReg (never InlineConstant(0)), so fold dead constant ALU chains,
+          // shrink narrow wide constants, or bypass redundant single-use narrow extracts on Expected (0) / Desired (1).
           if (OpCode == OP_CAS) {
-            if (Size < OpSize::i64Bit) {
-              for (uint8_t ArgIdx = 0; ArgIdx < 2; ++ArgIdx) {
-                if (IROp->Args[ArgIdx].IsInvalid() || IROp->Args[ArgIdx].IsImmediate()) {
-                  continue;
-                }
-                Ref ArgNode = CurrentIR.GetNode(IROp->Args[ArgIdx]);
-                const auto* ArgH = CurrentIR.GetOp<IROp_Header>(ArgNode);
-                if (ArgH->Op == OP_CONSTANT) {
-                  PendingShrinks.push_back(PendingConstShrink {
-                    .AtomicNode = CodeNode,
-                    .ArgIdx = ArgIdx,
-                    .OrigValNode = ArgNode,
-                    .Size = Size,
-                    .OpIdx = CurOpIdx,
-                    .OrigConst = static_cast<uint64_t>(ArgH->C<IROp_Constant>()->Constant),
-                  });
-                } else {
-                  TryBypassSingleUseExtract(CodeNode, ArgIdx, Size, CurOpIdx);
-                }
-              }
+            for (uint8_t ArgIdx = 0; ArgIdx < 2; ++ArgIdx) {
+              TryOptimizeCASOperand(ArgIdx, Size);
             }
             continue;
           }
@@ -730,9 +1130,7 @@ namespace {
                 Ref Zero = IREmit->_InlineConstant(0);
                 IROp->Op = NewOp;
                 IREmit->ReplaceNodeArgument(CodeNode, 0, Zero);
-                if (ValNode->GetUses() == 0 && !IR::HasSideEffects_[ValHeader->Op]) {
-                  IREmit->Remove(ValNode);
-                }
+                RemoveDeadChain(ValNode);
                 return;
               }
 
@@ -751,12 +1149,13 @@ namespace {
             } else {
               // AtomicFetch{Add,CLR,Or,Xor} / AtomicSwap with an effective zero constant can use wzr/xzr directly.
               if ((OrigConst & Mask) == 0) {
+                if (ValHeader->Op == OP_INLINECONSTANT && ValHeader->C<IROp_InlineConstant>()->Constant == 0) {
+                  return;
+                }
                 IREmit->SetWriteCursorBefore(CodeNode);
                 Ref Zero = IREmit->_InlineConstant(0);
                 IREmit->ReplaceNodeArgument(CodeNode, 0, Zero);
-                if (ValNode->GetUses() == 0 && !IR::HasSideEffects_[ValHeader->Op]) {
-                  IREmit->Remove(ValNode);
-                }
+                RemoveDeadChain(ValNode);
               } else if (IsDirectConst && Size < OpSize::i64Bit) {
                 // Defer narrow-constant shrinking to end of block so multi-use constants shared
                 // solely by narrow atomics also shrink cleanly into a single cheaper Constant.
@@ -768,6 +1167,10 @@ namespace {
                   .OpIdx = CurOpIdx,
                   .OrigConst = OrigConst,
                 });
+              } else if (!IsDirectConst) {
+                // Fold dead single-use pure ALU chains producing a known constant (e.g. Lshl(1, 5),
+                // Or(c1, c2), Bfi/AddShift) into one cheaper Constant.
+                TryFoldDerivedConstToConstant(CodeNode, 0, ValNode, Size, OrigConst);
               }
             }
           };
@@ -805,8 +1208,44 @@ namespace {
               }
               IROp->Op = NewOp;
               IREmit->ReplaceNodeArgument(CodeNode, 0, Replacement);
-              if (ValNode->GetUses() == 0 && !IR::HasSideEffects_[ValHeader->Op]) {
-                IREmit->Remove(ValNode);
+              RemoveDeadChain(ValNode);
+              // If stripping Not/Neg exposed a non-SRA derived constant chain (e.g. Not(Lshl(1, 5))
+              // -> AtomicFetchCLR(Lshl(1, 5))), finish folding it into InlineConstant(0) or one Constant.
+              if (!InnerIsLiveSRA) {
+                const auto* RepH = CurrentIR.GetOp<IROp_Header>(Replacement);
+                uint32_t RepReg = 0;
+                if (!IsSRAGPRLoad(RepH, RepReg)) {
+                  if (RepH->Op == OP_CONSTANT) {
+                    const uint64_t RepConst = RepH->C<IROp_Constant>()->Constant;
+                    if ((RepConst & Mask) == 0) {
+                      IREmit->SetWriteCursorBefore(CodeNode);
+                      Ref Zero = IREmit->_InlineConstant(0);
+                      IREmit->ReplaceNodeArgument(CodeNode, 0, Zero);
+                      RemoveDeadChain(Replacement);
+                    } else if (Size < OpSize::i64Bit) {
+                      PendingShrinks.push_back(PendingConstShrink {
+                        .AtomicNode = CodeNode,
+                        .ArgIdx = 0,
+                        .OrigValNode = Replacement,
+                        .Size = Size,
+                        .OpIdx = CurOpIdx,
+                        .OrigConst = RepConst,
+                      });
+                    }
+                  } else {
+                    uint64_t RepConst = 0;
+                    if (TryResolveConstValue(IROp->Args[0], Size, RepConst)) {
+                      if ((RepConst & Mask) == 0) {
+                        IREmit->SetWriteCursorBefore(CodeNode);
+                        Ref Zero = IREmit->_InlineConstant(0);
+                        IREmit->ReplaceNodeArgument(CodeNode, 0, Zero);
+                        RemoveDeadChain(Replacement);
+                      } else {
+                        TryFoldDerivedConstToConstant(CodeNode, 0, Replacement, Size, RepConst);
+                      }
+                    }
+                  }
+                }
               }
               continue;
             }
@@ -882,11 +1321,8 @@ namespace {
           uint32_t OldCost = GroupCount;
           if (IsDirect && GroupCount == First.OrigValNode->GetUses()) {
             OldCost = EstimateLoadConstantCost64(First.OrigConst) + GroupCount;
-          } else if (!IsDirect && SameOrigVal && First.OrigValNode != nullptr && GroupCount == First.OrigValNode->GetUses()) {
-            const auto* OrigH = CurrentIR.GetOp<IROp_Header>(First.OrigValNode);
-            if (!IR::HasSideEffects_[OrigH->Op] && IsMaterializedALUOp(OrigH->Op)) {
-              OldCost = GroupCount + 1;
-            }
+          } else if (!IsDirect && SameOrigVal && First.OrigValNode != nullptr) {
+            OldCost = GroupCount + EstimateDeadPureChainCost(First.OrigValNode, GroupCount);
           }
 
           uint32_t NewCost = 0;
@@ -902,9 +1338,7 @@ namespace {
                 PendingFolds[j].AtomicOp->Op = NewOp;
                 IREmit->ReplaceNodeArgument(PendingFolds[j].AtomicNode, 0, NewConstNode);
                 PendingFolds[j].AtomicNode = nullptr;
-                if (DeadVal && DeadVal->GetUses() == 0 && !IR::HasSideEffects_[CurrentIR.GetOp<IROp_Header>(DeadVal)->Op]) {
-                  IREmit->Remove(DeadVal);
-                }
+                RemoveDeadChain(DeadVal);
               }
             }
           } else {
@@ -963,9 +1397,7 @@ namespace {
                   PendingShrinks[j].AtomicNode = nullptr;
                 }
               }
-              if (OrigVal->GetUses() == 0) {
-                IREmit->Remove(OrigVal);
-              }
+              RemoveDeadChain(OrigVal);
               continue;
             }
           }

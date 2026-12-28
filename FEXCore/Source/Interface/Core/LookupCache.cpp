@@ -404,9 +404,13 @@ void LookupCache::ResizeL1(FEXCore::Core::InternalThreadState* Thread, size_t Nu
       ShrinkL1Table(Sets, CurrentSets);
     }
 
-    // Madvise the entries that we are dropping. Gives the memory back to the OS.
+    // Madvise only the committed entries that we are dropping. Gives the memory back to the OS
+    // without walking page tables over uncommitted PROT_READ tail regions.
     // They stay writable: a guest signal handler that returns restores the L1Mask from before it, which can be the larger one.
-    FEXCore::Allocator::VirtualDontNeed(Sets + NumSets, (MAX_L1_SETS - NumSets) * sizeof(L1Set), false);
+    const size_t KeptBytes = NumSets * sizeof(L1Set);
+    if (L1Committed > KeptBytes) {
+      FEXCore::Allocator::VirtualDontNeed(Sets + NumSets, L1Committed - KeptBytes, false);
+    }
   }
 
   L1PointerMask = NumSets - 1;
@@ -511,8 +515,13 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
 
 void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
-  // Clear L1 and L2 by clearing the full cache.
-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+  // Clear L1 (and L2 when enabled). When DisableL2Cache() is active, PagePointer and PageMemory
+  // are never touched, so only the committed L1 region needs VirtualDontNeed.
+  if (DisableL2Cache()) {
+    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), L1Committed, false);
+  } else {
+    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+  }
   AllocateOffset = 0;
 
   // TODO: Rename this member to avoid confusion with code caching

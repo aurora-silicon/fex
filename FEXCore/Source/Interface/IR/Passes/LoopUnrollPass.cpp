@@ -608,6 +608,10 @@ namespace {
     case OP_STOREMEMTSO:
     case OP_STOREMEMPAIR:
     case OP_VBROADCASTFROMMEM:
+    case OP_VLOADVECTOREXTEND:
+    case OP_VLOADNONTEMPORAL:
+    case OP_VSTORENONTEMPORAL:
+    case OP_VSTORENONTEMPORALPAIR:
     case OP_VLOADVECTORMASKED:
     case OP_VLOADVECTORMASKEDPAIR:
     case OP_VSTOREVECTORMASKED:
@@ -1251,8 +1255,8 @@ namespace {
     //   eliminate live partial-flag or un-sinkable carry-fixup ops (e.g. dec/inc CF rmif).
     const uint32_t NonAvxRawOpCount = RawOpCount - AvxHighCtxOpCount;
     const uint32_t MediumRawOpCount = NonAvxRawOpCount - LazyFlagOpCount;
-    const bool IsTinyBody = (EffectiveOpCount <= MaxUnroll4EffectiveBodyOps && NonAvxRawOpCount <= MaxUnroll4RawBodyOps &&
-                             GuestOpcodeCount <= MaxUnroll4GuestOpcodes);
+    const bool IsTinyBody = (EffectiveOpCount <= MaxUnroll4EffectiveBodyOps && GuestOpcodeCount <= MaxUnroll4GuestOpcodes &&
+                             (NonAvxRawOpCount <= MaxUnroll4RawBodyOps || (EffectiveOpCount <= 8 && MediumRawOpCount <= MaxUnroll4RawBodyOps)));
     const bool IsMediumUnroll2Body = (!IsTinyBody && EffectiveOpCount <= MaxUnroll2EffectiveBodyOps && MediumRawOpCount <= MaxUnroll2RawBodyOps &&
                                       GuestOpcodeCount <= MaxUnroll2GuestOpcodes && (HasMemOp || HasVectorOrFPOp) &&
                                       static_cast<uint32_t>(std::popcount(ActiveAvxHighSlotsMask)) <= MaxPinnedFPRs);
@@ -1772,18 +1776,30 @@ namespace {
           RelCond = BackedgeCond;
           BoundIsConst = true;
           BoundConst = MaskToWidth(0ULL - MaskedK, CmpWidth);
-        } else if (ProdHdr->Op == OP_ANDWITHFLAGS || ProdHdr->Op == OP_TESTNZ) {
-          // Pattern B4: `test iv, iv; jnz/jg/jge/jl/jle/jns/js L` (CF=0, OF=0 -> NEQ and signed compares).
-          if (BackedgeCond != CondClass::NEQ && BackedgeCond != CondClass::SGT && BackedgeCond != CondClass::SGE &&
-              BackedgeCond != CondClass::SLT && BackedgeCond != CondClass::SLE && BackedgeCond != CondClass::PL && BackedgeCond != CondClass::MI) {
+        } else if (ProdHdr->Op == OP_ANDWITHFLAGS || ProdHdr->Op == OP_TESTNZ || ProdHdr->Op == OP_TESTZ) {
+          // Pattern B4: `test iv, iv` / `test iv, -1` -> jnz/jg/jge/jl/jle/jns/js L
+          // (TestZ only defines ZF, so restrict OP_TESTZ to NEQ).
+          if (ProdHdr->Op == OP_TESTZ) {
+            if (BackedgeCond != CondClass::NEQ) {
+              return false;
+            }
+          } else if (BackedgeCond != CondClass::NEQ && BackedgeCond != CondClass::SGT && BackedgeCond != CondClass::SGE &&
+                     BackedgeCond != CondClass::SLT && BackedgeCond != CondClass::SLE && BackedgeCond != CondClass::PL &&
+                     BackedgeCond != CondClass::MI) {
             return false;
           }
           const OrderedNodeWrapper LHS = ProdHdr->Args[0];
           const OrderedNodeWrapper RHS = ProdHdr->Args[1];
+          const uint64_t AllOnes = MaskToWidth(~0ULL, CmpWidth);
+          uint64_t ConstVal = 0;
+          const bool RHSIsAllOnes = TryGetConstant(CurrentIR, RHS, ConstVal) && MaskToWidth(ConstVal, CmpWidth) == AllOnes;
+          const bool LHSIsAllOnes = !RHSIsAllOnes && TryGetConstant(CurrentIR, LHS, ConstVal) && MaskToWidth(ConstVal, CmpWidth) == AllOnes;
           IVMatch IV2 {};
-          if (TryMatchPostUpdateIV(LHS, CmpWidth, IV) && TryMatchPostUpdateIV(RHS, CmpWidth, IV2) && IV.Reg == IV2.Reg) {
+          if ((TryMatchPostUpdateIV(LHS, CmpWidth, IV) && (RHSIsAllOnes || (TryMatchPostUpdateIV(RHS, CmpWidth, IV2) && IV.Reg == IV2.Reg))) ||
+              (LHSIsAllOnes && TryMatchPostUpdateIV(RHS, CmpWidth, IV))) {
             IsPreUpdateCmp = false;
-          } else if (TryMatchPreUpdateIV(LHS, CmpWidth, IV) && TryMatchPreUpdateIV(RHS, CmpWidth, IV2) && IV.Reg == IV2.Reg) {
+          } else if ((TryMatchPreUpdateIV(LHS, CmpWidth, IV) && (RHSIsAllOnes || (TryMatchPreUpdateIV(RHS, CmpWidth, IV2) && IV.Reg == IV2.Reg))) ||
+                     (LHSIsAllOnes && TryMatchPreUpdateIV(RHS, CmpWidth, IV))) {
             IsPreUpdateCmp = true;
           } else {
             return false;

@@ -1419,3 +1419,333 @@ TEST_CASE("LocalMemoryForwardingOpt - signed reloads of extended fields") {
 #endif
   }
 }
+
+TEST_CASE("LocalMemoryForwardingOpt - AtomicConstantFoldPass derived ALU chains, absorbing masks, CAS, and CASPair") {
+  auto RunAtomicPass = [](auto&& Build, auto&& Verify) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+    Header.first->HasAtomicFetch = true;
+
+    Build(IREmit);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateAtomicConstantFoldPass()->Run(&IREmit);
+    Validation::CreateIRValidation()->Run(&IREmit);
+    Verify(IREmit.ViewIR(), Block);
+  };
+
+  SECTION("Direct IR: derived constant ALU chains fold into one Constant and prune dead producers") {
+    // 1. AtomicFetchOr(Lshl(1, 5), Addr) -> Constant(32), dead Lshl + constants removed.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Shift = E.IREmitterBase::_Lshl(OpSize::i32Bit, E._Constant(1), E._InlineConstant(5));
+        Ref R = E._AtomicFetchOr(OpSize::i32Bit, Shift, Addr);
+        Ref St = E._StoreRegister(R, OpSize::i64Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t LshlCount = 0;
+        size_t ConstCount = 0;
+        uint64_t ConstVal = 0;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_LSHL) {
+            ++LshlCount;
+          } else if (Op->Op == OP_CONSTANT) {
+            ++ConstCount;
+            ConstVal = Op->C<IROp_Constant>()->Constant;
+          }
+        }
+        CHECK(LshlCount == 0);
+        CHECK(ConstCount == 1);
+        CHECK(ConstVal == 32ULL);
+      });
+
+    // 2. AtomicFetchAnd(Not(Lshl(1, 5)), Addr) -> AtomicFetchCLR(Constant(32), Addr), dead Not + Lshl + constants removed.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Mask = E.IREmitterBase::_Not(OpSize::i32Bit, E.IREmitterBase::_Lshl(OpSize::i32Bit, E._Constant(1), E._InlineConstant(5)));
+        Ref R = E._AtomicFetchAnd(OpSize::i32Bit, Mask, Addr);
+        Ref St = E._StoreRegister(R, OpSize::i64Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t ClrCount = 0;
+        size_t DeadOps = 0;
+        size_t ConstCount = 0;
+        uint64_t ConstVal = 0;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_ATOMICFETCHCLR) {
+            ++ClrCount;
+          } else if (Op->Op == OP_NOT || Op->Op == OP_LSHL || Op->Op == OP_ATOMICFETCHAND) {
+            ++DeadOps;
+          } else if (Op->Op == OP_CONSTANT) {
+            ++ConstCount;
+            ConstVal = Op->C<IROp_Constant>()->Constant;
+          }
+        }
+        CHECK(ClrCount == 1);
+        CHECK(DeadOps == 0);
+        CHECK(ConstCount == 1);
+        CHECK(ConstVal == 32ULL);
+      });
+
+    // 3. AtomicFetchSub(Or(0x100, 0x20), Addr) -> AtomicFetchAdd(Constant(-0x120 & 0xFFFFFFFF), Addr), dead Or pruned.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Val = E.IREmitterBase::_Or(OpSize::i32Bit, E._Constant(0x100), E._InlineConstant(0x20));
+        Ref R = E._AtomicFetchSub(OpSize::i32Bit, Val, Addr);
+        Ref St = E._StoreRegister(R, OpSize::i64Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t AddCount = 0;
+        size_t DeadOps = 0;
+        size_t ConstCount = 0;
+        uint64_t ConstVal = 0;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_ATOMICFETCHADD) {
+            ++AddCount;
+          } else if (Op->Op == OP_OR || Op->Op == OP_ATOMICFETCHSUB) {
+            ++DeadOps;
+          } else if (Op->Op == OP_CONSTANT) {
+            ++ConstCount;
+            ConstVal = Op->C<IROp_Constant>()->Constant;
+          }
+        }
+        CHECK(AddCount == 1);
+        CHECK(DeadOps == 0);
+        CHECK(ConstCount == 1);
+        CHECK(static_cast<uint32_t>(ConstVal) == static_cast<uint32_t>(-0x120));
+      });
+
+    // 4. Absorbing masks: And(x, 0) -> InlineConstant(0); AtomicFetchAnd(Or(x, ~0)) -> AtomicFetchCLR(InlineConstant(0)).
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Dyn = E._LoadRegister(FEXCore::X86State::REG_RCX, RegClass::GPR, OpSize::i64Bit);
+        Ref Zero = E.IREmitterBase::_And(OpSize::i32Bit, Dyn, E._Constant(0));
+        Ref AllOnes = E.IREmitterBase::_Or(OpSize::i32Bit, Dyn, E._Constant(0xFFFF'FFFFULL));
+        Ref R1 = E._AtomicFetchAdd(OpSize::i32Bit, Zero, Addr);
+        Ref R2 = E._AtomicFetchAnd(OpSize::i32Bit, AllOnes, Addr);
+        Ref St = E._StoreRegister(E._Xor(OpSize::i64Bit, R1, R2), OpSize::i64Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t InlineZeroAtomics = 0;
+        size_t DeadOps = 0;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_ATOMICFETCHADD || Op->Op == OP_ATOMICFETCHCLR) {
+            const auto* ArgH = IR.GetOp<IROp_Header>(Op->Args[0]);
+            if (ArgH->Op == OP_INLINECONSTANT && ArgH->C<IROp_InlineConstant>()->Constant == 0) {
+              ++InlineZeroAtomics;
+            }
+          } else if (Op->Op == OP_AND || Op->Op == OP_OR || Op->Op == OP_ATOMICFETCHAND || Op->Op == OP_CONSTANT) {
+            ++DeadOps;
+          }
+        }
+        CHECK(InlineZeroAtomics == 2);
+        CHECK(DeadOps == 0);
+      });
+
+    // 5. Complex derived chains: Bfi + AddShift + Orlshl + Ror fold cleanly; multi-use chain is NOT duplicated.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Chain =
+          E._Orlshl(OpSize::i32Bit, E._Constant(0x03), E._AddShift(OpSize::i32Bit, E._Constant(1), E._Constant(2), ShiftType::LSL, 1), 4);
+        // 1 + (2 << 1) = 5; 0x03 | (5 << 4) = 0x53.
+        Ref R = E._AtomicFetchXor(OpSize::i32Bit, Chain, Addr);
+        Ref St = E._StoreRegister(R, OpSize::i64Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t ConstCount = 0;
+        uint64_t ConstVal = 0;
+        size_t DeadALU = 0;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_ORLSHL || Op->Op == OP_ADDSHIFT) {
+            ++DeadALU;
+          } else if (Op->Op == OP_CONSTANT) {
+            ++ConstCount;
+            ConstVal = Op->C<IROp_Constant>()->Constant;
+          }
+        }
+        CHECK(DeadALU == 0);
+        CHECK(ConstCount == 1);
+        CHECK(ConstVal == 0x53ULL);
+      });
+
+    // Multi-use guard: Lshl(1, 5) used by both AtomicFetchOr and StoreRegister must stay intact.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Shared = E.IREmitterBase::_Lshl(OpSize::i32Bit, E._Constant(1), E._Constant(5));
+        Ref R = E._AtomicFetchOr(OpSize::i32Bit, Shared, Addr);
+        Ref St1 = E._StoreRegister(Shared, OpSize::i64Bit);
+        St1->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RDX).Raw;
+        Ref St2 = E._StoreRegister(R, OpSize::i64Bit);
+        St2->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t LshlCount = 0;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_LSHL) {
+            ++LshlCount;
+          }
+        }
+        CHECK(LshlCount == 1);
+      });
+  }
+
+  SECTION("Direct IR: OP_CAS and OP_CASPAIR derived constant folding, 32-bit shrink, extract bypass, and 64-bit guard") {
+    // 1. OP_CAS derived constant chain folds to one Constant.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Exp = E._Constant(0);
+        Ref Des = E.IREmitterBase::_Lshl(OpSize::i32Bit, E._Constant(1), E._Constant(6));
+        Ref R = E._CAS(OpSize::i32Bit, Exp, Des, Addr);
+        Ref St = E._StoreRegister(R, OpSize::i64Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t LshlCount = 0;
+        bool Found64 = false;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_LSHL) {
+            ++LshlCount;
+          } else if (Op->Op == OP_CONSTANT && Op->C<IROp_Constant>()->Constant == 64ULL) {
+            Found64 = true;
+          }
+        }
+        CHECK(LshlCount == 0);
+        CHECK(Found64);
+      });
+
+    // 2. OP_CASPAIR (ElementSize == i32Bit): shrinks 64-bit constant, folds derived Lshl, bypasses single-use Bfe.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Src = E._LoadRegister(FEXCore::X86State::REG_RCX, RegClass::GPR, OpSize::i64Bit);
+        Ref ExpLo = E._Constant(0x1234'5678'0000'0005ULL);
+        Ref ExpHi = E.IREmitterBase::_Lshl(OpSize::i32Bit, E._Constant(1), E._Constant(7));
+        Ref DesLo = E._Bfe(OpSize::i64Bit, 32, 0, Src);
+        Ref DesHi = E._Constant(0x9ABC'DEF0'0000'0009ULL);
+        Ref OutLo = E._AllocateGPR(true);
+        Ref OutHi = E._AllocateGPR(true);
+        E._CASPair(OpSize::i32Bit, ExpLo, ExpHi, DesLo, DesHi, Addr, OutLo, OutHi);
+        Ref St1 = E._StoreRegister(OutLo, OpSize::i64Bit);
+        St1->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+        Ref St2 = E._StoreRegister(OutHi, OpSize::i64Bit);
+        St2->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RDX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        size_t BfeCount = 0;
+        size_t LshlCount = 0;
+        bool Found5 = false;
+        bool Found128 = false;
+        bool Found9 = false;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_BFE) {
+            ++BfeCount;
+          } else if (Op->Op == OP_LSHL) {
+            ++LshlCount;
+          } else if (Op->Op == OP_CONSTANT) {
+            const uint64_t C = Op->C<IROp_Constant>()->Constant;
+            Found5 |= (C == 5ULL);
+            Found128 |= (C == 128ULL);
+            Found9 |= (C == 9ULL);
+            CHECK((C >> 32) == 0);
+          }
+        }
+        CHECK(BfeCount == 0);
+        CHECK(LshlCount == 0);
+        CHECK(Found5);
+        CHECK(Found128);
+        CHECK(Found9);
+      });
+
+    // 3. Negative guard: OP_CASPAIR with ElementSize == i64Bit MUST NOT truncate 64-bit constants.
+    RunAtomicPass(
+      [](IREmitter& E) {
+        Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+        Ref Wide = E._Constant(0x1234'5678'0000'0005ULL);
+        Ref Zero = E._Constant(0);
+        Ref OutLo = E._AllocateGPR(true);
+        Ref OutHi = E._AllocateGPR(true);
+        E._CASPair(OpSize::i64Bit, Wide, Zero, Zero, Zero, Addr, OutLo, OutHi);
+        Ref St1 = E._StoreRegister(OutLo, OpSize::i64Bit);
+        St1->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+        Ref St2 = E._StoreRegister(OutHi, OpSize::i64Bit);
+        St2->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RDX).Raw;
+      },
+      [](const IRListView& IR, Ref Block) {
+        bool FoundWide = false;
+        for (auto [Node, Op] : IR.GetCode(Block)) {
+          if (Op->Op == OP_CONSTANT && Op->C<IROp_Constant>()->Constant == 0x1234'5678'0000'0005ULL) {
+            FoundWide = true;
+          }
+        }
+        CHECK(FoundWide);
+      });
+  }
+
+  SECTION("x86-64 ARM64 disassembly and VIXL differential parity for derived-mask atomics and cmpxchg8b") {
+    // mov eax, 1; shl eax, 5; not eax; lock and dword [rdi], eax; ret
+    const fextl::vector<uint8_t> BitClearMask {
+      0xB8, 0x01, 0x00, 0x00, 0x00, 0xC1, 0xE0, 0x05, 0xF7, 0xD0, 0xF0, 0x21, 0x07, 0xC3,
+    };
+    // mov eax, 0x10; or eax, 0x20; lock or dword [rdi], eax; ret
+    const fextl::vector<uint8_t> BitSetMask {
+      0xB8, 0x10, 0x00, 0x00, 0x00, 0x83, 0xC8, 0x20, 0xF0, 0x09, 0x07, 0xC3,
+    };
+    // mov eax, 1; lock xadd dword [rsi], eax; mov eax, 0x11; mov edx, 0x22; mov ebx, 0x33; mov ecx, 0x44; lock cmpxchg8b [rdi]; ret
+    const fextl::vector<uint8_t> CasPairWithAtomic {
+      0xB8, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1, 0x06, 0xB8, 0x11, 0x00, 0x00, 0x00, 0xBA, 0x22, 0x00,
+      0x00, 0x00, 0xBB, 0x33, 0x00, 0x00, 0x00, 0xB9, 0x44, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC7, 0x0F, 0xC3,
+    };
+
+#ifdef VIXL_DISASSEMBLER
+    {
+      OptEnv Env(OptEnvOptions {.CaptureDisasm = true, .DisableVixlIndirectCalls = true});
+      const auto& LinesClr = Env.CompileDisasm(BitClearMask, 0);
+      CHECK(CountContaining(LinesClr, "ldclral ") == 1);
+      CHECK(CountContaining(LinesClr, "swpal") == 0);
+
+      const auto& LinesOr = Env.CompileDisasm(BitSetMask, 1);
+      CHECK(CountContaining(LinesOr, "ldsetal ") == 1);
+
+      const auto& LinesCasPair = Env.CompileDisasm(CasPairWithAtomic, 2);
+      CHECK(CountContaining(LinesCasPair, "caspal ") == 1);
+    }
+#endif
+
+#ifdef VIXL_SIMULATOR
+    const auto ResClr =
+      CheckDifferentialParity(BitClearMask, {}, [](auto*, uint8_t* Base, uint64_t) { *reinterpret_cast<uint32_t*>(Base) = 0xFFFF'FFFFU; });
+    CHECK(*reinterpret_cast<const uint32_t*>(ResClr.Mem.data()) == (0xFFFF'FFFFU & ~(1U << 5)));
+
+    const auto ResOr =
+      CheckDifferentialParity(BitSetMask, {}, [](auto*, uint8_t* Base, uint64_t) { *reinterpret_cast<uint32_t*>(Base) = 0x0000'0005U; });
+    CHECK(*reinterpret_cast<const uint32_t*>(ResOr.Mem.data()) == 0x0000'0035U);
+
+    const auto ResCasPair = CheckDifferentialParity(CasPairWithAtomic, {}, [](auto*, uint8_t* Base, uint64_t) {
+      *reinterpret_cast<uint32_t*>(Base) = 0x11U;
+      *reinterpret_cast<uint32_t*>(Base + 4) = 0x22U;
+      *reinterpret_cast<uint32_t*>(Base + 128) = 0x100U;
+    });
+    CHECK(*reinterpret_cast<const uint32_t*>(ResCasPair.Mem.data()) == 0x33U);
+    CHECK(*reinterpret_cast<const uint32_t*>(ResCasPair.Mem.data() + 4) == 0x44U);
+    CHECK(*reinterpret_cast<const uint32_t*>(ResCasPair.Mem.data() + 128) == 0x101U);
+#endif
+  }
+}

@@ -1140,3 +1140,192 @@ TEST_CASE("CodeBufferMove - concurrent multi-thread CSR moves with waiting write
     Env.CTX->DestroyThread(Threads[t]);
   }
 }
+
+TEST_CASE("CodeBufferMove - lock-free L2 hits under held writer lock, 4-way MRU page cache, and Bloom invalidation") {
+  SECTION("TryFindBlockNoFP and FindBlock serve L2 hits without acquiring Map.Lock") {
+    MoveEnv Env {true};
+    GuestToHostMap Map;
+    auto& Cache = *Env.Thread->LookupCache;
+    Cache.Shared = &Map;
+    auto Guard = Env.SharedLock();
+
+    constexpr uint64_t Page = 0x4400'0000ULL;
+    constexpr uint64_t GuestA = Page + 0x20;
+    constexpr uint64_t GuestB = Page + 0x80;
+    const std::array<uint64_t, 1> Pages {Page};
+    {
+      auto WLk = Map.AcquireWriteLock();
+      Cache.AddBlockMapping(GuestA, Pages, reinterpret_cast<void*>(0x1000), WLk);
+      Cache.AddBlockMapping(GuestB, Pages, reinterpret_cast<void*>(0x2000), WLk);
+      // Drop L1-only entries so FindBlock below misses L1, allocates the L2 page, and populates L2.
+      Cache.InvalidateCache(GuestA, WLk);
+      Cache.InvalidateCache(GuestB, WLk);
+    }
+
+    // Populate L2 for GuestA and GuestB via slow-path FindBlock.
+    REQUIRE(Cache.FindBlock(Env.Thread, GuestA) == 0x1000);
+    REQUIRE(Cache.FindBlock(Env.Thread, GuestB) == 0x2000);
+
+    // Clear ONLY L1 sets for GuestA/GuestB while leaving L2 slots intact.
+    using L1Set = FEXCore::LookupCache::L1Set;
+    const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(L1Set);
+    auto* L1 = reinterpret_cast<L1Set*>(Cache.GetL1Pointer());
+    L1[FEXCore::LookupCache::HashL1Index(GuestA) & Mask] = {};
+    L1[FEXCore::LookupCache::HashL1Index(GuestB) & Mask] = {};
+
+    // Hold Map.Lock exclusively on this same thread: any attempt by TryFindBlockNoFP or FindBlock
+    // to acquire Map.Lock would either fail (NoFP) or deadlock (FindBlock). Both must hit L2 cleanly.
+    {
+      auto WriterHold = Map.AcquireWriteLock();
+      bool WakeShared = true;
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, GuestA, &WakeShared) == 0x1000);
+      CHECK_FALSE(WakeShared);
+      CHECK(Cache.LookupL1(GuestA) == 0x1000);
+
+      CHECK(Cache.FindBlock(Env.Thread, GuestB) == 0x2000);
+      CHECK(Cache.LookupL1(GuestB) == 0x2000);
+
+      // Cold-page L2 miss under held writer lock must also return 0 without touching Map.Lock or leaving WakeShared dirty.
+      WakeShared = true;
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, Page + 0x40000ULL, &WakeShared) == 0);
+      CHECK_FALSE(WakeShared);
+    }
+  }
+
+  SECTION("4-way MRU CachedCodePages hint accelerates rotating 4-page NoFP L3 lookups and stays safe across rehash/erase") {
+    MoveEnv Env {false}; // L2 disabled so L1 misses go straight to L3 + CachedCodePages
+    GuestToHostMap Map;
+    auto& Cache = *Env.Thread->LookupCache;
+    Cache.Shared = &Map;
+
+    constexpr uint64_t BasePage = 0x4500'0000ULL;
+    constexpr size_t HotPages = 4;
+    std::array<uint64_t, HotPages> HotGuests {};
+    std::array<uint64_t, HotPages> HotHosts {};
+
+    {
+      auto Guard = Env.SharedLock();
+      auto WLk = Map.AcquireWriteLock();
+      for (size_t i = 0; i < HotPages; ++i) {
+        const uint64_t Page = BasePage + (i << 12);
+        HotGuests[i] = Page + 0x40;
+        HotHosts[i] = 0x9000'0000ULL + (i << 8);
+        Cache.AddBlockMapping(HotGuests[i], std::array {Page}, reinterpret_cast<void*>(HotHosts[i]), WLk);
+      }
+      // Insert 128 additional pages to force CachedCodePages rehashes.
+      for (size_t i = HotPages; i < 132; ++i) {
+        const uint64_t Page = BasePage + (i << 12);
+        Cache.AddBlockMapping(Page + 0x10, std::array {Page}, reinterpret_cast<void*>(0x9100'0000ULL + (i << 6)), WLk);
+      }
+    }
+
+    using L1Set = FEXCore::LookupCache::L1Set;
+    {
+      auto Guard = Env.SharedLock();
+      const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(L1Set);
+      auto* L1 = reinterpret_cast<L1Set*>(Cache.GetL1Pointer());
+
+      // Repeatedly evict L1 and rotate across all 4 hot pages via TryFindBlockNoFP
+      // (stay under SAMPLE_CHECK_STRIDE=32 on x86-64 where steady_clock sampling returns 0).
+      for (int Round = 0; Round < 6; ++Round) {
+        for (size_t i = 0; i < HotPages; ++i) {
+          L1[FEXCore::LookupCache::HashL1Index(HotGuests[i]) & Mask] = {};
+          bool WakeShared = true;
+          REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, HotGuests[i], &WakeShared) == HotHosts[i]);
+          CHECK_FALSE(WakeShared);
+        }
+      }
+    }
+
+    // Invalidate pages 1 and 2 (forcing CachedCodePages erases that shift dense indices), then verify safety.
+    {
+      auto Guard = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      REQUIRE(Cache.InvalidateCacheRange(BasePage + 0x1000ULL, 0x2000ULL));
+    }
+    {
+      auto Guard = Env.SharedLock();
+      const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(L1Set);
+      auto* L1 = reinterpret_cast<L1Set*>(Cache.GetL1Pointer());
+      for (size_t i = 0; i < HotPages; ++i) {
+        L1[FEXCore::LookupCache::HashL1Index(HotGuests[i]) & Mask] = {};
+      }
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, HotGuests[0]) == HotHosts[0]);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, HotGuests[1]) == 0);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, HotGuests[2]) == 0);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, HotGuests[3]) == HotHosts[3]);
+    }
+  }
+
+  SECTION("Bloom-filtered 64-page range invalidation, L1Cleared skip, ResizeL1 shrink, and ClearThreadLocalCaches") {
+    MoveEnv Env {false};
+    GuestToHostMap Map;
+    auto& Cache = *Env.Thread->LookupCache;
+    Cache.Shared = &Map;
+
+    constexpr uint64_t BasePage = 0x4600'0000ULL;
+    constexpr size_t TotalPages = 600;
+    {
+      auto Guard = Env.SharedLock();
+      auto WLk = Map.AcquireWriteLock();
+      for (size_t p = 0; p < TotalPages; ++p) {
+        const uint64_t Page = BasePage + (p << 12);
+        Cache.AddBlockMapping(Page + 0x20, std::array {Page}, reinterpret_cast<void*>(0xA000'0000ULL + (p << 6)), WLk);
+      }
+    }
+
+    // Invalidate 64 pages in the middle: 64 <= 256 && 64*4 < 600 -> Bloom-filtered probe loop.
+    {
+      auto Guard = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      REQUIRE(Cache.InvalidateCacheRange(BasePage + (200ULL << 12), 64ULL << 12));
+      // Uncached range of 64 pages returns false via Bloom filter.
+      CHECK_FALSE(Cache.InvalidateCacheRange(BasePage + (1000ULL << 12), 64ULL << 12));
+    }
+
+    {
+      auto Guard = Env.SharedLock();
+      // Neighbor pages 199 and 264 remain cached in CachedCodePages; invalidated pages 200..263 return 0.
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (199ULL << 12) + 0x20) == 0xA000'0000ULL + (199ULL << 6));
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (200ULL << 12) + 0x20) == 0);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (263ULL << 12) + 0x20) == 0);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (264ULL << 12) + 0x20) == 0xA000'0000ULL + (264ULL << 6));
+    }
+
+    // L1Cleared skip path: InvalidateAllCachedCode sets L1Cleared; subsequent range/entry invalidations stay coherent.
+    {
+      auto Guard = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      Cache.InvalidateAllCachedCode();
+      REQUIRE(Cache.InvalidateCacheRange(BasePage + (10ULL << 12), 4ULL << 12));
+      const std::array<uint64_t, 1> DropEntry {BasePage + (20ULL << 12) + 0x20};
+      const std::array<uint64_t, 1> DropPage {(BasePage + (20ULL << 12)) >> 12};
+      REQUIRE(Cache.InvalidateCacheEntries(DropEntry, DropPage));
+    }
+    {
+      auto Guard = Env.SharedLock();
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (10ULL << 12) + 0x20) == 0);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (20ULL << 12) + 0x20) == 0);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (21ULL << 12) + 0x20) == 0xA000'0000ULL + (21ULL << 6));
+    }
+
+    // ResizeL1 grow + shrink (VirtualDontNeed bounded by L1Committed) + ClearThreadLocalCaches with L2 disabled.
+    {
+      auto Guard = Env.SharedLock();
+      Cache.ResizeL1(Env.Thread, FEXCore::LookupCache::MIN_L1_SETS * 4);
+      CHECK(Cache.LookupL1(BasePage + (21ULL << 12) + 0x20) == 0xA000'0000ULL + (21ULL << 6));
+
+      Cache.ResizeL1(Env.Thread, FEXCore::LookupCache::MIN_L1_SETS);
+      CHECK(Cache.LookupL1(BasePage + (21ULL << 12) + 0x20) == 0xA000'0000ULL + (21ULL << 6));
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (21ULL << 12) + 0x20) == 0xA000'0000ULL + (21ULL << 6));
+    }
+    {
+      auto Guard = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      Cache.ClearThreadLocalCaches(Map.AcquireWriteLock());
+    }
+    {
+      auto Guard = Env.SharedLock();
+      CHECK(Cache.LookupL1(BasePage + (21ULL << 12) + 0x20) == 0);
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (21ULL << 12) + 0x20) == 0);
+      // Slow-path FindBlock still re-populates cleanly after ClearThreadLocalCaches.
+      CHECK(Cache.FindBlock(Env.Thread, BasePage + (21ULL << 12) + 0x20) == 0xA000'0000ULL + (21ULL << 6));
+    }
+  }
+}
