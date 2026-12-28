@@ -118,6 +118,7 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::BiDirectionalLabel LoopTop {};
 #ifdef ARCHITECTURE_arm64ec
   ARMEmitter::BiDirectionalLabel LoopTopECCheck {};
+  ARMEmitter::BiDirectionalLabel LoopTopECCheckNoL1 {};
 #endif
   ARMEmitter::BiDirectionalLabel l_CheckTF {};
   ARMEmitter::BiDirectionalLabel l_AfterTFCheck {};
@@ -223,14 +224,14 @@ void Dispatcher::EmitDispatcher() {
     (void)Bind(&l_CallTryWay1);
     ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, sizeof(LookupCache::LookupCacheEntry));
     sub(TMP2, TMP2, RipReg);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_AfterTFCheck);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_AfterTFCheck);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, DisableL2Cache() ? &NoBlock : &l_AfterTFCheck);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, DisableL2Cache() ? &NoBlock : &l_AfterTFCheck);
 
     (void)Bind(&l_CallL1Hit);
     // `blr` pushes l_ExitReturnToEC onto the CPU HW RAS to match the callback's `ret TMP2`.
     blr(TMP4);
   } else {
-    (void)b(&l_AfterTFCheck);
+    (void)b(DisableL2Cache() ? &NoBlock : &l_AfterTFCheck);
   }
 
   (void)Bind(&l_ExitReturnToEC);
@@ -831,6 +832,19 @@ void Dispatcher::EmitDispatcher() {
 
 #ifdef ARCHITECTURE_arm64ec
   {
+    // Entry for ARM64EC L1 misses that already proved RFLAG_TF == 0 and probed the 2-way L1:
+    // check PEB->EcCodeBitMap once; non-EC targets jump straight to NoBlock/l_AfterTFCheck
+    // (skipping LoopTop's redundant TF check and duplicate 2-way L1 probe), while native EC
+    // targets fall straight through into l_CacheNativeECTrampoline with zero extra branches.
+    (void)Bind(&LoopTopECCheckNoL1);
+    ldr(TMP1, ARMEmitter::XReg::x18, TEB_PEB_OFFSET);
+    ldr(TMP1, TMP1, PEB_EC_CODE_BITMAP_OFFSET);
+    lsr(ARMEmitter::Size::i64Bit, TMP2, RipReg, 18);
+    ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
+    lsr(ARMEmitter::Size::i64Bit, TMP2, RipReg, 12);
+    lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+    (void)tbz(TMP1, 0, DisableL2Cache() ? &NoBlock : &l_AfterTFCheck);
+
     (void)Bind(&l_CacheNativeECTrampoline);
     // Out-of-line cold indirect-native-EC trampoline caching:
     // Reached only when a native ARM64EC target missed L1 with RFLAG_TF == 0.
@@ -888,11 +902,13 @@ void Dispatcher::EmitDispatcher() {
     br(TMP3);
 
     // L1 miss: TMP1 already holds State.rip, avoiding a store-to-load reload from State.rip
-    // and (when L2 is disabled on non-EC) avoiding a duplicate 2-way L1 probe in LoopTop.
+    // and avoiding a duplicate 2-way L1 probe in LoopTop when TF == 0.
     (void)Bind(&l_Miss);
     mov(RipReg, TMP1);
 #ifdef ARCHITECTURE_arm64ec
-    (void)b(&LoopTopECCheck);
+    ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTopECCheck);
+    (void)b(&LoopTopECCheckNoL1);
 #else
     if (DisableL2Cache()) {
       ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
@@ -1150,7 +1166,7 @@ void Dispatcher::EmitDispatcher() {
     sub(TMP4, TMP4, TMP3);
     if (rip_offset == 0) {
 #ifdef ARCHITECTURE_arm64ec
-      (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &LoopTopECCheck);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &LoopTopECCheckNoL1);
 #else
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, DisableL2Cache() ? &NoBlock : &l_AfterTFCheck);
 #endif
@@ -1949,31 +1965,30 @@ void Dispatcher::EmitF64Sin(F64TrigShared& S) {
   fmls(ARMEmitter::SubRegSize::i64Bit, V4.Q(), VTMP2.Q(), V3.Q(), 0); // r -= n * pi_2
   fmls(ARMEmitter::SubRegSize::i64Bit, V4.Q(), VTMP2.Q(), V3.Q(), 1); // r -= n * pi_3
 
-  // r^2, r^4.
+  // r^2 in V5.d[0], stash r in V5.d[1] (zero GPR fmov), r^4 in V3.d[0].
   fmul(V5.D(), V4.D(), V4.D());
-  fmov(ARMEmitter::Size::i64Bit, TMP2, V4.D());
+  ins(ARMEmitter::SubRegSize::i64Bit, V5, 1, V4, 0);
   fmul(V3.D(), V5.D(), V5.D());
 
-  // Estrin polynomial: p = c0 + r2*c1 + r4*(c2 + r2*c3) + r8*(c4 + r2*c5 + r4*c6).
-  ldr(VTMP1.D(), &S.C0);
-  ldr(VTMP2.D(), &S.C1);
-  fmadd(VTMP1.D(), V5.D(), VTMP2.D(), VTMP1.D()); // p01 = c0 + r2*c1
+  // 2-wide transposed SIMD Estrin polynomial:
+  //   p03 = (c0 + r2*c1) + r4*(c2 + r2*c3),  p46 = (c4 + r2*c5) + r4*c6
+  //   p06 = p03 + r8*p46
+  // S.C0 = {c0, c4}, S.C1 = {c1, c5}, S.C2 = {c2, c6}, S.C3 = {c3, 0.0}.
+  ldr(VTMP1.Q(), &S.C0);
+  ldr(VTMP2.Q(), &S.C1);
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), VTMP2.Q(), V5.Q(), 0); // {p01, p45}
 
-  ldr(VTMP2.D(), &S.C2);
-  ldr(V2.D(), &S.C3);
-  fmadd(VTMP2.D(), V5.D(), V2.D(), VTMP2.D()); // p23 = c2 + r2*c3
+  ldr(V2.Q(), &S.C2);
+  ldr(V4.Q(), &S.C3);
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), V4.Q(), V5.Q(), 0); // {p23, c6}
 
-  ldr(V2.D(), &S.C4);
-  ldr(V4.D(), &S.C5);
-  fmadd(V2.D(), V5.D(), V4.D(), V2.D()); // p45 = c4 + r2*c5
-
-  ldr(V4.D(), &S.C6);
-  fmadd(V2.D(), V3.D(), V4.D(), V2.D());          // p46 = p45 + r4*c6
-  fmadd(VTMP2.D(), V3.D(), V2.D(), VTMP2.D());    // p26 = p23 + r4*p46
-  fmadd(VTMP1.D(), V3.D(), VTMP2.D(), VTMP1.D()); // p06 = p01 + r4*p26
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), V2.Q(), V3.Q(), 0); // {p03, p46}
+  fmul(V3.D(), V3.D(), V3.D());                                       // r8 = r4 * r4
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V2, VTMP1, 1);               // p46
+  fmadd(VTMP1.D(), V3.D(), V2.D(), VTMP1.D());                        // p06 = p03 + r8*p46
 
   // y = r + r^3 * p06.
-  fmov(ARMEmitter::Size::i64Bit, V4.D(), TMP2);
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V4, V5, 1);
   fmul(V5.D(), V5.D(), V4.D());
   fmadd(VTMP1.D(), V5.D(), VTMP1.D(), V4.D());
 
@@ -1996,7 +2011,7 @@ void Dispatcher::EmitF64Sin(F64TrigShared& S) {
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   ret();
 
-  // Shared constant pool for EmitF64Cos and EmitF64Sin.
+  // Shared constant pool for EmitF64Cos and EmitF64Sin (16-byte aligned Q-pairs for 2-wide Estrin).
   Align(16);
   (void)Bind(&S.InvPiPi1);
   dc64(0x3FD4'5F30'6DC9'C883ULL); // inv_pi
@@ -2006,18 +2021,16 @@ void Dispatcher::EmitF64Sin(F64TrigShared& S) {
   dc64(0x395C'1CD1'2902'4E09ULL); // pi_3
   (void)Bind(&S.C0);
   dc64(0xBFC5'5555'5555'547BULL); // c0
+  dc64(0xBE5A'E633'9199'87C6ULL); // c4
   (void)Bind(&S.C1);
   dc64(0x3F81'1111'1110'8A4DULL); // c1
+  dc64(0x3DE6'0E27'7AE0'7CECULL); // c5
   (void)Bind(&S.C2);
   dc64(0xBF2A'01A0'1993'6F27ULL); // c2
+  dc64(0xBD69'E954'0300'A100ULL); // c6
   (void)Bind(&S.C3);
   dc64(0x3EC7'1DE3'7A97'D93EULL); // c3
-  (void)Bind(&S.C4);
-  dc64(0xBE5A'E633'9199'87C6ULL); // c4
-  (void)Bind(&S.C5);
-  dc64(0x3DE6'0E27'7AE0'7CECULL); // c5
-  (void)Bind(&S.C6);
-  dc64(0xBD69'E954'0300'A100ULL); // c6
+  dc64(0x0000'0000'0000'0000ULL); // 0.0
 }
 
 void Dispatcher::EmitF64Tan() {
@@ -2029,8 +2042,8 @@ void Dispatcher::EmitF64Tan() {
   constexpr auto V5 = ARMEmitter::VReg::v5;
 
   ARMEmitter::ForwardLabel Fallback, NonZero;
-  ARMEmitter::ForwardLabel TwoOverPiHalfPi0Label, HalfPi1Label;
-  ARMEmitter::ForwardLabel C0Label, C1Label, C2Label, C3Label, C4Label, C5Label, C6Label, C7Label, C8Label;
+  ARMEmitter::ForwardLabel TwoOverPiHalfPi0Label, HalfPi1Label, C8PairLabel;
+  ARMEmitter::ForwardLabel C04Label, C15Label, C26Label, C37Label;
 
   // tan(+/-0) = +/-0 (zero spill, zero NZCV touch).
   fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
@@ -2062,38 +2075,31 @@ void Dispatcher::EmitF64Tan() {
   fmov(ARMEmitter::ScalarRegSize::i64Bit, V2, 0.5f);
   fmul(V4.D(), V4.D(), V2.D());
 
-  // r^2 in V5, r^4 in V3, r bits stashed in TMP2.
+  // r^2 in V5.d[0], stash r in V5.d[1] (zero GPR fmov), r^4 in V3.d[0].
   fmul(V5.D(), V4.D(), V4.D());
-  fmov(ARMEmitter::Size::i64Bit, TMP2, V4.D());
+  ins(ARMEmitter::SubRegSize::i64Bit, V5, 1, V4, 0);
   fmul(V3.D(), V5.D(), V5.D());
 
-  // Estrin polynomial: p = (C0 + r2*C1 + r4*(C2 + r2*C3)) + r8*(C4 + r2*C5 + r4*(C6 + r2*C7 + r4*C8)).
-  ldr(V4.D(), &C6Label);
-  ldr(VTMP1.D(), &C7Label);
-  fmadd(V4.D(), V5.D(), VTMP1.D(), V4.D()); // p67 = C6 + r2*C7
+  // 2-wide transposed SIMD Estrin polynomial:
+  //   p03 = (C0 + r2*C1) + r4*(C2 + r2*C3),  p48 = (C4 + r2*C5) + r4*((C6 + r2*C7) + r4*C8)
+  //   p08 = p03 + r8*p48
+  ldr(VTMP1.Q(), &C04Label);                                             // {C0, C4}
+  ldr(VTMP2.Q(), &C15Label);                                             // {C1, C5}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), VTMP2.Q(), V5.Q(), 0); // {p01, p45}
 
-  ldr(V2.D(), &C4Label);
-  ldr(VTMP1.D(), &C5Label);
-  fmadd(V2.D(), V5.D(), VTMP1.D(), V2.D()); // p45 = C4 + r2*C5
+  ldr(V2.Q(), &C26Label);                                             // {C2, C6}
+  ldr(V4.Q(), &C37Label);                                             // {C3, C7}
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), V4.Q(), V5.Q(), 0);    // {p23, p67}
+  ldr(VTMP2.Q(), &C8PairLabel);                                       // {0.0, C8}
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), VTMP2.Q(), V3.Q(), 0); // {p23, p68}
 
-  ldr(VTMP2.D(), &C8Label);
-  fmadd(V4.D(), V3.D(), VTMP2.D(), V4.D()); // p68 = p67 + r4*C8
-  fmadd(V2.D(), V3.D(), V4.D(), V2.D());    // p48 = p45 + r4*p68
-
-  ldr(VTMP1.D(), &C0Label);
-  ldr(V4.D(), &C1Label);
-  fmadd(VTMP1.D(), V5.D(), V4.D(), VTMP1.D()); // p01 = C0 + r2*C1
-
-  ldr(VTMP2.D(), &C2Label);
-  ldr(V4.D(), &C3Label);
-  fmadd(VTMP2.D(), V5.D(), V4.D(), VTMP2.D()); // p23 = C2 + r2*C3
-
-  fmadd(VTMP1.D(), V3.D(), VTMP2.D(), VTMP1.D()); // p03 = p01 + r4*p23
-  fmul(V3.D(), V3.D(), V3.D());                   // r8 = r4 * r4
-  fmadd(VTMP1.D(), V3.D(), V2.D(), VTMP1.D());    // p08 = p03 + r8*p48
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), V2.Q(), V3.Q(), 0); // {p03, p48}
+  fmul(V3.D(), V3.D(), V3.D());                                       // r8 = r4 * r4
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V2, VTMP1, 1);               // p48
+  fmadd(VTMP1.D(), V3.D(), V2.D(), VTMP1.D());                        // p08 = p03 + r8*p48
 
   // t = r + r^3 * p08.
-  fmov(ARMEmitter::Size::i64Bit, V4.D(), TMP2);
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V4, V5, 1);
   fmul(V5.D(), V5.D(), V4.D());
   fmadd(V4.D(), V5.D(), VTMP1.D(), V4.D());
 
@@ -2129,31 +2135,28 @@ void Dispatcher::EmitF64Tan() {
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   ret();
 
-  // Constant pool.
+  // Constant pool (16-byte aligned Q-pairs for 2-wide transposed Estrin).
   Align(16);
   (void)Bind(&TwoOverPiHalfPi0Label);
   dc64(0x3FE4'5F30'6DC9'C883ULL); // two_over_pi
   dc64(0x3FF9'21FB'5444'2D18ULL); // half_pi[0]
+  (void)Bind(&C8PairLabel);
+  dc64(0x0000'0000'0000'0000ULL); // 0.0
+  dc64(0x3F34'E4FD'1414'7622ULL); // C8
+  (void)Bind(&C04Label);
+  dc64(0x3FD5'5555'5555'5556ULL); // C0
+  dc64(0x3F82'26E5'E5EC'DFA3ULL); // C4
+  (void)Bind(&C15Label);
+  dc64(0x3FC1'1111'1111'0A63ULL); // C1
+  dc64(0x3F6D'6C7D'DBF8'7047ULL); // C5
+  (void)Bind(&C26Label);
+  dc64(0x3FAB'A1BA'1BB4'6414ULL); // C2
+  dc64(0x3F57'EA75'D05B'583EULL); // C6
+  (void)Bind(&C37Label);
+  dc64(0x3F96'64F4'7E5B'5445ULL); // C3
+  dc64(0x3F42'89F2'2964'A03CULL); // C7
   (void)Bind(&HalfPi1Label);
   dc64(0x3C91'A626'3314'5C07ULL); // half_pi[1]
-  (void)Bind(&C0Label);
-  dc64(0x3FD5'5555'5555'5556ULL); // C0
-  (void)Bind(&C1Label);
-  dc64(0x3FC1'1111'1111'0A63ULL); // C1
-  (void)Bind(&C2Label);
-  dc64(0x3FAB'A1BA'1BB4'6414ULL); // C2
-  (void)Bind(&C3Label);
-  dc64(0x3F96'64F4'7E5B'5445ULL); // C3
-  (void)Bind(&C4Label);
-  dc64(0x3F82'26E5'E5EC'DFA3ULL); // C4
-  (void)Bind(&C5Label);
-  dc64(0x3F6D'6C7D'DBF8'7047ULL); // C5
-  (void)Bind(&C6Label);
-  dc64(0x3F57'EA75'D05B'583EULL); // C6
-  (void)Bind(&C7Label);
-  dc64(0x3F42'89F2'2964'A03CULL); // C7
-  (void)Bind(&C8Label);
-  dc64(0x3F34'E4FD'1414'7622ULL); // C8
 }
 
 void Dispatcher::EmitF64Scale() {
@@ -2205,8 +2208,7 @@ void Dispatcher::EmitF64F2XM1() {
   constexpr auto V5 = ARMEmitter::VReg::v5;
 
   ARMEmitter::ForwardLabel Fallback, NonZero;
-  ARMEmitter::ForwardLabel C1Label, C2Label, C3Label, C4Label, C5Label, C6Label;
-  ARMEmitter::ForwardLabel C7Label, C8Label, C9Label, C10Label, C11Label, C12Label, C13Label;
+  ARMEmitter::ForwardLabel C15Label, C26Label, C37Label, C48Label, C911Label, C1012Label, C13SoloLabel;
 
   // 2^(+/-0.0) - 1 = +/-0.0 (zero spill, zero NZCV touch).
   fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
@@ -2225,65 +2227,51 @@ void Dispatcher::EmitF64F2XM1() {
   stp<ARMEmitter::IndexType::PRE>(ARMEmitter::QReg::q2, ARMEmitter::QReg::q3, ARMEmitter::Reg::rsp, -64);
   stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QReg::q4, ARMEmitter::QReg::q5, ARMEmitter::Reg::rsp, 32);
 
-  // Argument reduction: n = round(x), r = x - n in V5.
+  // Argument reduction: n = round(x), r = x - n in V5.d[0], r^2 in V3.d[0], r^4 in V4.d[0].
   frinta(VTMP2.D(), VTMP1.D());
   fcvtzs(ARMEmitter::Size::i64Bit, TMP1, VTMP2.D());
   fsub(V5.D(), VTMP1.D(), VTMP2.D());
+  fmul(V3.D(), V5.D(), V5.D());
+  fmul(V4.D(), V3.D(), V3.D());
 
-  // scale = 2^n (TMP1), scale_m1 = 2^n - 1 (TMP3).
+  // scale = 2^n stashed in V3.d[1], scale_m1 = 2^n - 1 stashed in V5.d[1] (zero GPR fmov round-trips).
   add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1023);
   lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, 52);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP1);
   fmov(ARMEmitter::ScalarRegSize::i64Bit, VTMP1, 1.0f);
   fsub(VTMP1.D(), VTMP2.D(), VTMP1.D());
-  fmov(ARMEmitter::Size::i64Bit, TMP3, VTMP1.D());
+  ins(ARMEmitter::SubRegSize::i64Bit, V3, 1, VTMP2, 0);
+  ins(ARMEmitter::SubRegSize::i64Bit, V5, 1, VTMP1, 0);
 
-  // r^2 in V3, r^4 in V4.
-  fmul(V3.D(), V5.D(), V5.D());
-  fmul(V4.D(), V3.D(), V3.D());
+  // 2-wide transposed SIMD Estrin polynomial:
+  //   p1_8  = ((C1 + r*C2) + r^2*(C3 + r*C4)) + r^4*((C5 + r*C6) + r^2*(C7 + r*C8)) -> V2.d[0]
+  //   p9_13 = ((C9 + r*C10) + r^2*(C11 + r*C12)) + r^4*C13                           -> VTMP1.d[0]
+  //   p1_13 = p1_8 + r^8*p9_13
+  ldr(VTMP1.Q(), &C15Label);                                             // {C1, C5}
+  ldr(VTMP2.Q(), &C26Label);                                             // {C2, C6}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), VTMP2.Q(), V5.Q(), 0); // {p12, p56}
+  ldr(V2.Q(), &C37Label);                                                // {C3, C7}
+  ldr(VTMP2.Q(), &C48Label);                                             // {C4, C8}
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), VTMP2.Q(), V5.Q(), 0);    // {p34, p78}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), V2.Q(), V3.Q(), 0);    // {p1_4, p5_8}
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V2, VTMP1, 1);                  // p5_8
+  fmadd(V2.D(), V4.D(), V2.D(), VTMP1.D());                              // p1_8 = p1_4 + r^4*p5_8
 
-  // Estrin polynomial:
-  //   p1_4  = (C1 + r*C2) + r^2*(C3 + r*C4)                     -> TMP2
-  //   p5_8  = (C5 + r*C6) + r^2*(C7 + r*C8)                     -> V2
-  //   p9_13 = ((C9 + r*C10) + r^2*(C11 + r*C12)) + r^4*C13      -> VTMP1
-  //   p1_13 = p1_4 + r^4*(p5_8 + r^4*p9_13)
-  ldr(VTMP1.D(), &C1Label);
-  ldr(VTMP2.D(), &C2Label);
-  fmadd(VTMP1.D(), V5.D(), VTMP2.D(), VTMP1.D());
-  ldr(V2.D(), &C3Label);
-  ldr(VTMP2.D(), &C4Label);
-  fmadd(V2.D(), V5.D(), VTMP2.D(), V2.D());
-  fmadd(VTMP1.D(), V3.D(), V2.D(), VTMP1.D());
-  fmov(ARMEmitter::Size::i64Bit, TMP2, VTMP1.D()); // p1_4
-
-  ldr(V2.D(), &C5Label);
-  ldr(VTMP2.D(), &C6Label);
-  fmadd(V2.D(), V5.D(), VTMP2.D(), V2.D());
-  ldr(VTMP1.D(), &C7Label);
-  ldr(VTMP2.D(), &C8Label);
-  fmadd(VTMP1.D(), V5.D(), VTMP2.D(), VTMP1.D());
-  fmadd(V2.D(), V3.D(), VTMP1.D(), V2.D()); // p5_8
-
-  ldr(VTMP1.D(), &C9Label);
-  ldr(VTMP2.D(), &C10Label);
-  fmadd(VTMP1.D(), V5.D(), VTMP2.D(), VTMP1.D());
-  ldr(VTMP2.D(), &C11Label);
-  fmov(ARMEmitter::Size::i64Bit, TMP4, V2.D()); // stash p5_8 temporarily
-  ldr(V2.D(), &C12Label);
-  fmadd(VTMP2.D(), V5.D(), V2.D(), VTMP2.D());
-  fmadd(VTMP1.D(), V3.D(), VTMP2.D(), VTMP1.D());
-  ldr(VTMP2.D(), &C13Label);
+  ldr(VTMP1.Q(), &C911Label);                                            // {C9, C11}
+  ldr(VTMP2.Q(), &C1012Label);                                           // {C10, C12}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), VTMP2.Q(), V5.Q(), 0); // {p910, p1112}
+  dup(ARMEmitter::ScalarRegSize::i64Bit, VTMP2, VTMP1, 1);               // p1112
+  fmadd(VTMP1.D(), V3.D(), VTMP2.D(), VTMP1.D());                        // p9_12
+  ldr(VTMP2.D(), &C13SoloLabel);
   fmadd(VTMP1.D(), V4.D(), VTMP2.D(), VTMP1.D()); // p9_13
 
-  fmov(ARMEmitter::Size::i64Bit, V2.D(), TMP4);    // p5_8
-  fmadd(V2.D(), V4.D(), VTMP1.D(), V2.D());        // p5_13 = p5_8 + r^4*p9_13
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2); // p1_4
-  fmadd(VTMP1.D(), V4.D(), V2.D(), VTMP1.D());     // p1_13 = p1_4 + r^4*p5_13
+  fmul(V4.D(), V4.D(), V4.D());                // r^8
+  fmadd(VTMP1.D(), V4.D(), VTMP1.D(), V2.D()); // p1_13 = p1_8 + r^8*p9_13
 
   // q = r * p1_13, then result = scale * q + scale_m1.
   fmul(VTMP1.D(), V5.D(), VTMP1.D());
-  fmov(ARMEmitter::Size::i64Bit, V2.D(), TMP1);
-  fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP3);
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V2, V3, 1);
+  dup(ARMEmitter::ScalarRegSize::i64Bit, VTMP2, V5, 1);
   fmadd(VTMP1.D(), V2.D(), VTMP1.D(), VTMP2.D());
 
   // Restore q2-q5 and return.
@@ -2300,40 +2288,34 @@ void Dispatcher::EmitF64F2XM1() {
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   ret();
 
-  // Constant pool
+  // Constant pool (16-byte aligned Q-pairs for 2-wide transposed Estrin).
   Align(16);
-  (void)Bind(&C1Label);
-  dc64(0x3FE6'2E42'FEFA'39EFULL); // ln(2)
-  (void)Bind(&C2Label);
-  dc64(0x3FCE'BFBD'FF82'C58EULL);
-  (void)Bind(&C3Label);
-  dc64(0x3FAC'6B08'D704'A0BEULL);
-  (void)Bind(&C4Label);
-  dc64(0x3F83'B2AB'6FBA'4E76ULL);
-  (void)Bind(&C5Label);
-  dc64(0x3F55'D87F'E78A'672FULL);
-  (void)Bind(&C6Label);
-  dc64(0x3F24'3091'2F86'C785ULL);
-  (void)Bind(&C7Label);
-  dc64(0x3EEF'FCBF'C588'B0C2ULL);
-  (void)Bind(&C8Label);
-  dc64(0x3EB6'2C02'23A5'C821ULL);
-  (void)Bind(&C9Label);
-  dc64(0x3E7B'5253'D395'E7C0ULL);
-  (void)Bind(&C10Label);
-  dc64(0x3E3E'4CF5'158B'8EC5ULL);
-  (void)Bind(&C11Label);
-  dc64(0x3DFE'8CAC'7351'BB20ULL);
-  (void)Bind(&C12Label);
-  dc64(0x3DBC'3BD6'50FC'2981ULL);
-  (void)Bind(&C13Label);
-  dc64(0x3D78'1619'3166'D0F5ULL);
+  (void)Bind(&C15Label);
+  dc64(0x3FE6'2E42'FEFA'39EFULL); // C1 = ln(2)
+  dc64(0x3F55'D87F'E78A'672FULL); // C5
+  (void)Bind(&C26Label);
+  dc64(0x3FCE'BFBD'FF82'C58EULL); // C2
+  dc64(0x3F24'3091'2F86'C785ULL); // C6
+  (void)Bind(&C37Label);
+  dc64(0x3FAC'6B08'D704'A0BEULL); // C3
+  dc64(0x3EEF'FCBF'C588'B0C2ULL); // C7
+  (void)Bind(&C48Label);
+  dc64(0x3F83'B2AB'6FBA'4E76ULL); // C4
+  dc64(0x3EB6'2C02'23A5'C821ULL); // C8
+  (void)Bind(&C911Label);
+  dc64(0x3E7B'5253'D395'E7C0ULL); // C9
+  dc64(0x3DFE'8CAC'7351'BB20ULL); // C11
+  (void)Bind(&C1012Label);
+  dc64(0x3E3E'4CF5'158B'8EC5ULL); // C10
+  dc64(0x3DBC'3BD6'50FC'2981ULL); // C12
+  (void)Bind(&C13SoloLabel);
+  dc64(0x3D78'1619'3166'D0F5ULL); // C13
 }
 
-// JIT-inlined double-precision atan2 for the F64 reduced precision x87 path.
+// JIT-inlined double-precision atan2 for the F64 reduced precision x87 path (100% flagless).
 // Input: VTMP1 = y, VTMP2 = x. Output: VTMP1 = atan2(y, x).
-// Algorithm: 20-term Estrin polynomial from ARM optimized-routines atan_data.c.
-// atan(z) = z + z^3 * P(z^2), with range reduction to [0,1] and quadrant adjustment.
+// Algorithm: 20-term 2-wide SIMD Estrin polynomial from ARM optimized-routines atan_data.c.
+// atan(z) = z + z^3 * P(z^2), with flagless range reduction to [0,1] and quadrant adjustment.
 void Dispatcher::EmitF64Atan() {
   F64AtanHandlerAddress = GetCursorAddress<uint64_t>();
 
@@ -2345,86 +2327,92 @@ void Dispatcher::EmitF64Atan() {
   ARMEmitter::ForwardLabel Fallback;
   ARMEmitter::ForwardLabel NoSwap, PosX, NegY;
   ARMEmitter::ForwardLabel PiOver2Label, PiLabel;
-  ARMEmitter::ForwardLabel C0Label, C1Label, C2Label, C3Label, C4Label, C5Label, C6Label;
-  ARMEmitter::ForwardLabel C7Label, C8Label, C9Label, C10Label, C11Label, C12Label, C13Label;
-  ARMEmitter::ForwardLabel C14Label, C15Label, C16Label, C17Label, C18Label, C19Label;
+  ARMEmitter::ForwardLabel Ev4Label, Od4Label;
+  ARMEmitter::ForwardLabel C8_12Label, C9_13Label, C10_14Label, C11_15Label;
+  ARMEmitter::ForwardLabel C0_4Label, C1_5Label, C2_6Label, C3_7Label;
 
-  // Stack layout: [sp..sp+63] = q2..q5 (64B), [sp+64] = y bits (8B), [sp+72] = x bits (8B).
-  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::QReg::q2, ARMEmitter::QReg::q3, ARMEmitter::Reg::rsp, -80);
+  // Flagless pre-spill validation, sign/swap extraction, and branchless min/max(|y|, |x|).
+  // Rejects 0/0, subnormal/subnormal, +/-Inf, and NaN before touching stack, q2-q5, or NZCV.
+  fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());                      // y_bits
+  fmov(ARMEmitter::Size::i64Bit, TMP2, VTMP2.D());                      // x_bits
+  and_(ARMEmitter::Size::i64Bit, TMP3, TMP1, 0x7FFF'FFFF'FFFF'FFFFULL); // |y|
+  and_(ARMEmitter::Size::i64Bit, TMP4, TMP2, 0x7FFF'FFFF'FFFF'FFFFULL); // |x|
+
+  // Pack (sign_x << 2) | (sign_y << 1) | swap into TMP1, where swap = (|y| > |x|).
+  lsr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 63);
+  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 63);
+  lsl(ARMEmitter::Size::i64Bit, TMP2, TMP2, 2);
+  orr(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP1, ARMEmitter::ShiftType::LSL, 1);
+
+  // diff = |x| - |y|; bit 63 is 1 iff |y| > |x|.
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP4, TMP3);
+  orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSR, 63);
+
+  // Branchless min/max: TMP4 = max(|y|, |x|), TMP3 = min(|y|, |x|).
+  asr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 63);
+  eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4);
+  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3);
+  eor(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP2); // max
+  eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4); // min
+
+  // Require max(|y|, |x|) to be normal (biased exp in [1, 0x7FE]): catches 0/0, subnormal max,
+  // Inf, and NaN (NaN has exp 0x7FF and magnitude bits strictly greater than every normal/subnormal).
+  lsr(ARMEmitter::Size::i64Bit, TMP2, TMP4, 52);
+  add(ARMEmitter::Size::i32Bit, TMP2, TMP2, 1);
+  and_(ARMEmitter::Size::i32Bit, TMP2, TMP2, 0x7FE);
+  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &Fallback);
+
+  // Save q2-q5 (64-byte frame; never touches guest NZCV).
+  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::QReg::q2, ARMEmitter::QReg::q3, ARMEmitter::Reg::rsp, -64);
   stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QReg::q4, ARMEmitter::QReg::q5, ARMEmitter::Reg::rsp, 32);
 
-  mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
-  str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-
-  fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP2.D());
-  fmov(ARMEmitter::Size::i64Bit, TMP2, VTMP1.D());
-  stp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, ARMEmitter::Reg::rsp, 64);
-
-  // Compute |x|, |y|, pack sign/swap flags into TMP1 = (sign_x<<2)|(sign_y<<1)|swap.
-  fabs(V2.D(), VTMP2.D());
-  fabs(VTMP2.D(), VTMP1.D());
-
-  fcmp(VTMP2.D(), V2.D());
-  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 63);
-  lsr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 63);
-  cset(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Condition::CC_HI);
-
-  lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, 2);
-  orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, 1);
-  orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
-
-  // z = min(|y|,|x|) / max(|y|,|x|); NaN guard catches 0/0, inf/inf, NaN inputs.
-  fcsel(ARMEmitter::ScalarRegSize::i64Bit, VTMP1, V2, VTMP2, ARMEmitter::Condition::CC_HI);
-  fcsel(ARMEmitter::ScalarRegSize::i64Bit, V2, VTMP2, V2, ARMEmitter::Condition::CC_HI);
+  // z = min(|y|, |x|) / max(|y|, |x|); u = z^2 in V5.d[0], stash z in V5.d[1], u^2 in V3.d[0], u^4 in V4.d[0].
+  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
+  fmov(ARMEmitter::Size::i64Bit, V2.D(), TMP4);
   fdiv(VTMP2.D(), VTMP1.D(), V2.D());
-  fcmp(VTMP2.D(), VTMP2.D());
-  (void)b(ARMEmitter::Condition::CC_VS, &Fallback);
-
-  // u = z^2 (V5), u^2 (V3), u^4 (V4); stash z bits in TMP3.
   fmul(V5.D(), VTMP2.D(), VTMP2.D());
-  fmov(ARMEmitter::Size::i64Bit, TMP3, VTMP2.D());
+  ins(ARMEmitter::SubRegSize::i64Bit, V5, 1, VTMP2, 0);
   fmul(V3.D(), V5.D(), V5.D());
   fmul(V4.D(), V3.D(), V3.D());
 
-  // 20-term Estrin: P(u) = (G0 + u^4*G1) + u^8*(G2 + u^4*(G3 + u^4*G4)),
-  // where each quartic G_k = (c0 + u*c1) + u^2*(c2 + u*c3).
-  auto EmitQuartic = [&](ARMEmitter::VRegister Dst, ARMEmitter::ForwardLabel& A, ARMEmitter::ForwardLabel& B, ARMEmitter::ForwardLabel& C,
-                         ARMEmitter::ForwardLabel& D) {
-    ldr(Dst.D(), &A);
-    ldr(VTMP1.D(), &B);
-    fmadd(Dst.D(), V5.D(), VTMP1.D(), Dst.D());
-    ldr(VTMP2.D(), &C);
-    ldr(VTMP1.D(), &D);
-    fmadd(VTMP2.D(), V5.D(), VTMP1.D(), VTMP2.D());
-    fmadd(Dst.D(), V3.D(), VTMP2.D(), Dst.D());
-  };
+  // 20-term 2-wide transposed SIMD Estrin: P(u) = (G0 + u^4*G1) + u^8*(G2 + u^4*(G3 + u^4*G4)).
+  // Evaluate G4 directly, then transposed pairs {G2, G3} and {G0, G1} using .2D vector FMLA.
+  ldr(V2.Q(), &Ev4Label);                                             // {C16, C18}
+  ldr(VTMP1.Q(), &Od4Label);                                          // {C17, C19}
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), VTMP1.Q(), V5.Q(), 0); // {p16_17, p18_19}
+  dup(ARMEmitter::ScalarRegSize::i64Bit, VTMP1, V2, 1);               // p18_19
+  fmadd(V2.D(), V3.D(), VTMP1.D(), V2.D());                           // G4
 
-  EmitQuartic(V2, C16Label, C17Label, C18Label, C19Label);
-  fmov(ARMEmitter::Size::i64Bit, TMP2, V2.D()); // G4
+  // {G2, G3} in VTMP2.2D -> combine with G4 into G2_4, stash in V3.d[1].
+  ldr(VTMP2.Q(), &C8_12Label);                                           // {C8, C12}
+  ldr(VTMP1.Q(), &C9_13Label);                                           // {C9, C13}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), VTMP1.Q(), V5.Q(), 0); // {p8_9, p12_13}
+  ins(ARMEmitter::SubRegSize::i64Bit, V3, 1, V2, 0);                     // stash G4 in V3.d[1]
+  ldr(V2.Q(), &C10_14Label);                                             // {C10, C14}
+  ldr(VTMP1.Q(), &C11_15Label);                                          // {C11, C15}
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), VTMP1.Q(), V5.Q(), 0);    // {p10_11, p14_15}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), V2.Q(), V3.Q(), 0);    // {G2, G3}
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V2, VTMP2, 1);                  // G3
+  fmla(ARMEmitter::ScalarRegSize::i64Bit, V2, V4, V3, 1);                // G3_4 = G3 + u^4*G4 (dst != src2)
+  fmadd(V2.D(), V4.D(), V2.D(), VTMP2.D());                              // G2_4 = G2 + u^4*G3_4
+  ins(ARMEmitter::SubRegSize::i64Bit, V3, 1, V2, 0);                     // stash G2_4 in V3.d[1]
 
-  EmitQuartic(V2, C12Label, C13Label, C14Label, C15Label);
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2);
-  fmadd(V2.D(), V4.D(), VTMP1.D(), V2.D()); // G3_4 = G3 + u^4*G4
-  fmov(ARMEmitter::Size::i64Bit, TMP2, V2.D());
+  // {G0, G1} in VTMP2.2D -> G0_1 = G0 + u^4*G1.
+  ldr(VTMP2.Q(), &C0_4Label);                                            // {C0, C4}
+  ldr(VTMP1.Q(), &C1_5Label);                                            // {C1, C5}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), VTMP1.Q(), V5.Q(), 0); // {p0_1, p4_5}
+  ldr(V2.Q(), &C2_6Label);                                               // {C2, C6}
+  ldr(VTMP1.Q(), &C3_7Label);                                            // {C3, C7}
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), VTMP1.Q(), V5.Q(), 0);    // {p2_3, p6_7}
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), V2.Q(), V3.Q(), 0);    // {G0, G1}
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V2, VTMP2, 1);                  // G1
+  fmadd(VTMP1.D(), V4.D(), V2.D(), VTMP2.D());                           // G0_1 = G0 + u^4*G1
 
-  EmitQuartic(V2, C8Label, C9Label, C10Label, C11Label);
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2);
-  fmadd(V2.D(), V4.D(), VTMP1.D(), V2.D()); // G2_4 = G2 + u^4*G3_4
-  fmov(ARMEmitter::Size::i64Bit, TMP2, V2.D());
-
-  EmitQuartic(V2, C4Label, C5Label, C6Label, C7Label);
-  fmov(ARMEmitter::Size::i64Bit, TMP4, V2.D()); // G1
-
-  EmitQuartic(V2, C0Label, C1Label, C2Label, C3Label); // G0
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP4);
-  fmadd(VTMP1.D(), V4.D(), VTMP1.D(), V2.D()); // G0_1 = G0 + u^4*G1
-
-  fmul(V4.D(), V4.D(), V4.D()); // u^8
-  fmov(ARMEmitter::Size::i64Bit, V2.D(), TMP2);
-  fmadd(VTMP1.D(), V4.D(), V2.D(), VTMP1.D()); // P(u) = G0_1 + u^8*G2_4
+  fmul(V4.D(), V4.D(), V4.D());                              // u^8
+  fmla(ARMEmitter::ScalarRegSize::i64Bit, VTMP1, V4, V3, 1); // P(u) = G0_1 + u^8*G2_4 (dst != src2)
 
   // atan_abs = z + z^3 * P(z^2).
-  fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP3);
+  dup(ARMEmitter::ScalarRegSize::i64Bit, VTMP2, V5, 1);
   fmul(VTMP1.D(), V5.D(), VTMP1.D());
   fmadd(VTMP1.D(), VTMP2.D(), VTMP1.D(), VTMP2.D());
 
@@ -2443,22 +2431,12 @@ void Dispatcher::EmitF64Atan() {
   fneg(VTMP1.D(), VTMP1.D());
   (void)Bind(&NegY);
 
-  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
-
   LoadVectorPair(ARMEmitter::VReg::v4, ARMEmitter::VReg::v5, ARMEmitter::Reg::rsp, 32);
-  LoadVectorPairPostIndex(ARMEmitter::VReg::v2, ARMEmitter::VReg::v3, ARMEmitter::Reg::rsp, 80);
+  LoadVectorPairPostIndex(ARMEmitter::VReg::v2, ARMEmitter::VReg::v3, ARMEmitter::Reg::rsp, 64);
   ret();
 
-  // Fallback path: restore original inputs from stack stash and dispatch the ABI handler.
+  // Fallback path (q2-q5, VTMP1, VTMP2, and NZCV untouched).
   (void)Bind(&Fallback);
-  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
-  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, ARMEmitter::Reg::rsp, 64);
-  LoadVectorPair(ARMEmitter::VReg::v4, ARMEmitter::VReg::v5, ARMEmitter::Reg::rsp, 32);
-  LoadVectorPairPostIndex(ARMEmitter::VReg::v2, ARMEmitter::VReg::v3, ARMEmitter::Reg::rsp, 80);
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2);
-  fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP1);
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64ATAN].ABIHandler));
   ldr(TMP4, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64ATAN].Func));
@@ -2467,46 +2445,36 @@ void Dispatcher::EmitF64Atan() {
   ret();
 
   Align(16);
-  (void)Bind(&C19Label);
-  dc64(0x3EF3'5885'1160'A528ULL);
-  (void)Bind(&C18Label);
-  dc64(0xBF2A'B24D'A7BE'7402ULL);
-  (void)Bind(&C17Label);
-  dc64(0x3F51'7739'E210'171AULL);
-  (void)Bind(&C16Label);
-  dc64(0xBF6D'0062'B42F'E3BFULL);
-  (void)Bind(&C15Label);
-  dc64(0x3F81'4E9D'C19A'4A4EULL);
-  (void)Bind(&C14Label);
-  dc64(0xBF90'0513'8172'2A59ULL);
-  (void)Bind(&C13Label);
-  dc64(0x3F98'6089'7B29'E5EFULL);
-  (void)Bind(&C12Label);
-  dc64(0xBFA0'0E6E'ECE7'DE80ULL);
-  (void)Bind(&C11Label);
-  dc64(0x3FA3'38E3'1EB2'FBBCULL);
-  (void)Bind(&C10Label);
-  dc64(0xBFA5'D301'40AE'5E99ULL);
-  (void)Bind(&C9Label);
-  dc64(0x3FA8'42DB'E9B0'D916ULL);
-  (void)Bind(&C8Label);
-  dc64(0xBFAA'EBFE'7B41'8581ULL);
-  (void)Bind(&C7Label);
-  dc64(0x3FAE'1D0F'9696'F63BULL);
-  (void)Bind(&C6Label);
-  dc64(0xBFB1'1100'EE08'4227ULL);
-  (void)Bind(&C5Label);
-  dc64(0x3FB3'B139'B6A8'8BA1ULL);
-  (void)Bind(&C4Label);
-  dc64(0xBFB7'45D1'60A7'E368ULL);
-  (void)Bind(&C3Label);
-  dc64(0x3FBC'71C7'1BC3'951CULL);
-  (void)Bind(&C2Label);
-  dc64(0xBFC2'4924'9247'8F88ULL);
-  (void)Bind(&C1Label);
-  dc64(0x3FC9'9999'9999'96C1ULL);
-  (void)Bind(&C0Label);
-  dc64(0xBFD5'5555'5555'5555ULL);
+  (void)Bind(&Ev4Label);
+  dc64(0xBF6D'0062'B42F'E3BFULL); // C16
+  dc64(0xBF2A'B24D'A7BE'7402ULL); // C18
+  (void)Bind(&Od4Label);
+  dc64(0x3F51'7739'E210'171AULL); // C17
+  dc64(0x3EF3'5885'1160'A528ULL); // C19
+  (void)Bind(&C8_12Label);
+  dc64(0xBFAA'EBFE'7B41'8581ULL); // C8
+  dc64(0xBFA0'0E6E'ECE7'DE80ULL); // C12
+  (void)Bind(&C9_13Label);
+  dc64(0x3FA8'42DB'E9B0'D916ULL); // C9
+  dc64(0x3F98'6089'7B29'E5EFULL); // C13
+  (void)Bind(&C10_14Label);
+  dc64(0xBFA5'D301'40AE'5E99ULL); // C10
+  dc64(0xBF90'0513'8172'2A59ULL); // C14
+  (void)Bind(&C11_15Label);
+  dc64(0x3FA3'38E3'1EB2'FBBCULL); // C11
+  dc64(0x3F81'4E9D'C19A'4A4EULL); // C15
+  (void)Bind(&C0_4Label);
+  dc64(0xBFD5'5555'5555'5555ULL); // C0
+  dc64(0xBFB7'45D1'60A7'E368ULL); // C4
+  (void)Bind(&C1_5Label);
+  dc64(0x3FC9'9999'9999'96C1ULL); // C1
+  dc64(0x3FB3'B139'B6A8'8BA1ULL); // C5
+  (void)Bind(&C2_6Label);
+  dc64(0xBFC2'4924'9247'8F88ULL); // C2
+  dc64(0xBFB1'1100'EE08'4227ULL); // C6
+  (void)Bind(&C3_7Label);
+  dc64(0x3FBC'71C7'1BC3'951CULL); // C3
+  dc64(0x3FAE'1D0F'9696'F63BULL); // C7
   (void)Bind(&PiOver2Label);
   dc64(0x3FF9'21FB'5444'2D18ULL);
   (void)Bind(&PiLabel);
@@ -2591,7 +2559,7 @@ void Dispatcher::EmitF64Log2Constants(F64Log2Constants& C) {
   constexpr auto V5 = ARMEmitter::VReg::v5;
 
   (void)Bind(&C.CommonCore);
-  fmov(ARMEmitter::Size::i64Bit, TMP3, VTMP2.D());
+  fmov(V4.D(), VTMP2.D()); // hold y in FP domain (zero GPR fmov round-trip)
 
   // k = unbiased exponent; m bits = mantissa | (0x3FF << 52).
   sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1023);
@@ -2607,42 +2575,37 @@ void Dispatcher::EmitF64Log2Constants(F64Log2Constants& C) {
   (void)adr(TMP1, &C.Table);
   add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP4, ARMEmitter::ShiftType::LSL, 4);
   ldp<ARMEmitter::IndexType::OFFSET>(VTMP2.D(), V2.D(), TMP1, 0);
-  fmov(ARMEmitter::Size::i64Bit, TMP4, V2.D());
 
-  // Fused r = recip * m - 1.0 in V5, r^2 in V3, r^4 in V4.
+  // Fused r = recip * m - 1.0 in V5.d[0], stash logc in V5.d[1], r^2 in V3.d[0], stash y in V3.d[1], r^4 in V4.d[0].
   fmov(ARMEmitter::ScalarRegSize::i64Bit, V5, -1.0f);
   fmadd(V5.D(), VTMP2.D(), VTMP1.D(), V5.D());
+  ins(ARMEmitter::SubRegSize::i64Bit, V5, 1, V2, 0);
   fmul(V3.D(), V5.D(), V5.D());
+  ins(ARMEmitter::SubRegSize::i64Bit, V3, 1, V4, 0);
   fmul(V4.D(), V3.D(), V3.D());
 
-  // 8-term Estrin: p = (A0 + r*A1 + r^2*(A2 + r*A3)) + r^4*(A4 + r*A5 + r^2*(A6 + r*A7)).
-  ldr(V2.D(), &C.A6);
-  ldr(VTMP2.D(), &C.A7);
-  fmadd(V2.D(), V5.D(), VTMP2.D(), V2.D()); // p67
+  // 8-term 2-wide transposed SIMD Estrin:
+  //   p03 = (A0 + r*A1) + r^2*(A2 + r*A3),  p47 = (A4 + r*A5) + r^2*(A6 + r*A7)
+  //   p07 = p03 + r^4*p47
+  // C.A0 = {A0, A4}, C.A1 = {A1, A5}, C.A2 = {A2, A6}, C.A3 = {A3, A7}.
+  ldr(VTMP1.Q(), &C.A0);
+  ldr(VTMP2.Q(), &C.A1);
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), VTMP2.Q(), V5.Q(), 0); // {p01, p45}
 
-  ldr(VTMP1.D(), &C.A4);
-  ldr(VTMP2.D(), &C.A5);
-  fmadd(VTMP1.D(), V5.D(), VTMP2.D(), VTMP1.D()); // p45
-  fmadd(V2.D(), V3.D(), V2.D(), VTMP1.D());       // p47 = p45 + r^2*p67
-  fmul(V4.D(), V4.D(), V2.D());                   // r^4 * p47
+  ldr(V2.Q(), &C.A2);
+  ldr(VTMP2.Q(), &C.A3);
+  fmla(ARMEmitter::SubRegSize::i64Bit, V2.Q(), VTMP2.Q(), V5.Q(), 0); // {p23, p67}
 
-  ldr(VTMP1.D(), &C.A0);
-  ldr(VTMP2.D(), &C.A1);
-  fmadd(VTMP1.D(), V5.D(), VTMP2.D(), VTMP1.D()); // p01
+  fmla(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), V2.Q(), V3.Q(), 0); // {p03, p47}
+  dup(ARMEmitter::ScalarRegSize::i64Bit, V2, VTMP1, 1);               // p47
+  fmadd(VTMP1.D(), V4.D(), V2.D(), VTMP1.D());                        // p07 = p03 + r^4*p47
 
-  ldr(V2.D(), &C.A2);
-  ldr(VTMP2.D(), &C.A3);
-  fmadd(V2.D(), V5.D(), VTMP2.D(), V2.D());    // p23
-  fmadd(VTMP1.D(), V3.D(), V2.D(), VTMP1.D()); // p03 = p01 + r^2*p23
-  fadd(VTMP1.D(), VTMP1.D(), V4.D());          // p07 = p03 + r^4*p47
-
-  // log2(1+r) = r * p07, log2(v) = log2(1+r) + log2(center[i]) + k, result = y * log2(v).
-  fmul(VTMP1.D(), V5.D(), VTMP1.D());
-  fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP4);
-  fadd(VTMP1.D(), VTMP1.D(), VTMP2.D());
+  // log2(1+r) + log2(center[i]) = fma(r, p07, logc), then + k, then * y.
+  dup(ARMEmitter::ScalarRegSize::i64Bit, VTMP2, V5, 1);
+  fmadd(VTMP1.D(), V5.D(), VTMP1.D(), VTMP2.D());
   scvtf(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP2);
   fadd(VTMP1.D(), VTMP1.D(), VTMP2.D());
-  fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP3);
+  dup(ARMEmitter::ScalarRegSize::i64Bit, VTMP2, V3, 1);
   fmul(VTMP1.D(), VTMP1.D(), VTMP2.D());
 
   LoadVectorPair(ARMEmitter::VReg::v4, ARMEmitter::VReg::v5, ARMEmitter::Reg::rsp, 32);
@@ -2651,21 +2614,17 @@ void Dispatcher::EmitF64Log2Constants(F64Log2Constants& C) {
 
   Align(16);
   (void)Bind(&C.A0);
-  dc64(0x3FF71547652B82FEULL); // log2(e) * 1/1
+  dc64(0x3FF71547652B82FEULL); // log2(e) * 1/1 (A0)
+  dc64(0x3FD2776C50EF9BFEULL); // log2(e) * 1/5 (A4)
   (void)Bind(&C.A1);
-  dc64(0xBFE71547652B82FEULL); // log2(e) * -1/2
+  dc64(0xBFE71547652B82FEULL); // log2(e) * -1/2 (A1)
+  dc64(0xBFCEC709DC3A03FDULL); // log2(e) * -1/6 (A5)
   (void)Bind(&C.A2);
-  dc64(0x3FDEC709DC3A03FDULL); // log2(e) * 1/3
+  dc64(0x3FDEC709DC3A03FDULL); // log2(e) * 1/3 (A2)
+  dc64(0x3FCA61762A7ADED9ULL); // log2(e) * 1/7 (A6)
   (void)Bind(&C.A3);
-  dc64(0xBFD71547652B82FEULL); // log2(e) * -1/4
-  (void)Bind(&C.A4);
-  dc64(0x3FD2776C50EF9BFEULL); // log2(e) * 1/5
-  (void)Bind(&C.A5);
-  dc64(0xBFCEC709DC3A03FDULL); // log2(e) * -1/6
-  (void)Bind(&C.A6);
-  dc64(0x3FCA61762A7ADED9ULL); // log2(e) * 1/7
-  (void)Bind(&C.A7);
-  dc64(0xBFC71547652B82FEULL); // log2(e) * -1/8
+  dc64(0xBFD71547652B82FEULL); // log2(e) * -1/4 (A3)
+  dc64(0xBFC71547652B82FEULL); // log2(e) * -1/8 (A7)
 
   Align(16);
   (void)Bind(&C.Table);
@@ -2800,7 +2759,7 @@ void Dispatcher::EmitF64Log2Constants(F64Log2Constants& C) {
 }
 
 void Dispatcher::EmitF64FPREM() {
-  // JIT-inlined double-precision FPREM (C-library style truncated remainder).
+  // JIT-inlined double-precision FPREM (C-library style truncated remainder, 100% flagless).
   // Input: VTMP1 = dividend (src1), VTMP2 = divisor (src2). Output: VTMP1.
   F64FPREMHandlerAddress = GetCursorAddress<uint64_t>();
 
@@ -2810,7 +2769,7 @@ void Dispatcher::EmitF64FPREM() {
   ARMEmitter::ForwardLabel Fallback;
   ARMEmitter::ForwardLabel NonZeroResult;
 
-  // Save q2. ReturnX (|x| < |y|) finishes without touching guest NZCV.
+  // Save q2 (never touches guest NZCV).
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, -16);
 
   fmov(ARMEmitter::Size::i64Bit, TMP3, VTMP1.D());
@@ -2819,40 +2778,44 @@ void Dispatcher::EmitF64FPREM() {
   fdiv(Scratch.D(), VTMP1.D(), VTMP2.D());
   frintz(VTMP1.D(), Scratch.D());
 
+  // |x| < |y| => q == +/-0.0 => return x unchanged.
   fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
   lsl(ARMEmitter::Size::i64Bit, TMP2, TMP1, 1);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &ReturnX);
 
-  // Save guest NZCV only past ReturnX; restored on every exit including Fallback.
-  mrs(TMP2, ARMEmitter::SystemRegister::NZCV);
-  str(TMP2.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-
+  // Flagless exponent check: reject biased exp >= 1076 (catches 0x7FF Inf/NaN too).
+  // Since q != 0, |x/y| >= 1.0 => exp in [1023, 1075].
   fmov(ARMEmitter::Size::i64Bit, TMP2, Scratch.D());
   ubfx(ARMEmitter::Size::i64Bit, TMP2, TMP2, 52, 11);
-  cmp(ARMEmitter::Size::i64Bit, TMP2, 0x7FF);
-  (void)b(ARMEmitter::Condition::CC_EQ, &Fallback);
-  cmp(ARMEmitter::Size::i64Bit, TMP2, 1076);
-  (void)b(ARMEmitter::Condition::CC_HS, &Fallback);
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1076);
+  (void)tbz(TMP2, 63, &Fallback);
 
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
+  // VTMP1.D() stays live with q throughout the checks below.
+  // err = |x/y - q| (non-negative finite double, sign bit 0).
   fsub(VTMP2.D(), Scratch.D(), VTMP1.D());
   fabs(VTMP2.D(), VTMP2.D());
 
-  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 53);
+  // half_ulp = 2^(exp - 1076) -> biased exp = exp - 53 = TMP2 + 1023 (in [970, 1022]).
+  add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1023);
   lsl(ARMEmitter::Size::i64Bit, TMP2, TMP2, 52);
-  fmov(ARMEmitter::Size::i64Bit, Scratch.D(), TMP2);
-  fcmp(VTMP2.D(), Scratch.D());
+
+  // Flagless IEEE non-negative bit compare: err <= half_ulp <=> (half_ulp_bits - err_bits) >= 0.
   // err <= 0.5 ULP could mean fdiv rounded across an integer boundary; defer to MaybeExact
   // which distinguishes the (safe) exact-quotient case from the (unsafe) rounded case.
-  (void)b(ARMEmitter::Condition::CC_LS, &MaybeExact);
+  fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP2.D());
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+  (void)tbz(TMP2, 63, &MaybeExact);
 
+  // Flagless IEEE non-negative bit compare: err >= (1.0 - half_ulp) <=> (err_bits - limit_bits) >= 0.
+  // Since half_ulp <= 0.5, (1.0 - half_ulp) >= 0.5 > 0 in all rounding modes (sign bit 0).
+  add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
   fmov(ARMEmitter::ScalarRegSize::i64Bit, Scratch, 1.0f);
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2);
-  fsub(Scratch.D(), Scratch.D(), VTMP1.D());
-  fcmp(VTMP2.D(), Scratch.D());
-  (void)b(ARMEmitter::Condition::CC_HS, &Fallback);
+  fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP2);
+  fsub(Scratch.D(), Scratch.D(), VTMP2.D());
+  fmov(ARMEmitter::Size::i64Bit, TMP2, Scratch.D());
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
+  (void)tbz(TMP2, 63, &Fallback);
 
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
   fmov(ARMEmitter::Size::i64Bit, Scratch.D(), TMP4);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP3);
   fmsub(VTMP2.D(), VTMP1.D(), Scratch.D(), VTMP2.D());
@@ -2866,11 +2829,6 @@ void Dispatcher::EmitF64FPREM() {
   (void)Bind(&NonZeroResult);
 
   fmov(VTMP1.D(), VTMP2.D());
-
-  // restore nzcv
-  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
-
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
   ret();
 
@@ -2879,16 +2837,12 @@ void Dispatcher::EmitF64FPREM() {
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
   ret();
 
-  // err <= 0.5 ULP. Two cases:
-  //   err == 0: x/y rounded to an exact integer. Either truly exact (q is right) or fdiv
-  //             rounded a near-integer onto an integer (q is off by one). Verify with
-  //             fmsub(q, y, x): if exactly zero, x == q*y exactly => result is sign(x)*0.
-  //   err > 0:  q_fp is genuinely between integers but within rounding slack; fall back.
+  // err <= 0.5 ULP (TMP1 already holds non-negative err_bits, VTMP1.D() still holds q).
+  //   err == 0: verify with fmsub(q, y, x): if exactly zero, x == q*y => sign(x)*0.
+  //   err > 0:  q_fp is within rounding slack of an integer; fall back.
   (void)Bind(&MaybeExact);
-  fmov(ARMEmitter::Size::i64Bit, TMP2, VTMP2.D());
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &Fallback);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Fallback);
 
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
   fmov(ARMEmitter::Size::i64Bit, Scratch.D(), TMP4);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP3);
   fmsub(VTMP2.D(), VTMP1.D(), Scratch.D(), VTMP2.D());
@@ -2900,17 +2854,10 @@ void Dispatcher::EmitF64FPREM() {
   lsr(ARMEmitter::Size::i64Bit, TMP2, TMP3, 63);
   lsl(ARMEmitter::Size::i64Bit, TMP2, TMP2, 63);
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2);
-
-  // restore nzcv
-  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
-
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
   ret();
 
   (void)Bind(&Fallback);
-  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP4);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
@@ -2923,7 +2870,7 @@ void Dispatcher::EmitF64FPREM() {
 }
 
 void Dispatcher::EmitF64FPREM1() {
-  // JIT-inlined double-precision FPREM1 (IEEE round-to-nearest remainder).
+  // JIT-inlined double-precision FPREM1 (IEEE round-to-nearest remainder, 100% flagless).
   // Input: VTMP1 = dividend (src1), VTMP2 = divisor (src2). Output: VTMP1.
   F64FPREM1HandlerAddress = GetCursorAddress<uint64_t>();
 
@@ -2932,7 +2879,7 @@ void Dispatcher::EmitF64FPREM1() {
   ARMEmitter::ForwardLabel Fallback;
   ARMEmitter::ForwardLabel NonZeroResult;
 
-  // Save q2. ReturnX (|x| <= |y|/2) finishes without touching guest NZCV.
+  // Save q2 (never touches guest NZCV).
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, -16);
 
   fmov(ARMEmitter::Size::i64Bit, TMP3, VTMP1.D());
@@ -2941,34 +2888,36 @@ void Dispatcher::EmitF64FPREM1() {
   fdiv(Scratch.D(), VTMP1.D(), VTMP2.D());
   frintn(VTMP1.D(), Scratch.D());
 
+  // |x| <= |y|/2 => q == +/-0.0 => return x unchanged.
   fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
   lsl(ARMEmitter::Size::i64Bit, TMP2, TMP1, 1);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &ReturnX);
 
-  // Save guest NZCV only past ReturnX; restored on every exit including Fallback.
-  mrs(TMP2, ARMEmitter::SystemRegister::NZCV);
-  str(TMP2.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-
+  // Flagless exponent check: reject biased exp >= 1075 (catches 0x7FF Inf/NaN and exp == 1075
+  // where half_ulp == 0.5 made 0.5 - half_ulp == 0.0 always fall back). Guarantees exp in
+  // [1022, 1074], half_ulp <= 0.25, and (0.5 - half_ulp) >= 0.25 > 0 in all rounding modes.
   fmov(ARMEmitter::Size::i64Bit, TMP2, Scratch.D());
   ubfx(ARMEmitter::Size::i64Bit, TMP2, TMP2, 52, 11);
-  cmp(ARMEmitter::Size::i64Bit, TMP2, 0x7FF);
-  (void)b(ARMEmitter::Condition::CC_EQ, &Fallback);
-  cmp(ARMEmitter::Size::i64Bit, TMP2, 1076);
-  (void)b(ARMEmitter::Condition::CC_HS, &Fallback);
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1075);
+  (void)tbz(TMP2, 63, &Fallback);
 
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
+  // VTMP1.D() stays live with q. Compute err = |x/y - q| (non-negative finite double, sign bit 0).
   fsub(VTMP2.D(), Scratch.D(), VTMP1.D());
   fabs(VTMP2.D(), VTMP2.D());
 
-  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 53);
+  // half_ulp = 2^(exp - 1076) -> biased exp = exp - 53 = TMP2 + 1022 (in [969, 1021]).
+  add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1022);
   lsl(ARMEmitter::Size::i64Bit, TMP2, TMP2, 52);
   fmov(ARMEmitter::ScalarRegSize::i64Bit, Scratch, 0.5f);
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2);
-  fsub(Scratch.D(), Scratch.D(), VTMP1.D());
-  fcmp(VTMP2.D(), Scratch.D());
-  (void)b(ARMEmitter::Condition::CC_HS, &Fallback);
+  fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP2.D());
+  fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP2);
+  fsub(Scratch.D(), Scratch.D(), VTMP2.D());
 
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
+  // Flagless IEEE non-negative bit compare: err >= (0.5 - half_ulp) <=> (err_bits - limit_bits) >= 0.
+  fmov(ARMEmitter::Size::i64Bit, TMP2, Scratch.D());
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
+  (void)tbz(TMP2, 63, &Fallback);
+
   fmov(ARMEmitter::Size::i64Bit, Scratch.D(), TMP4);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP3);
   fmsub(VTMP2.D(), VTMP1.D(), Scratch.D(), VTMP2.D());
@@ -2982,11 +2931,6 @@ void Dispatcher::EmitF64FPREM1() {
   (void)Bind(&NonZeroResult);
 
   fmov(VTMP1.D(), VTMP2.D());
-
-  // restore nzcv
-  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
-
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);
   ret();
 
@@ -2996,8 +2940,6 @@ void Dispatcher::EmitF64FPREM1() {
   ret();
 
   (void)Bind(&Fallback);
-  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
   fmov(ARMEmitter::Size::i64Bit, VTMP2.D(), TMP4);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::Reg::rsp, 16);

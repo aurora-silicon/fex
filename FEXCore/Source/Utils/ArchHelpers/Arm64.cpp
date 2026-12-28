@@ -298,27 +298,19 @@ static uint64_t DoLoad64(uint64_t Addr) {
 static __uint128_t DoLoad128(uint64_t Addr) {
   // Any misalignment here means we cross a 16byte boundary
   // So we need two 128bit loads
-  uint64_t Alignment = Addr & 0b1111;
+  const uint64_t Alignment = Addr & 0b1111;
   Addr &= ~0b1111ULL;
-  uint64_t AddrUpper = Addr + 16;
+  const uint64_t AddrUpper = Addr + 16;
 
-  union AlignedData {
-    struct {
-      __uint128_t Lower;
-      __uint128_t Upper;
-    } Large;
-    struct {
-      uint8_t Data[32];
-    } Bytes;
-  };
+  // Careful ordering here: upper half first.
+  const __uint128_t Upper = LoadAcquire128(AddrUpper);
+  const __uint128_t Lower = LoadAcquire128(Addr);
+  if (Alignment == 0) [[unlikely]] {
+    return Lower;
+  }
 
-  AlignedData* Data = reinterpret_cast<AlignedData*>(alloca(sizeof(AlignedData)));
-  Data->Large.Upper = LoadAcquire128(AddrUpper);
-  Data->Large.Lower = LoadAcquire128(Addr);
-
-  __uint128_t Result {};
-  memcpy(&Result, &Data->Bytes.Data[Alignment], sizeof(Result));
-  return Result;
+  const size_t Shift = Alignment * 8;
+  return (Lower >> Shift) | (Upper << (128 - Shift));
 }
 
 template<typename T>
@@ -383,9 +375,10 @@ public:
     }
 
     // These store what is already there. If the guest can't write to one of the halves, it faults here and not between the two stores. x86
-    // also needs write access for a compare that fails.
-    Lower.fetch_or(0);
-    Upper.fetch_or(0);
+    // also needs write access for a compare that fails. Relaxed ordering suffices for the write-permission probe; subsequent Load/CAS
+    // operations provide the acquire/seq_cst ordering.
+    Lower.fetch_or(0, std::memory_order_relaxed);
+    Upper.fetch_or(0, std::memory_order_relaxed);
   }
   SplitAtomic(const SplitAtomic&) = delete;
   SplitAtomic& operator=(const SplitAtomic&) = delete;
@@ -447,15 +440,10 @@ private:
   const std::atomic_ref<T> Upper;
 };
 
-template<typename T>
-using CASExpectedFn = T (*)(T Src, T Expected);
-template<typename T>
-using CASDesiredFn = T (*)(T Src, T Desired);
-
 // Does an atomic of a ValueType at an address where it crosses 16 bytes. Returns the value from before it.
-template<bool Retry, typename T, typename Wide, typename ValueType>
-static ValueType DoSplitCAS(ValueType DesiredSrc, ValueType ExpectedSrc, uint64_t Addr, CASExpectedFn<ValueType> ExpectedFunction,
-                            CASDesiredFn<ValueType> DesiredFunction, EmulatedAtomicState& AtomicState) {
+template<bool Retry, typename T, typename Wide, typename ValueType, typename ExpectedFn, typename DesiredFn>
+static ValueType DoSplitCAS(ValueType DesiredSrc, ValueType ExpectedSrc, uint64_t Addr, ExpectedFn&& ExpectedFunction,
+                            DesiredFn&& DesiredFunction, EmulatedAtomicState& AtomicState) {
   FEXCORE_TELEMETRY_SET(TYPE_16BYTE_SPLIT, 1);
 
   const size_t Shift = (Addr & (sizeof(T) - 1)) * 8;
@@ -464,12 +452,13 @@ static ValueType DoSplitCAS(ValueType DesiredSrc, ValueType ExpectedSrc, uint64_
 
   while (true) {
     Wide Actual = Split.Load();
-    const ValueType Expected = ExpectedFunction(Actual >> Shift, ExpectedSrc);
-    const ValueType Desired = DesiredFunction(Actual >> Shift, DesiredSrc);
+    const ValueType CurVal = static_cast<ValueType>(Actual >> Shift);
+    const ValueType Expected = ExpectedFunction(CurVal, ExpectedSrc);
+    const ValueType Desired = DesiredFunction(CurVal, DesiredSrc);
     const Wide Neighbours = Actual & ~Mask;
 
-    if (static_cast<ValueType>(Actual >> Shift) != Expected) {
-      return Actual >> Shift;
+    if (CurVal != Expected) {
+      return CurVal;
     }
 
     const auto Result = Split.CompareExchange(Actual, Neighbours | (static_cast<Wide>(Desired) << Shift));
@@ -615,9 +604,9 @@ static uint64_t HandleCASPAL_ARMv8(uint32_t Instr, uintptr_t ProgramCounter, uin
   }
 }
 
-template<bool Retry>
-static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint16_t> ExpectedFunction,
-                        CASDesiredFn<uint16_t> DesiredFunction, EmulatedAtomicState& AtomicState) {
+template<bool Retry, typename ExpectedFn, typename DesiredFn>
+static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr, ExpectedFn&& ExpectedFunction,
+                        DesiredFn&& DesiredFunction, EmulatedAtomicState& AtomicState) {
   if ((Addr & 63) == 63) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
   }
@@ -634,198 +623,137 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
       // Crosses 8byte boundary
       // Needs 128bit CAS
       // Fits within a 16byte region
-      uint64_t Alignment = Addr & 0b1111;
+      const uint64_t Alignment = Addr & 0b1111;
+      const size_t Shift = Alignment * 8;
       Addr &= ~0b1111ULL;
       auto Atomic128 = std::atomic_ref<__uint128_t>(*reinterpret_cast<__uint128_t*>(Addr));
 
-      __uint128_t Mask = 0xFFFF;
-      Mask <<= Alignment * 8;
-      __uint128_t NegMask = ~Mask;
-      __uint128_t TmpExpected {};
-      __uint128_t TmpDesired {};
+      const __uint128_t Mask = __uint128_t {0xFFFF} << Shift;
+      const __uint128_t NegMask = ~Mask;
+      __uint128_t TmpActual = Atomic128.load(std::memory_order_relaxed);
 
       while (1) {
-        TmpExpected = Atomic128.load();
+        const uint16_t CurVal = static_cast<uint16_t>(TmpActual >> Shift);
+        const uint16_t Desired = DesiredFunction(CurVal, DesiredSrc);
+        const uint16_t Expected = ExpectedFunction(CurVal, ExpectedSrc);
 
-        __uint128_t Desired = DesiredFunction(TmpExpected >> (Alignment * 8), DesiredSrc);
-        Desired <<= Alignment * 8;
+        const __uint128_t Neighbours = TmpActual & NegMask;
+        __uint128_t TmpExpected = Neighbours | (static_cast<__uint128_t>(Expected) << Shift);
+        const __uint128_t TmpDesired = Neighbours | (static_cast<__uint128_t>(Desired) << Shift);
 
-        __uint128_t Expected = ExpectedFunction(TmpExpected >> (Alignment * 8), ExpectedSrc);
-        Expected <<= Alignment * 8;
-
-        // Set up expected
-        TmpExpected &= NegMask;
-        TmpExpected |= Expected;
-
-        // Set up desired
-        TmpDesired = TmpExpected;
-        TmpDesired &= NegMask;
-        TmpDesired |= Desired;
-
-        bool CASResult = Atomic128.compare_exchange_strong(TmpExpected, TmpDesired);
-        if (CASResult) {
+        if (Atomic128.compare_exchange_strong(TmpExpected, TmpDesired)) {
           // Successful, so we are done
-          return Expected >> (Alignment * 8);
-        } else {
-          if constexpr (Retry) {
-            // If we failed but we have enabled retry then just retry without checking results
-            // CAS can't retry but atomic memory ops need to retry until passing
-            continue;
-          }
-          // Not successful
-          // Now we need to check the results to see if we need to try again
-          __uint128_t FailedResultOurBits = TmpExpected & Mask;
-          __uint128_t FailedResultNotOurBits = TmpExpected & NegMask;
-
-          __uint128_t FailedDesiredNotOurBits = TmpDesired & NegMask;
-          if ((FailedResultNotOurBits ^ FailedDesiredNotOurBits) != 0) {
-            // If the bits changed that weren't part of our regular CAS then we need to try again
-            continue;
-          }
-
-          // This happens in the case that between Load and CAS that something has store our desired in to the memory location
-          // This means our CAS fails because what we wanted to store was already stored
-          uint16_t FailedResult = FailedResultOurBits >> (Alignment * 8);
-          // CAS failed but handled successfully
-          return FailedResult;
+          return Expected;
         }
+        TmpActual = TmpExpected;
+        if constexpr (Retry) {
+          // If we failed but we have enabled retry then just retry without checking results
+          // CAS can't retry but atomic memory ops need to retry until passing
+          continue;
+        }
+        // Not successful
+        // Now we need to check the results to see if we need to try again
+        if (((TmpActual ^ Neighbours) & NegMask) != 0) {
+          // If the bits changed that weren't part of our regular CAS then we need to try again
+          continue;
+        }
+
+        // CAS failed on our own bits; return the observed value.
+        return static_cast<uint16_t>((TmpActual & Mask) >> Shift);
       }
     } else {
       AlignmentMask = 0b11;
       if ((Addr & AlignmentMask) == 3) {
         // Crosses 4byte boundary
         // Needs 64bit CAS
-        uint64_t Alignment = Addr & AlignmentMask;
+        const uint64_t Alignment = Addr & AlignmentMask;
+        const size_t Shift = Alignment * 8;
         Addr &= ~AlignmentMask;
 
-        uint64_t Mask = 0xFFFF;
-        Mask <<= Alignment * 8;
-
-        uint64_t NegMask = ~Mask;
-
-        uint64_t TmpExpected {};
-        uint64_t TmpDesired {};
+        const uint64_t Mask = uint64_t {0xFFFF} << Shift;
+        const uint64_t NegMask = ~Mask;
 
         auto Atomic = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(Addr));
+        uint64_t TmpActual = Atomic.load(std::memory_order_relaxed);
         while (1) {
-          TmpExpected = Atomic.load();
+          const uint16_t CurVal = static_cast<uint16_t>(TmpActual >> Shift);
+          const uint16_t Desired = DesiredFunction(CurVal, DesiredSrc);
+          const uint16_t Expected = ExpectedFunction(CurVal, ExpectedSrc);
 
-          uint64_t Desired = DesiredFunction(TmpExpected >> (Alignment * 8), DesiredSrc);
-          Desired <<= Alignment * 8;
+          const uint64_t Neighbours = TmpActual & NegMask;
+          uint64_t TmpExpected = Neighbours | (static_cast<uint64_t>(Expected) << Shift);
+          const uint64_t TmpDesired = Neighbours | (static_cast<uint64_t>(Desired) << Shift);
 
-          uint64_t Expected = ExpectedFunction(TmpExpected >> (Alignment * 8), ExpectedSrc);
-          Expected <<= Alignment * 8;
-
-          // Set up expected
-          TmpExpected &= NegMask;
-          TmpExpected |= Expected;
-
-          // Set up desired
-          TmpDesired = TmpExpected;
-          TmpDesired &= NegMask;
-          TmpDesired |= Desired;
-
-          bool CASResult = Atomic.compare_exchange_strong(TmpExpected, TmpDesired);
-          if (CASResult) {
+          if (Atomic.compare_exchange_strong(TmpExpected, TmpDesired)) {
             // Successful, so we are done
-            return Expected >> (Alignment * 8);
-          } else {
-            if constexpr (Retry) {
-              // If we failed but we have enabled retry then just retry without checking results
-              // CAS can't retry but atomic memory ops need to retry until passing
-              continue;
-            }
-            // Not successful
-            // Now we need to check the results to see if we can try again
-            uint64_t FailedResultOurBits = TmpExpected & Mask;
-            uint64_t FailedResultNotOurBits = TmpExpected & NegMask;
-
-            uint64_t FailedDesiredNotOurBits = TmpDesired & NegMask;
-
-            if ((FailedResultNotOurBits ^ FailedDesiredNotOurBits) != 0) {
-              // If the bits changed that weren't part of our regular CAS then we need to try again
-              continue;
-            }
-
-            // This happens in the case that between Load and CAS that something has store our desired in to the memory location
-            // This means our CAS fails because what we wanted to store was already stored
-            uint16_t FailedResult = FailedResultOurBits >> (Alignment * 8);
-            // CAS failed but handled successfully
-            return FailedResult;
+            return Expected;
           }
+          TmpActual = TmpExpected;
+          if constexpr (Retry) {
+            // If we failed but we have enabled retry then just retry without checking results
+            // CAS can't retry but atomic memory ops need to retry until passing
+            continue;
+          }
+          // Not successful
+          // Now we need to check the results to see if we can try again
+          if (((TmpActual ^ Neighbours) & NegMask) != 0) {
+            // If the bits changed that weren't part of our regular CAS then we need to try again
+            continue;
+          }
+
+          // CAS failed on our own bits; return the observed value.
+          return static_cast<uint16_t>((TmpActual & Mask) >> Shift);
         }
       } else {
         // Fits within 4byte boundary
         // Only needs 32bit CAS
         // Only alignment offset will be 1 here
-        uint64_t Alignment = Addr & AlignmentMask;
+        const uint64_t Alignment = Addr & AlignmentMask;
+        const size_t Shift = Alignment * 8;
         Addr &= ~AlignmentMask;
 
-        uint32_t Mask = 0xFFFF;
-        Mask <<= Alignment * 8;
-
-        uint32_t NegMask = ~Mask;
-
-        uint32_t TmpExpected {};
-        uint32_t TmpDesired {};
+        const uint32_t Mask = uint32_t {0xFFFF} << Shift;
+        const uint32_t NegMask = ~Mask;
 
         auto Atomic = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(Addr));
+        uint32_t TmpActual = Atomic.load(std::memory_order_relaxed);
         while (1) {
-          TmpExpected = Atomic.load();
+          const uint16_t CurVal = static_cast<uint16_t>(TmpActual >> Shift);
+          const uint16_t Desired = DesiredFunction(CurVal, DesiredSrc);
+          const uint16_t Expected = ExpectedFunction(CurVal, ExpectedSrc);
 
+          const uint32_t Neighbours = TmpActual & NegMask;
+          uint32_t TmpExpected = Neighbours | (static_cast<uint32_t>(Expected) << Shift);
+          const uint32_t TmpDesired = Neighbours | (static_cast<uint32_t>(Desired) << Shift);
 
-          uint32_t Desired = DesiredFunction(TmpExpected >> (Alignment * 8), DesiredSrc);
-          Desired <<= Alignment * 8;
-
-          uint32_t Expected = ExpectedFunction(TmpExpected >> (Alignment * 8), ExpectedSrc);
-          Expected <<= Alignment * 8;
-
-          // Set up expected
-          TmpExpected &= NegMask;
-          TmpExpected |= Expected;
-
-          // Set up desired
-          TmpDesired = TmpExpected;
-          TmpDesired &= NegMask;
-          TmpDesired |= Desired;
-
-          bool CASResult = Atomic.compare_exchange_strong(TmpExpected, TmpDesired);
-          if (CASResult) {
+          if (Atomic.compare_exchange_strong(TmpExpected, TmpDesired)) {
             // Successful, so we are done
-            return Expected >> (Alignment * 8);
-          } else {
-            if constexpr (Retry) {
-              // If we failed but we have enabled retry then just retry without checking results
-              // CAS can't retry but atomic memory ops need to retry until passing
-              continue;
-            }
-            // Not successful
-            // Now we need to check the results to see if we can try again
-            uint32_t FailedResultOurBits = TmpExpected & Mask;
-            uint32_t FailedResultNotOurBits = TmpExpected & NegMask;
-
-            uint32_t FailedDesiredNotOurBits = TmpDesired & NegMask;
-
-            if ((FailedResultNotOurBits ^ FailedDesiredNotOurBits) != 0) {
-              // If the bits changed that weren't part of our regular CAS then we need to try again
-              continue;
-            }
-
-            // This happens in the case that between Load and CAS that something has store our desired in to the memory location
-            // This means our CAS fails because what we wanted to store was already stored
-            uint16_t FailedResult = FailedResultOurBits >> (Alignment * 8);
-            // CAS failed but handled successfully
-            return FailedResult;
+            return Expected;
           }
+          TmpActual = TmpExpected;
+          if constexpr (Retry) {
+            // If we failed but we have enabled retry then just retry without checking results
+            // CAS can't retry but atomic memory ops need to retry until passing
+            continue;
+          }
+          // Not successful
+          // Now we need to check the results to see if we can try again
+          if (((TmpActual ^ Neighbours) & NegMask) != 0) {
+            // If the bits changed that weren't part of our regular CAS then we need to try again
+            continue;
+          }
+
+          // CAS failed on our own bits; return the observed value.
+          return static_cast<uint16_t>((TmpActual & Mask) >> Shift);
         }
       }
     }
   }
 }
 
-template<bool Retry>
-static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint32_t> ExpectedFunction,
-                        CASDesiredFn<uint32_t> DesiredFunction, EmulatedAtomicState& AtomicState) {
+template<bool Retry, typename ExpectedFn, typename DesiredFn>
+static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr, ExpectedFn&& ExpectedFunction,
+                        DesiredFn&& DesiredFunction, EmulatedAtomicState& AtomicState) {
   if ((Addr & 63) > 60) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
   }
@@ -842,130 +770,95 @@ static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr
       // Crosses 8byte boundary
       // Needs 128bit CAS
       // Fits within a 16byte region
-      uint64_t Alignment = Addr & 0b1111;
+      const uint64_t Alignment = Addr & 0b1111;
+      const size_t Shift = Alignment * 8;
       Addr &= ~0b1111ULL;
       auto Atomic128 = std::atomic_ref<__uint128_t>(*reinterpret_cast<__uint128_t*>(Addr));
 
-      __uint128_t Mask = ~0U;
-      Mask <<= Alignment * 8;
-      __uint128_t NegMask = ~Mask;
-      __uint128_t TmpExpected {};
-      __uint128_t TmpDesired {};
+      const __uint128_t Mask = __uint128_t {~0U} << Shift;
+      const __uint128_t NegMask = ~Mask;
+      __uint128_t TmpActual = Atomic128.load(std::memory_order_relaxed);
 
       while (1) {
-        __uint128_t TmpActual = Atomic128.load();
+        const uint32_t CurVal = static_cast<uint32_t>(TmpActual >> Shift);
+        const uint32_t Desired = DesiredFunction(CurVal, DesiredSrc);
+        const uint32_t Expected = ExpectedFunction(CurVal, ExpectedSrc);
 
-        __uint128_t Desired = DesiredFunction(TmpActual >> (Alignment * 8), DesiredSrc);
-        __uint128_t Expected = ExpectedFunction(TmpActual >> (Alignment * 8), ExpectedSrc);
+        const __uint128_t Neighbours = TmpActual & NegMask;
+        __uint128_t TmpExpected = Neighbours | (static_cast<__uint128_t>(Expected) << Shift);
+        const __uint128_t TmpDesired = Neighbours | (static_cast<__uint128_t>(Desired) << Shift);
 
-        // Set up expected
-        TmpExpected = TmpActual;
-        TmpExpected &= NegMask;
-        TmpExpected |= Expected << (Alignment * 8);
-
-        // Set up desired
-        TmpDesired = TmpExpected;
-        TmpDesired &= NegMask;
-        TmpDesired |= Desired << (Alignment * 8);
-
-        bool CASResult = Atomic128.compare_exchange_strong(TmpExpected, TmpDesired);
-        if (CASResult) {
+        if (Atomic128.compare_exchange_strong(TmpExpected, TmpDesired)) {
           // Stored successfully
           return Expected;
-        } else {
-          if constexpr (Retry) {
-            // If we failed but we have enabled retry then just retry without checking results
-            // CAS can't retry but atomic memory ops need to retry until passing
-            continue;
-          }
-
-          // Not successful
-          // Now we need to check the results to see if we need to try again
-          __uint128_t FailedResultOurBits = TmpExpected & Mask;
-          __uint128_t FailedResultNotOurBits = TmpExpected & NegMask;
-
-          __uint128_t FailedDesiredNotOurBits = TmpDesired & NegMask;
-          if ((FailedResultNotOurBits ^ FailedDesiredNotOurBits) != 0) {
-            // If the bits changed that weren't part of our regular CAS then we need to try again
-            continue;
-          }
-
-          // This happens in the case that between Load and CAS that something has store our desired in to the memory location
-          // This means our CAS fails because what we wanted to store was already stored
-          uint32_t FailedResult = FailedResultOurBits >> (Alignment * 8);
-          // CAS failed but handled successfully
-          return FailedResult;
         }
+        TmpActual = TmpExpected;
+        if constexpr (Retry) {
+          // If we failed but we have enabled retry then just retry without checking results
+          // CAS can't retry but atomic memory ops need to retry until passing
+          continue;
+        }
+
+        // Not successful
+        // Now we need to check the results to see if we need to try again
+        if (((TmpActual ^ Neighbours) & NegMask) != 0) {
+          // If the bits changed that weren't part of our regular CAS then we need to try again
+          continue;
+        }
+
+        // CAS failed on our own bits; return the observed value.
+        return static_cast<uint32_t>((TmpActual & Mask) >> Shift);
       }
     } else {
       // Fits within 8byte boundary
       // Only needs 64bit CAS
       // Alignments can be [1,5)
-      uint64_t Alignment = Addr & AlignmentMask;
+      const uint64_t Alignment = Addr & AlignmentMask;
+      const size_t Shift = Alignment * 8;
       Addr &= ~AlignmentMask;
 
-      uint64_t Mask = ~0U;
-      Mask <<= Alignment * 8;
-
-      uint64_t NegMask = ~Mask;
-
-      uint64_t TmpExpected {};
-      uint64_t TmpDesired {};
+      const uint64_t Mask = uint64_t {~0U} << Shift;
+      const uint64_t NegMask = ~Mask;
 
       auto Atomic = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(Addr));
+      uint64_t TmpActual = Atomic.load(std::memory_order_relaxed);
       while (1) {
-        uint64_t TmpActual = Atomic.load();
+        const uint32_t CurVal = static_cast<uint32_t>(TmpActual >> Shift);
+        const uint32_t Desired = DesiredFunction(CurVal, DesiredSrc);
+        const uint32_t Expected = ExpectedFunction(CurVal, ExpectedSrc);
 
-        uint64_t Desired = DesiredFunction(TmpActual >> (Alignment * 8), DesiredSrc);
-        uint64_t Expected = ExpectedFunction(TmpActual >> (Alignment * 8), ExpectedSrc);
+        const uint64_t Neighbours = TmpActual & NegMask;
+        uint64_t TmpExpected = Neighbours | (static_cast<uint64_t>(Expected) << Shift);
+        const uint64_t TmpDesired = Neighbours | (static_cast<uint64_t>(Desired) << Shift);
 
-        // Set up expected
-        TmpExpected = TmpActual;
-        TmpExpected &= NegMask;
-        TmpExpected |= Expected << (Alignment * 8);
-
-        // Set up desired
-        TmpDesired = TmpExpected;
-        TmpDesired &= NegMask;
-        TmpDesired |= Desired << (Alignment * 8);
-
-        bool CASResult = Atomic.compare_exchange_strong(TmpExpected, TmpDesired);
-        if (CASResult) {
+        if (Atomic.compare_exchange_strong(TmpExpected, TmpDesired)) {
           // Stored successfully
           return Expected;
-        } else {
-          if constexpr (Retry) {
-            // If we failed but we have enabled retry then just retry without checking results
-            // CAS can't retry but atomic memory ops need to retry until passing
-            continue;
-          }
-
-          // Not successful
-          // Now we need to check the results to see if we can try again
-          uint64_t FailedResultOurBits = TmpExpected & Mask;
-          uint64_t FailedResultNotOurBits = TmpExpected & NegMask;
-
-          uint64_t FailedDesiredNotOurBits = TmpDesired & NegMask;
-
-          if ((FailedResultNotOurBits ^ FailedDesiredNotOurBits) != 0) {
-            // If the bits changed that weren't part of our regular CAS then we need to try again
-            continue;
-          }
-
-          // This happens in the case that between Load and CAS that something has store our desired in to the memory location
-          // This means our CAS fails because what we wanted to store was already stored
-          uint32_t FailedResult = FailedResultOurBits >> (Alignment * 8);
-          // CAS failed but handled successfully
-          return FailedResult;
         }
+        TmpActual = TmpExpected;
+        if constexpr (Retry) {
+          // If we failed but we have enabled retry then just retry without checking results
+          // CAS can't retry but atomic memory ops need to retry until passing
+          continue;
+        }
+
+        // Not successful
+        // Now we need to check the results to see if we can try again
+        if (((TmpActual ^ Neighbours) & NegMask) != 0) {
+          // If the bits changed that weren't part of our regular CAS then we need to try again
+          continue;
+        }
+
+        // CAS failed on our own bits; return the observed value.
+        return static_cast<uint32_t>((TmpActual & Mask) >> Shift);
       }
     }
   }
 }
 
-template<bool Retry>
-static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint64_t> ExpectedFunction,
-                        CASDesiredFn<uint64_t> DesiredFunction, EmulatedAtomicState& AtomicState) {
+template<bool Retry, typename ExpectedFn, typename DesiredFn>
+static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr, ExpectedFn&& ExpectedFunction,
+                        DesiredFn&& DesiredFunction, EmulatedAtomicState& AtomicState) {
   if ((Addr & 63) > 56) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
   }
@@ -978,60 +871,44 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
     return DoSplitCAS<Retry, uint64_t, __uint128_t>(DesiredSrc, ExpectedSrc, Addr, ExpectedFunction, DesiredFunction, AtomicState);
   } else {
     // Fits within a 16byte region
-    uint64_t Alignment = Addr & AlignmentMask;
+    const uint64_t Alignment = Addr & AlignmentMask;
+    const size_t Shift = Alignment * 8;
     Addr &= ~AlignmentMask;
     auto Atomic128 = std::atomic_ref<__uint128_t>(*reinterpret_cast<__uint128_t*>(Addr));
 
-    __uint128_t Mask = ~0ULL;
-    Mask <<= Alignment * 8;
-    __uint128_t NegMask = ~Mask;
-    __uint128_t TmpExpected {};
-    __uint128_t TmpDesired {};
+    const __uint128_t Mask = __uint128_t {~0ULL} << Shift;
+    const __uint128_t NegMask = ~Mask;
+    __uint128_t TmpActual = Atomic128.load(std::memory_order_relaxed);
 
     while (1) {
-      __uint128_t TmpActual = Atomic128.load();
+      const uint64_t CurVal = static_cast<uint64_t>(TmpActual >> Shift);
+      const uint64_t Desired = DesiredFunction(CurVal, DesiredSrc);
+      const uint64_t Expected = ExpectedFunction(CurVal, ExpectedSrc);
 
-      __uint128_t Desired = DesiredFunction(TmpActual >> (Alignment * 8), DesiredSrc);
-      __uint128_t Expected = ExpectedFunction(TmpActual >> (Alignment * 8), ExpectedSrc);
+      const __uint128_t Neighbours = TmpActual & NegMask;
+      __uint128_t TmpExpected = Neighbours | (static_cast<__uint128_t>(Expected) << Shift);
+      const __uint128_t TmpDesired = Neighbours | (static_cast<__uint128_t>(Desired) << Shift);
 
-      // Set up expected
-      TmpExpected = TmpActual;
-      TmpExpected &= NegMask;
-      TmpExpected |= Expected << (Alignment * 8);
-
-      // Set up desired
-      TmpDesired = TmpExpected;
-      TmpDesired &= NegMask;
-      TmpDesired |= Desired << (Alignment * 8);
-
-      bool CASResult = Atomic128.compare_exchange_strong(TmpExpected, TmpDesired);
-      if (CASResult) {
+      if (Atomic128.compare_exchange_strong(TmpExpected, TmpDesired)) {
         // Stored successfully
         return Expected;
-      } else {
-        if constexpr (Retry) {
-          // If we failed but we have enabled retry then just retry without checking results
-          // CAS can't retry but atomic memory ops need to retry until passing
-          continue;
-        }
-
-        // Not successful
-        // Now we need to check the results to see if we need to try again
-        __uint128_t FailedResultOurBits = TmpExpected & Mask;
-        __uint128_t FailedResultNotOurBits = TmpExpected & NegMask;
-
-        __uint128_t FailedDesiredNotOurBits = TmpDesired & NegMask;
-        if ((FailedResultNotOurBits ^ FailedDesiredNotOurBits) != 0) {
-          // If the bits changed that weren't part of our regular CAS then we need to try again
-          continue;
-        }
-
-        // This happens in the case that between Load and CAS that something has store our desired in to the memory location
-        // This means our CAS fails because what we wanted to store was already stored
-        uint64_t FailedResult = FailedResultOurBits >> (Alignment * 8);
-        // CAS failed but handled successfully
-        return FailedResult;
       }
+      TmpActual = TmpExpected;
+      if constexpr (Retry) {
+        // If we failed but we have enabled retry then just retry without checking results
+        // CAS can't retry but atomic memory ops need to retry until passing
+        continue;
+      }
+
+      // Not successful
+      // Now we need to check the results to see if we need to try again
+      if (((TmpActual ^ Neighbours) & NegMask) != 0) {
+        // If the bits changed that weren't part of our regular CAS then we need to try again
+        continue;
+      }
+
+      // CAS failed on our own bits; return the observed value.
+      return static_cast<uint64_t>((TmpActual & Mask) >> Shift);
     }
   }
 }
@@ -1156,144 +1033,49 @@ static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, EmulatedAtomicStat
     return true;
   }
 
-  if (Size == 2) {
-    auto NOPExpected = [](uint16_t SrcVal, uint16_t) -> uint16_t {
-      return SrcVal;
-    };
-
-    auto ADDDesired = [](uint16_t SrcVal, uint16_t Desired) -> uint16_t {
-      return SrcVal + Desired;
-    };
-
-    auto CLRDesired = [](uint16_t SrcVal, uint16_t Desired) -> uint16_t {
-      return SrcVal & ~Desired;
-    };
-
-    auto EORDesired = [](uint16_t SrcVal, uint16_t Desired) -> uint16_t {
-      return SrcVal ^ Desired;
-    };
-
-    auto SETDesired = [](uint16_t SrcVal, uint16_t Desired) -> uint16_t {
-      return SrcVal | Desired;
-    };
-
-    auto SWAPDesired = [](uint16_t SrcVal, uint16_t Desired) -> uint16_t {
-      return Desired;
-    };
-
-    CASDesiredFn<uint16_t> DesiredFunction {};
-
+  auto DesiredFn = [Op]<typename T>(T SrcVal, T Desired) -> T {
     switch (Op) {
-    case ATOMIC_ADD_OP: DesiredFunction = ADDDesired; break;
-    case ATOMIC_CLR_OP: DesiredFunction = CLRDesired; break;
-    case ATOMIC_EOR_OP: DesiredFunction = EORDesired; break;
-    case ATOMIC_SET_OP: DesiredFunction = SETDesired; break;
-    case ATOMIC_SWAP_OP: DesiredFunction = SWAPDesired; break;
-    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", Op); return false;
+    case ATOMIC_ADD_OP: return static_cast<T>(SrcVal + Desired);
+    case ATOMIC_CLR_OP: return static_cast<T>(SrcVal & ~Desired);
+    case ATOMIC_EOR_OP: return static_cast<T>(SrcVal ^ Desired);
+    case ATOMIC_SET_OP: return static_cast<T>(SrcVal | Desired);
+    case ATOMIC_SWAP_OP: return Desired;
+    default: FEX_UNREACHABLE;
     }
+  };
 
-    auto Res = DoCAS16<true>(Source,
-                             0, // Unused
-                             Addr, NOPExpected, DesiredFunction, AtomicState);
-    // If we passed and our destination register is not zero
-    // Then we need to update the result register with what was in memory
-    if (ResultReg != 31) {
-      GPRs[ResultReg] = Res;
-    }
-    return true;
-  } else if (Size == 4) {
-    auto NOPExpected = [](uint32_t SrcVal, uint32_t) -> uint32_t {
-      return SrcVal;
-    };
+  auto NOPExpected = []<typename T>(T SrcVal, T) -> T {
+    return SrcVal;
+  };
 
-    auto ADDDesired = [](uint32_t SrcVal, uint32_t Desired) -> uint32_t {
-      return SrcVal + Desired;
-    };
-
-    auto CLRDesired = [](uint32_t SrcVal, uint32_t Desired) -> uint32_t {
-      return SrcVal & ~Desired;
-    };
-
-    auto EORDesired = [](uint32_t SrcVal, uint32_t Desired) -> uint32_t {
-      return SrcVal ^ Desired;
-    };
-
-    auto SETDesired = [](uint32_t SrcVal, uint32_t Desired) -> uint32_t {
-      return SrcVal | Desired;
-    };
-
-    auto SWAPDesired = [](uint32_t SrcVal, uint32_t Desired) -> uint32_t {
-      return Desired;
-    };
-
-    CASDesiredFn<uint32_t> DesiredFunction {};
-
-    switch (Op) {
-    case ATOMIC_ADD_OP: DesiredFunction = ADDDesired; break;
-    case ATOMIC_CLR_OP: DesiredFunction = CLRDesired; break;
-    case ATOMIC_EOR_OP: DesiredFunction = EORDesired; break;
-    case ATOMIC_SET_OP: DesiredFunction = SETDesired; break;
-    case ATOMIC_SWAP_OP: DesiredFunction = SWAPDesired; break;
-    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", Op); return false;
-    }
-
-    auto Res = DoCAS32<true>(Source,
-                             0, // Unused
-                             Addr, NOPExpected, DesiredFunction, AtomicState);
-    // If we passed and our destination register is not zero
-    // Then we need to update the result register with what was in memory
-    if (ResultReg != 31) {
-      GPRs[ResultReg] = Res;
-    }
-    return true;
-  } else if (Size == 8) {
-    auto NOPExpected = [](uint64_t SrcVal, uint64_t) -> uint64_t {
-      return SrcVal;
-    };
-
-    auto ADDDesired = [](uint64_t SrcVal, uint64_t Desired) -> uint64_t {
-      return SrcVal + Desired;
-    };
-
-    auto CLRDesired = [](uint64_t SrcVal, uint64_t Desired) -> uint64_t {
-      return SrcVal & ~Desired;
-    };
-
-    auto EORDesired = [](uint64_t SrcVal, uint64_t Desired) -> uint64_t {
-      return SrcVal ^ Desired;
-    };
-
-    auto SETDesired = [](uint64_t SrcVal, uint64_t Desired) -> uint64_t {
-      return SrcVal | Desired;
-    };
-
-    auto SWAPDesired = [](uint64_t SrcVal, uint64_t Desired) -> uint64_t {
-      return Desired;
-    };
-
-    CASDesiredFn<uint64_t> DesiredFunction {};
-
-    switch (Op) {
-    case ATOMIC_ADD_OP: DesiredFunction = ADDDesired; break;
-    case ATOMIC_CLR_OP: DesiredFunction = CLRDesired; break;
-    case ATOMIC_EOR_OP: DesiredFunction = EORDesired; break;
-    case ATOMIC_SET_OP: DesiredFunction = SETDesired; break;
-    case ATOMIC_SWAP_OP: DesiredFunction = SWAPDesired; break;
-    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", Op); return false;
-    }
-
-    auto Res = DoCAS64<true>(Source,
-                             0, // Unused
-                             Addr, NOPExpected, DesiredFunction, AtomicState);
-    // If we passed and our destination register is not zero
-    // Then we need to update the result register with what was in memory
-    if (ResultReg != 31) {
-      GPRs[ResultReg] = Res;
-    }
-    return true;
+  if (Size != 2 && Size != 4 && Size != 8) {
+    return false;
   }
 
-  return false;
+  switch (Op) {
+  case ATOMIC_ADD_OP:
+  case ATOMIC_CLR_OP:
+  case ATOMIC_EOR_OP:
+  case ATOMIC_SET_OP:
+  case ATOMIC_SWAP_OP: break;
+  default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", Op); return false;
+  }
+
+  uint64_t Res {};
+  if (Size == 2) {
+    Res = DoCAS16<true>(Source, 0, Addr, NOPExpected, DesiredFn, AtomicState);
+  } else if (Size == 4) {
+    Res = DoCAS32<true>(Source, 0, Addr, NOPExpected, DesiredFn, AtomicState);
+  } else {
+    Res = DoCAS64<true>(Source, 0, Addr, NOPExpected, DesiredFn, AtomicState);
+  }
+
+  // If we passed and our destination register is not zero
+  // Then we need to update the result register with what was in memory
+  if (ResultReg != 31) {
+    GPRs[ResultReg] = Res;
+  }
+  return true;
 }
 
 static bool HandleAtomicLoad(uint32_t Instr, uint64_t* GPRs, int64_t Offset, Core::UnalignedExclusiveStore* Store = nullptr) {
@@ -1565,126 +1347,50 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
 
   constexpr bool DoRetry = true;
 
+  auto DesiredFn = [AtomicOp]<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
+    switch (AtomicOp) {
+    case ExclusiveAtomicPairType::TYPE_SWAP: return Desired;
+    case ExclusiveAtomicPairType::TYPE_ADD: return static_cast<AtomicType>(SrcVal + Desired);
+    case ExclusiveAtomicPairType::TYPE_SUB: return static_cast<AtomicType>(SrcVal - Desired);
+    case ExclusiveAtomicPairType::TYPE_AND: return static_cast<AtomicType>(SrcVal & Desired);
+    case ExclusiveAtomicPairType::TYPE_BIC: return static_cast<AtomicType>(SrcVal & ~Desired);
+    case ExclusiveAtomicPairType::TYPE_OR: return static_cast<AtomicType>(SrcVal | Desired);
+    case ExclusiveAtomicPairType::TYPE_ORN: return static_cast<AtomicType>(SrcVal | ~Desired);
+    case ExclusiveAtomicPairType::TYPE_EOR: return static_cast<AtomicType>(SrcVal ^ Desired);
+    case ExclusiveAtomicPairType::TYPE_EON: return static_cast<AtomicType>(SrcVal ^ ~Desired);
+    case ExclusiveAtomicPairType::TYPE_NEG: return static_cast<AtomicType>(-SrcVal);
+    default: FEX_UNREACHABLE;
+    }
+  };
+
   auto NOPExpected = []<typename AtomicType>(AtomicType SrcVal, AtomicType) -> AtomicType {
     return SrcVal;
   };
 
-  auto ADDDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal + Desired;
-  };
-
-  auto SUBDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal - Desired;
-  };
-
-  auto ANDDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal & Desired;
-  };
-
-  auto BICDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal & ~Desired;
-  };
-
-  auto ORDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal | Desired;
-  };
-
-  auto ORNDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal | ~Desired;
-  };
-
-  auto EORDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal ^ Desired;
-  };
-
-  auto EONDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return SrcVal ^ ~Desired;
-  };
-
-  auto NEGDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return -SrcVal;
-  };
-
-  auto SWAPDesired = []<typename AtomicType>(AtomicType SrcVal, AtomicType Desired) -> AtomicType {
-    return Desired;
-  };
-
-  uint64_t Source = DataSourceReg == 31 ? 0 : GPRs[DataSourceReg];
-  if (Size == 2) {
-    using AtomicType = uint16_t;
-    CASDesiredFn<AtomicType> DesiredFunction {};
-
+  const uint64_t Source = DataSourceReg == 31 ? 0 : GPRs[DataSourceReg];
+  if (Size == 2 || Size == 4 || Size == 8) {
     switch (AtomicOp) {
-    case ExclusiveAtomicPairType::TYPE_SWAP: DesiredFunction = SWAPDesired; break;
-    case ExclusiveAtomicPairType::TYPE_ADD: DesiredFunction = ADDDesired; break;
-    case ExclusiveAtomicPairType::TYPE_SUB: DesiredFunction = SUBDesired; break;
-    case ExclusiveAtomicPairType::TYPE_AND: DesiredFunction = ANDDesired; break;
-    case ExclusiveAtomicPairType::TYPE_BIC: DesiredFunction = BICDesired; break;
-    case ExclusiveAtomicPairType::TYPE_OR: DesiredFunction = ORDesired; break;
-    case ExclusiveAtomicPairType::TYPE_ORN: DesiredFunction = ORNDesired; break;
-    case ExclusiveAtomicPairType::TYPE_EOR: DesiredFunction = EORDesired; break;
-    case ExclusiveAtomicPairType::TYPE_EON: DesiredFunction = EONDesired; break;
-    case ExclusiveAtomicPairType::TYPE_NEG: DesiredFunction = NEGDesired; break;
-    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", FEXCore::ToUnderlying(AtomicOp)); return false;
+    case ExclusiveAtomicPairType::TYPE_SWAP:
+    case ExclusiveAtomicPairType::TYPE_ADD:
+    case ExclusiveAtomicPairType::TYPE_SUB:
+    case ExclusiveAtomicPairType::TYPE_AND:
+    case ExclusiveAtomicPairType::TYPE_BIC:
+    case ExclusiveAtomicPairType::TYPE_OR:
+    case ExclusiveAtomicPairType::TYPE_ORN:
+    case ExclusiveAtomicPairType::TYPE_EOR:
+    case ExclusiveAtomicPairType::TYPE_EON:
+    case ExclusiveAtomicPairType::TYPE_NEG: break;
+    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", FEXCore::ToUnderlying(AtomicOp)); return 0;
     }
 
-    auto Res = DoCAS16<DoRetry>(Source,
-                                0, // Unused
-                                Addr, NOPExpected, DesiredFunction, AtomicState);
-
-    if (AtomicFetch && ResultReg != 31) {
-      // On atomic fetch then we store the resulting value back in to the loadacquire destination register
-      // We want the memory value BEFORE the ALU op
-      GPRs[ResultReg] = Res;
+    uint64_t Res {};
+    if (Size == 2) {
+      Res = DoCAS16<DoRetry>(Source, 0, Addr, NOPExpected, DesiredFn, AtomicState);
+    } else if (Size == 4) {
+      Res = DoCAS32<DoRetry>(Source, 0, Addr, NOPExpected, DesiredFn, AtomicState);
+    } else {
+      Res = DoCAS64<DoRetry>(Source, 0, Addr, NOPExpected, DesiredFn, AtomicState);
     }
-  } else if (Size == 4) {
-    using AtomicType = uint32_t;
-    CASDesiredFn<AtomicType> DesiredFunction {};
-
-    switch (AtomicOp) {
-    case ExclusiveAtomicPairType::TYPE_SWAP: DesiredFunction = SWAPDesired; break;
-    case ExclusiveAtomicPairType::TYPE_ADD: DesiredFunction = ADDDesired; break;
-    case ExclusiveAtomicPairType::TYPE_SUB: DesiredFunction = SUBDesired; break;
-    case ExclusiveAtomicPairType::TYPE_AND: DesiredFunction = ANDDesired; break;
-    case ExclusiveAtomicPairType::TYPE_BIC: DesiredFunction = BICDesired; break;
-    case ExclusiveAtomicPairType::TYPE_OR: DesiredFunction = ORDesired; break;
-    case ExclusiveAtomicPairType::TYPE_ORN: DesiredFunction = ORNDesired; break;
-    case ExclusiveAtomicPairType::TYPE_EOR: DesiredFunction = EORDesired; break;
-    case ExclusiveAtomicPairType::TYPE_EON: DesiredFunction = EONDesired; break;
-    case ExclusiveAtomicPairType::TYPE_NEG: DesiredFunction = NEGDesired; break;
-    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", FEXCore::ToUnderlying(AtomicOp)); return false;
-    }
-
-    auto Res = DoCAS32<DoRetry>(Source,
-                                0, // Unused
-                                Addr, NOPExpected, DesiredFunction, AtomicState);
-
-    if (AtomicFetch && ResultReg != 31) {
-      // On atomic fetch then we store the resulting value back in to the loadacquire destination register
-      // We want the memory value BEFORE the ALU op
-      GPRs[ResultReg] = Res;
-    }
-  } else if (Size == 8) {
-    using AtomicType = uint64_t;
-    CASDesiredFn<AtomicType> DesiredFunction {};
-
-    switch (AtomicOp) {
-    case ExclusiveAtomicPairType::TYPE_SWAP: DesiredFunction = SWAPDesired; break;
-    case ExclusiveAtomicPairType::TYPE_ADD: DesiredFunction = ADDDesired; break;
-    case ExclusiveAtomicPairType::TYPE_SUB: DesiredFunction = SUBDesired; break;
-    case ExclusiveAtomicPairType::TYPE_AND: DesiredFunction = ANDDesired; break;
-    case ExclusiveAtomicPairType::TYPE_BIC: DesiredFunction = BICDesired; break;
-    case ExclusiveAtomicPairType::TYPE_OR: DesiredFunction = ORDesired; break;
-    case ExclusiveAtomicPairType::TYPE_ORN: DesiredFunction = ORNDesired; break;
-    case ExclusiveAtomicPairType::TYPE_EOR: DesiredFunction = EORDesired; break;
-    case ExclusiveAtomicPairType::TYPE_EON: DesiredFunction = EONDesired; break;
-    case ExclusiveAtomicPairType::TYPE_NEG: DesiredFunction = NEGDesired; break;
-    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", FEXCore::ToUnderlying(AtomicOp)); return false;
-    }
-
-    auto Res = DoCAS64<DoRetry>(Source,
-                                0, // Unused
-                                Addr, NOPExpected, DesiredFunction, AtomicState);
     if (AtomicFetch && ResultReg != 31) {
       // On atomic fetch then we store the resulting value back in to the loadacquire destination register
       // We want the memory value BEFORE the ALU op

@@ -337,13 +337,15 @@ TEST_CASE("DispatcherF80InvalidationOpt - Disassembly audit and dispatcher size 
     CHECK(CountLinesContaining(Lines, "umulh ") >= 2);
   }
 
-  // 2. EmitF80Div: single ldrh(FCW), 16-byte stack frame, zero stack str/ldr of NZCV.
-  {
-    const auto Lines = DisasmHandler(FEXCore::Core::OPINDEX_F80DIV, 200);
-    CHECK(CountLinesContaining(Lines, "ldrh ") == 1);
+  // 2. EmitF80Div, EmitF80Add, EmitF80Sub, EmitF80Sqrt: minimal ldrh(FCW) (1 in Div/Sqrt, 4 in Add/Sub:
+  //    1 main + 3 zero-spill zero paths), 16-byte stack frame, zero stack [sp...] loads/stores of NZCV.
+  for (auto Idx : {FEXCore::Core::OPINDEX_F80DIV, FEXCore::Core::OPINDEX_F80ADD, FEXCore::Core::OPINDEX_F80SUB, FEXCore::Core::OPINDEX_F80SQRT}) {
+    CAPTURE(Idx);
+    const auto Lines = DisasmHandler(Idx, 200);
+    const size_t ExpectedLdrh = (Idx == FEXCore::Core::OPINDEX_F80ADD || Idx == FEXCore::Core::OPINDEX_F80SUB) ? 4 : 1;
+    CHECK(CountLinesContaining(Lines, "ldrh ") == ExpectedLdrh);
     CHECK(CountLinesContaining(Lines, "#-16]!") == 1);
     CHECK(CountLinesContaining(Lines, "str ") == 0);
-    // Only the C++ fallback pointer load from [x28, ...] should remain; zero [sp...] loads.
     size_t StackLdr = 0;
     for (const auto& Line : Lines) {
       if (Line.find("ldr ") != fextl::string::npos && Line.find("[sp") != fextl::string::npos) {
@@ -353,10 +355,18 @@ TEST_CASE("DispatcherF80InvalidationOpt - Disassembly audit and dispatcher size 
     CHECK(StackLdr == 0);
   }
 
-  // 3. EmitF80Sqrt: single ldrh(FCW) (packed into Tmp5[19:16] instead of reloading at ExactRoot).
+  // 3. EmitF80Mul: zero cross-domain fmov s/w spills on the fast path up to the first ret.
   {
-    const auto Lines = DisasmHandler(FEXCore::Core::OPINDEX_F80SQRT, 200);
-    CHECK(CountLinesContaining(Lines, "ldrh ") == 1);
+    const uint64_t Start = PtrsF80[FEXCore::Core::OPINDEX_F80MUL].ABIHandler;
+    const auto* Words = reinterpret_cast<const uint32_t*>(Start);
+    size_t FirstRet = 0;
+    while (FirstRet < 96 && Words[FirstRet] != 0xD65F'03C0U) {
+      ++FirstRet;
+    }
+    REQUIRE(FirstRet < 96);
+    const auto FastLines = DisassembleRange(Words, Words + FirstRet + 1);
+    CHECK(CountLinesContaining(FastLines, "fmov s") == 0);
+    CHECK(CountLinesContaining(FastLines, "fmov w") == 0);
   }
 
   // 4. EmitF32ToExtF80 & EmitF64ToExtF80: single-branch normal fast path ending in direct ret.
@@ -405,8 +415,9 @@ TEST_CASE("DispatcherF80InvalidationOpt - Disassembly audit and dispatcher size 
       return DisassembleRange(reinterpret_cast<const void*>(Start), reinterpret_cast<const void*>(std::min<uint64_t>(End, Start + 1024ULL)));
     };
 
-    for (uint64_t Handler : {PtrsF64.F64CosHandler, PtrsF64.F64SinHandler, PtrsF64.F64TanHandler, PtrsF64.F64ScaleHandler,
-                             PtrsF64.F64F2XM1Handler, PtrsF64.F64FYL2XHandler, PtrsF64.F64FYL2XP1Handler}) {
+    for (uint64_t Handler :
+         {PtrsF64.F64CosHandler, PtrsF64.F64SinHandler, PtrsF64.F64TanHandler, PtrsF64.F64ScaleHandler, PtrsF64.F64F2XM1Handler,
+          PtrsF64.F64AtanHandler, PtrsF64.F64FYL2XHandler, PtrsF64.F64FYL2XP1Handler, PtrsF64.F64FPREMHandler, PtrsF64.F64FPREM1Handler}) {
       const auto Lines = DisasmF64Handler(Handler);
       CHECK(CountLinesContaining(Lines, "nzcv") == 0);
     }
@@ -908,9 +919,9 @@ TEST_CASE("DispatcherF80InvalidationOpt - F64 reduced-precision transcendentals 
     CHECK(std::isnan(RunUnary(F2xm1Entry, std::numeric_limits<double>::quiet_NaN(), 1)));
   }
 
-  // 3. FPATAN (Estrin 5-quartic polynomial across all 8 octants + zeros + Inf + NaN).
+  // 3. FPATAN (flagless pre-spill + 2-wide SIMD Estrin across all 8 octants + signed zeros + subnormals + Inf + NaN).
   {
-    const std::array<std::pair<double, double>, 12> AtanPairs = {{
+    const std::array<std::pair<double, double>, 20> AtanPairs = {{
       {1.0, 0.0},
       {1.0, 0.5},
       {0.5, 1.0},
@@ -920,9 +931,17 @@ TEST_CASE("DispatcherF80InvalidationOpt - F64 reduced-precision transcendentals 
       {1.0, -1.0},
       {0.0, 1.0},
       {0.0, -1.0},
+      {0.0, 0.0},
+      {0.0, -0.0},
+      {-0.0, 0.0},
+      {-0.0, -0.0},
+      {-0.0, 1.0},
+      {-0.0, -1.0},
       {1e-6, 1.0},
       {1.0, 1e-6},
+      {1e-315, 1.0},
       {std::numeric_limits<double>::infinity(), 1.0},
+      {std::numeric_limits<double>::quiet_NaN(), 1.0},
     }};
     for (size_t i = 0; i < AtanPairs.size(); ++i) {
       const auto [X, Y] = AtanPairs[i];
@@ -1018,16 +1037,21 @@ TEST_CASE("DispatcherF80InvalidationOpt - F64 reduced-precision transcendentals 
     }
   }
 
-  // 6. FPREM & FPREM1 (flagless early-exit |x| < |y| AND fallback NZCV preservation!).
+  // 6. FPREM & FPREM1 (100% flagless fast path + exact quotients + exp==1075 boundary + downward rounding mode + fallback NZCV).
   {
-    const std::array<std::pair<double, double>, 8> PremPairs = {{
-      {1.5, 4.0},    // |x| < |y| early return (zero-spill, flagless!)
-      {-1.5, 4.0},   // negative |x| < |y|
-      {7.5, 2.0},    // normal loop
-      {-10.25, 3.0}, // negative dividend
-      {1e30, 3.0},   // ExpDiff >= 64 -> fallback (verifies fixed NZCV restore!)
-      {1.0, 0.0},    // div-by-zero -> fallback
-      {1.0, 1e-315}, // subnormal divisor -> fallback
+    const std::array<std::pair<double, double>, 13> PremPairs = {{
+      {1.5, 4.0},                 // |x| < |y| early return (zero-spill, flagless!)
+      {-1.5, 4.0},                // negative |x| < |y|
+      {7.5, 2.0},                 // normal loop
+      {-10.25, 3.0},              // negative dividend
+      {6.0, 2.0},                 // exact zero remainder (+0.0)
+      {-6.0, 2.0},                // exact zero remainder (-0.0)
+      {3.0, 2.0},                 // exact half-way tie (3 / 2 = 1.5 -> ties-to-even = 2)
+      {5.0, 2.0},                 // exact half-way tie (5 / 2 = 2.5 -> ties-to-even = 2)
+      {std::ldexp(1.0, 52), 1.0}, // quotient exp == 1075 (exp >= 1075 fallback for FPREM1)
+      {1e30, 3.0},                // ExpDiff >= 64 -> fallback (verifies NZCV preservation!)
+      {1.0, 0.0},                 // div-by-zero -> fallback
+      {1.0, 1e-315},              // subnormal divisor -> fallback
       {std::numeric_limits<double>::quiet_NaN(), 2.0},
     }};
     for (size_t i = 0; i < PremPairs.size(); ++i) {
@@ -1035,10 +1059,36 @@ TEST_CASE("DispatcherF80InvalidationOpt - F64 reduced-precision transcendentals 
       CAPTURE(i, X, Y);
       const double GotPrem = RunBinary(FpremEntry, X, Y, i);
       const double GotPrem1 = RunBinary(Fprem1Entry, X, Y, i + 1);
-      if (std::isfinite(X) && Y != 0.0 && std::abs(X) < 1e15 && std::abs(Y) > 1e-100) {
+      if (std::isfinite(X) && Y != 0.0 && std::abs(X) < 1e16 && std::abs(Y) > 1e-100) {
         CHECK(DoubleULPDiff(GotPrem, std::fmod(X, Y)) == 0);
         CHECK(DoubleULPDiff(GotPrem1, std::remainder(X, Y)) == 0);
       }
+    }
+
+    // Exercise F64FPREM1 under guest FE_DOWNWARD rounding (ldmxcsr [r9] with RC=1 = 0x3F80 before fprem1)
+    // to verify exact-tie / half_ulp handling never produces -0.0 on the exact-zero tie branch.
+    // ldmxcsr [r9]; fld qword [r8]; fld qword [rdx]; cmp rdi, rsi; fprem1; pushfq; pop rax; fstp qword [rcx]; ret
+    const uint64_t Fprem1DownEntry =
+      Env.EmitCode(0x480, {0x41, 0x0F, 0xAE, 0x11, 0x41, 0xDD, 0x00, 0xDD, 0x02, 0x48, 0x39, 0xF7, 0xD9, 0xF5, 0x9C, 0x58, 0xDD, 0x19, 0xC3});
+    const uint64_t MxcsrAddr = reinterpret_cast<uint64_t>(Env.DataMem + 280);
+    const uint32_t DownMxcsr = 0x3F80U;
+    std::memcpy(Env.DataMem + 280, &DownMxcsr, sizeof(DownMxcsr));
+    for (auto [X, Y] : std::array<std::pair<double, double>, 5> {
+           {{3.0, 2.0}, {5.0, 2.0}, {std::ldexp(1.0, 51) + 0.5, 1.0}, {std::ldexp(1.0, 52), 1.0}, {7.5, 2.0}}}) {
+      Env.ResetState(0x037F);
+      std::memcpy(Env.DataMem + 256, &X, sizeof(double));
+      std::memcpy(Env.DataMem + 264, &Y, sizeof(double));
+      Frame->State.gregs[FEXCore::X86State::REG_RDX] = Arg0Addr;
+      Frame->State.gregs[FEXCore::X86State::REG_R8] = Arg1Addr;
+      Frame->State.gregs[FEXCore::X86State::REG_R9] = MxcsrAddr;
+      Frame->State.gregs[FEXCore::X86State::REG_RCX] = OutAddr;
+      Frame->State.gregs[FEXCore::X86State::REG_RDI] = 5ULL;
+      Frame->State.gregs[FEXCore::X86State::REG_RSI] = 10ULL;
+      Env.Run(Fprem1DownEntry);
+      CHECK((Frame->State.gregs[FEXCore::X86State::REG_RAX] & 0x8C1ULL) == 0x081ULL);
+      double Got {};
+      std::memcpy(&Got, Env.DataMem + 272, sizeof(double));
+      CHECK(DoubleULPDiff(Got, std::remainder(X, Y)) == 0);
     }
   }
 }
@@ -1078,4 +1128,106 @@ TEST_CASE("DispatcherF80InvalidationOpt - Windows InvalidationTracker and ImageT
   CHECK(FEXCore::WinRuntime::AsciiToLower('a') == 'a');
   CHECK(FEXCore::WinRuntime::AsciiToLower('0') == '0');
   CHECK(FEXCore::WinRuntime::AsciiToLower('_') == '_');
+}
+
+TEST_CASE("DispatcherF80InvalidationOpt - LookupCache ConfirmedSinglePageAddrs and deferred I-cache delinking") {
+  FEXCore::GuestToHostMap EmptyMap;
+  CoreEnv Env(false);
+  auto* Thread = Env.Thread;
+  auto* Cache = Thread->LookupCache.get();
+  REQUIRE(Cache != nullptr);
+
+  constexpr uint64_t PageA = 0x0000'0001'0000'0000ULL;
+  constexpr uint64_t PageB = 0x0000'0001'0000'1000ULL;
+  constexpr uint64_t GuestA1 = PageA + 0x10;
+  constexpr uint64_t GuestA2 = PageA + 0x20;
+  constexpr uint64_t GuestB1 = PageB + 0x10;
+  constexpr uintptr_t HostA1 = 0x0000'0002'0000'1000ULL;
+  constexpr uintptr_t HostA2 = 0x0000'0002'0000'2000ULL;
+  constexpr uintptr_t HostB1 = 0x0000'0002'0000'3000ULL;
+
+  const std::array<uint64_t, 1> PagesA = {PageA};
+  const std::array<uint64_t, 1> PagesB = {PageB};
+  Cache->AddBlockMapping(Thread, GuestA1, PagesA, reinterpret_cast<void*>(HostA1));
+  Cache->AddBlockMapping(Thread, GuestA2, PagesA, reinterpret_cast<void*>(HostA2));
+  Cache->AddBlockMapping(Thread, GuestB1, PagesB, reinterpret_cast<void*>(HostB1));
+
+  // Force L1 eviction while keeping CachedCodePages intact -> TryFindBlockNoFP hits via L3 + ConfirmedSinglePageAddrs.
+  Cache->InvalidateAllCachedCode();
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestA1) == HostA1);
+  // Second eviction hits ConfirmedSinglePageAddrs directly.
+  Cache->InvalidateAllCachedCode();
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestA1) == HostA1);
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestA2) == HostA2);
+
+  // InvalidateCacheEntries must clear ConfirmedSinglePageAddrs for GuestA1 while leaving GuestA2 intact.
+  const std::array<uint64_t, 1> DropA1 = {GuestA1};
+  const std::array<uint64_t, 1> DropPageAIdx = {PageA >> 12};
+  CHECK(Cache->InvalidateCacheEntries(DropA1, DropPageAIdx));
+  Cache->InvalidateAllCachedCode();
+  // GuestA1 is still in Shared->BlockList, so TryFindBlockNoFP MUST return 0 because CachedCodePages & ConfirmedSinglePageAddrs dropped it.
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestA1) == 0);
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestA2) == HostA2);
+
+  // DropStaleCacheEntry with LiveHostCode == 0 must clear ConfirmedSinglePageAddrs for GuestA2.
+  Cache->DropStaleCacheEntry(GuestA2, 0);
+  Cache->InvalidateAllCachedCode();
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestA2) == 0);
+
+  // Single-page InvalidateCacheRange even when L1Cleared is true must clear ConfirmedSinglePageAddrs for GuestB1.
+  Cache->InvalidateAllCachedCode();
+  CHECK(Cache->InvalidateCacheRange(PageB, 4096));
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestB1) == 0);
+
+  // MoveToGuestToHostMap into an empty map must clear ConfirmedSinglePageAddrs.
+  constexpr uint64_t PageC = 0x0000'0001'0000'2000ULL;
+  constexpr uint64_t GuestC1 = PageC + 0x10;
+  constexpr uintptr_t HostC1 = 0x0000'0002'0000'4000ULL;
+  const std::array<uint64_t, 1> PagesC = {PageC};
+  Cache->AddBlockMapping(Thread, GuestC1, PagesC, reinterpret_cast<void*>(HostC1));
+  Cache->InvalidateAllCachedCode();
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestC1) == HostC1);
+  Cache->MoveToGuestToHostMap(EmptyMap);
+  CHECK(Cache->TryFindBlockNoFP(Thread, GuestC1) == 0);
+
+  // GuestToHostMap::HasBlockLinks + deferred I-cache delinking in InvalidateRange.
+  FEXCore::GuestToHostMap Map;
+  constexpr uint64_t LinkPage = 0x0000'0003'0000'0000ULL;
+  constexpr uint64_t LinkGuest1 = LinkPage + 0x40;
+  constexpr uint64_t LinkGuest2 = LinkPage + 0x80;
+  const std::array<uint64_t, 1> LinkPages = {LinkPage};
+  {
+    auto lk = Map.AcquireWriteLock();
+    Map.AddBlockMapping(LinkGuest1, LinkPages, reinterpret_cast<void*>(0x1000), lk);
+    Map.AddBlockMapping(LinkGuest2, LinkPages, reinterpret_cast<void*>(0x2000), lk);
+    const std::array<uint64_t, 2> Addrs = {LinkGuest1, LinkGuest2};
+    Map.AddBlockExecutableRange(Addrs, LinkPage, 4096, lk);
+  }
+
+  struct DummyLinkData {
+    uint32_t Word {};
+    size_t* Calls {};
+    bool* SawImmediate {};
+  };
+  size_t DelinkCalls = 0;
+  bool SawImmediateFlush = false;
+  DummyLinkData Link1 {0, &DelinkCalls, &SawImmediateFlush};
+  DummyLinkData Link2 {0, &DelinkCalls, &SawImmediateFlush};
+  const FEXCore::Context::BlockDelinkerFunc Delinker = [](FEXCore::Context::ExitFunctionLinkData* Data, bool FlushICache) -> void* {
+    auto* D = reinterpret_cast<DummyLinkData*>(Data);
+    ++(*D->Calls);
+    *D->SawImmediate |= FlushICache;
+    return &D->Word;
+  };
+  {
+    auto lk = Map.AcquireReadLock();
+    Map.AddBlockLink(LinkGuest1, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(&Link1), Delinker, lk);
+    Map.AddBlockLink(LinkGuest2, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(&Link2), Delinker, lk);
+  }
+
+  CHECK(Map.InvalidateRange(LinkPage, 4096));
+  CHECK(DelinkCalls == 2);
+  CHECK(!SawImmediateFlush);
+  // Subsequent InvalidateRange on an empty page with HasBlockLinks == false must be a clean no-op.
+  CHECK(!Map.InvalidateRange(LinkPage, 4096));
 }

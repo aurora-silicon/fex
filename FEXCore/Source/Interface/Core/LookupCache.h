@@ -243,6 +243,7 @@ struct GuestToHostMap {
   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
   BlockLinksMapType* BlockLinks;
+  std::atomic<bool> HasBlockLinks {false};
 
   // Calls Work for the next links, Count at most, and returns whether there are more. Last is the last one so far. BlockLinks can change
   // from one call to the next, so its place is looked up again.
@@ -596,6 +597,9 @@ struct GuestToHostMap {
   }
 
   void SeverLinksTo(uint64_t Address, fextl::vector<void*>* DeferredICacheFlushes = nullptr) {
+    if (!HasBlockLinks.load(std::memory_order_acquire)) {
+      return;
+    }
     std::lock_guard LinksLk(BlockLinksLock);
     if (!BlockLinks->empty()) {
       for (auto it = BlockLinks->lower_bound({Address, nullptr});
@@ -608,6 +612,9 @@ struct GuestToHostMap {
         } else {
           it->second(it->first.HostLink, true);
         }
+      }
+      if (BlockLinks->empty()) {
+        HasBlockLinks.store(false, std::memory_order_release);
       }
     }
   }
@@ -646,6 +653,7 @@ struct GuestToHostMap {
                                : Start + Length - 1;
     const uint64_t EndPage = EndAddr >> 12;
 
+    fextl::vector<void*> DeferredICacheFlushes;
     bool HadEntries = false;
     {
       auto lk = AcquireWriteLock();
@@ -667,7 +675,7 @@ struct GuestToHostMap {
             Snap->ErasePage(StartPage);
           }
           for (const auto& Entry : it->second) {
-            Erase(Entry, lk, true);
+            Erase(Entry, lk, true, &DeferredICacheFlushes);
           }
           CodePages.erase(it);
         }
@@ -692,7 +700,7 @@ struct GuestToHostMap {
             Snap->ErasePage(it->first);
           }
           for (const auto& Entry : it->second) {
-            Erase(Entry, lk, true);
+            Erase(Entry, lk, true, &DeferredICacheFlushes);
           }
         }
         CodePages.erase(lower, upper);
@@ -715,6 +723,10 @@ struct GuestToHostMap {
       if (!SMCVariantCodePages.empty()) {
         EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
       }
+    }
+
+    if (!DeferredICacheFlushes.empty()) {
+      FlushDeferredICache(DeferredICacheFlushes);
     }
 
     if (HotSMC) {
@@ -928,12 +940,18 @@ struct GuestToHostMap {
   }
 
   void SeverUnseveredLinksTo(std::span<const uint64_t> Entries) {
-    auto lk = AcquireWriteLock();
-    if (!ReuseBlocksLinked) {
-      return;
+    fextl::vector<void*> DeferredICacheFlushes;
+    {
+      auto lk = AcquireWriteLock();
+      if (!ReuseBlocksLinked) {
+        return;
+      }
+      for (const auto Entry : Entries) {
+        SeverLinksTo(Entry, &DeferredICacheFlushes);
+      }
     }
-    for (const auto Entry : Entries) {
-      SeverLinksTo(Entry);
+    if (!DeferredICacheFlushes.empty()) {
+      FlushDeferredICache(DeferredICacheFlushes);
     }
   }
 
@@ -1573,6 +1591,9 @@ struct GuestToHostMap {
   void AddBlockLinkLocked(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
                           const FEXCore::Context::BlockDelinkerFunc& delinker) {
     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
+    if (!HasBlockLinks.load(std::memory_order_relaxed)) {
+      HasBlockLinks.store(true, std::memory_order_release);
+    }
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -2036,8 +2057,15 @@ public:
       };
 
       if (!LockHeld && InlinePageCount == 1) [[likely]] {
-        if (!CheckCachedPage(InlinePage0, true)) {
-          return 0;
+        const bool SamePage = (InlinePage0 >> 12) == (Address >> 12);
+        const bool Confirmed = SamePage && Address != 0 && ConfirmedSinglePageAddrs[HashConfirmedAddrSlot(Address)] == Address;
+        if (!Confirmed) {
+          if (!CheckCachedPage(InlinePage0, true)) {
+            return 0;
+          }
+          if (SamePage && Address != 0) [[likely]] {
+            RecordConfirmedSinglePageAddr(Address);
+          }
         }
       } else {
         const size_t TotalPages = LockHeld ? OverflowPages.size() : InlinePageCount;
@@ -2276,6 +2304,7 @@ public:
   // If NewMap is still waiting for those blocks, the entries it doesn't have yet stay listed, and the thread looks them up again once
   // the blocks are there (see RetargetCarriedCode).
   void MoveToGuestToHostMap(GuestToHostMap& NewMap, DeferredCacheCleanup* Cleanup = nullptr) {
+    ClearConfirmedSinglePageAddrs();
     if (!Cleanup) {
       Cleanup = ActiveCleanup;
     }
@@ -2711,6 +2740,7 @@ public:
   // Used for parked threads during exclusive RetireOldCodeBuffers so repopulation runs on the
   // unparked thread's shared lock via RetargetCarriedCode().
   void DeferMoveToGuestToHostMap(GuestToHostMap& NewMap) {
+    ClearConfirmedSinglePageAddrs();
     InvalidateAllCachedCode();
     Shared = &NewMap;
     RetargetPending = true;
@@ -2791,6 +2821,15 @@ public:
           DropCacheEntry(Entry);
         }
       }
+      if (HasConfirmedSinglePageAddrs) {
+        if (It->second.size() <= 64) {
+          for (const auto Entry : It->second) {
+            ClearConfirmedSinglePageAddr(Entry);
+          }
+        } else {
+          ClearConfirmedSinglePageAddrs();
+        }
+      }
       CachedCodePages.erase(It);
       NoteCachedPageErased(1);
       return true;
@@ -2834,6 +2873,7 @@ public:
         ++Erased;
       }
       if (Erased != 0) {
+        ClearConfirmedSinglePageAddrs();
         NoteCachedPageErased(Erased);
         return true;
       }
@@ -2855,6 +2895,7 @@ public:
       }
     }
     if (Erased != 0) {
+      ClearConfirmedSinglePageAddrs();
       NoteCachedPageErased(Erased);
       return true;
     }
@@ -2883,6 +2924,7 @@ public:
         auto& PageEntries = It->second;
         for (const auto Entry : Entries) {
           if (PageEntries.erase(Entry) != 0) {
+            ClearConfirmedSinglePageAddr(Entry);
             if (!L1Cleared) {
               DropCacheEntry(Entry);
             }
@@ -2936,9 +2978,12 @@ public:
       const uint64_t Page = Address >> 12;
       if (MayHaveCachedPage(Page)) {
         if (auto It = CachedCodePages.find(Page); It != CachedCodePages.end()) {
-          if (It->second.erase(Address) != 0 && It->second.empty()) {
-            CachedCodePages.erase(It);
-            NoteCachedPageErased(1);
+          if (It->second.erase(Address) != 0) {
+            ClearConfirmedSinglePageAddr(Address);
+            if (It->second.empty()) {
+              CachedCodePages.erase(It);
+              NoteCachedPageErased(1);
+            }
           }
         }
       }
@@ -3180,9 +3225,40 @@ private:
            ((CachedPageBloom[(H >> 15) & (BLOOM_WORDS - 1)] & (1ULL << ((H >> 9) & 63))) != 0);
   }
 
+  static constexpr size_t CONFIRMED_SINGLE_PAGE_SLOTS = 256;
+  static_assert((CONFIRMED_SINGLE_PAGE_SLOTS & (CONFIRMED_SINGLE_PAGE_SLOTS - 1)) == 0);
+
+  static constexpr size_t HashConfirmedAddrSlot(uint64_t Address) {
+    return static_cast<size_t>((Address ^ (Address >> 4) ^ (Address >> 12)) & (CONFIRMED_SINGLE_PAGE_SLOTS - 1));
+  }
+
+  void RecordConfirmedSinglePageAddr(uint64_t Address) {
+    if (Address != 0) [[likely]] {
+      ConfirmedSinglePageAddrs[HashConfirmedAddrSlot(Address)] = Address;
+      HasConfirmedSinglePageAddrs = true;
+    }
+  }
+
+  void ClearConfirmedSinglePageAddr(uint64_t Address) {
+    if (HasConfirmedSinglePageAddrs && Address != 0) {
+      auto& Slot = ConfirmedSinglePageAddrs[HashConfirmedAddrSlot(Address)];
+      if (Slot == Address) {
+        Slot = 0;
+      }
+    }
+  }
+
+  void ClearConfirmedSinglePageAddrs() {
+    if (HasConfirmedSinglePageAddrs) {
+      ConfirmedSinglePageAddrs.fill(0);
+      HasConfirmedSinglePageAddrs = false;
+    }
+  }
+
   void ResetRecentCachedPages() {
     RecentCachedPages = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
     RecentCachedPageIdx = {~0U, ~0U, ~0U, ~0U};
+    ClearConfirmedSinglePageAddrs();
   }
 
   void RecordRecentCachedPage(uint64_t Page, uint32_t Idx) {
@@ -3245,7 +3321,11 @@ private:
             if (Slot != 0) {
               RecordRecentCachedPage(Page, Idx);
             }
-            return HintIt->second.insert(Address).second;
+            const bool Added = HintIt->second.insert(Address).second;
+            if (Page == (Address >> 12)) {
+              RecordConfirmedSinglePageAddr(Address);
+            }
+            return Added;
           }
         }
         break;
@@ -3256,7 +3336,11 @@ private:
       MarkCachedPageBloom(Page);
     }
     RecordRecentCachedPage(Page, static_cast<uint32_t>(It - CachedCodePages.begin()));
-    return It->second.insert(Address).second;
+    const bool Added = It->second.insert(Address).second;
+    if (Page == (Address >> 12)) {
+      RecordConfirmedSinglePageAddr(Address);
+    }
+    return Added;
   }
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2.
@@ -3267,6 +3351,10 @@ private:
   size_t CachedPageBloomErases {};
   // Optional off-lock cleanup sink attached by DeferredCleanupGuard while holding CodeInvalidationMutex.
   DeferredCacheCleanup* ActiveCleanup {};
+  bool HasConfirmedSinglePageAddrs {};
+  // Direct-mapped thread-local filter of guest addresses confirmed present in CachedCodePages[Address >> 12].
+  // Lets TryFindBlockNoFP validate single-page L3 hits in one scalar load without touching robin_set buckets.
+  alignas(128) std::array<uint64_t, CONFIRMED_SINGLE_PAGE_SLOTS> ConfirmedSinglePageAddrs {};
 
   uintptr_t PageMemory {};
   size_t TotalCacheSize {};

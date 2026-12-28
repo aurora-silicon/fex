@@ -143,6 +143,7 @@ void GuestToHostMap::CreateBlockLinks() {
   BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(BlockLinks_mbr.get());
   // Setup our PMR map.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  HasBlockLinks.store(false, std::memory_order_release);
 }
 
 LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
@@ -541,6 +542,7 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   {
     std::lock_guard LinksLk(BlockLinksLock);
     BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+    HasBlockLinks.store(false, std::memory_order_release);
   }
   // All code is gone, clear the block list
   Carried.store(nullptr, std::memory_order_relaxed);
@@ -596,11 +598,76 @@ bool GuestToHostMap::MatchesLiveGuestBytes(uint64_t UnitEntryRIP, std::span<cons
 }
 
 void GuestToHostMap::FlushDeferredICache(std::span<void* const> Addrs) {
+  if (Addrs.empty()) {
+    return;
+  }
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__arm64ec__)) && (defined(__GNUC__) || defined(__clang__))
+  constexpr uint64_t CTR_VALID_BIT = 1ULL << 63;
+  constexpr uint64_t CTR_IDC_BIT = 1ULL << 28;
+  constexpr uint64_t CTR_DIC_BIT = 1ULL << 29;
+  constexpr uint64_t CTR_IDC_DIC_MASK = CTR_IDC_BIT | CTR_DIC_BIT;
+  static std::atomic<uint64_t> CachedCTR {0};
+
+  uint64_t CTR = CachedCTR.load(std::memory_order_relaxed);
+  if (!CTR) [[unlikely]] {
+    __asm__ volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
+    CachedCTR.store(CTR | CTR_VALID_BIT, std::memory_order_relaxed);
+  }
+
+  // On IDC=1 && DIC=1 CPUs (all Apple Silicon M-series / A-series), one barrier synchronizes
+  // the entire batch of delinked branch instructions instead of N separate `dsb ish; isb` flushes.
+  if ((CTR & CTR_IDC_DIC_MASK) == CTR_IDC_DIC_MASK) [[likely]] {
+    for (void* Addr : Addrs) {
+      if (Addr) {
+        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+        return;
+      }
+    }
+    return;
+  }
+
+  // Batch D-cache cleans and I-cache invalidations across all patched links so we issue at most
+  // one `dsb ish` between D/I phases and one trailing `dsb ish; isb`.
+  bool AnyFlushed = false;
+  if ((CTR & CTR_IDC_BIT) == 0) {
+    for (void* Addr : Addrs) {
+      if (!Addr) {
+        continue;
+      }
+      AnyFlushed = true;
+      const auto Plan = ARMEmitter::Detail::ComputeICacheMaintenancePlan(CTR, reinterpret_cast<uintptr_t>(Addr), 4);
+      for (uintptr_t Line = Plan.DStart; Line < Plan.End; Line += Plan.DLineSize) {
+        __asm__ volatile("dc cvau, %[addr]" ::[addr] "r"(Line) : "memory");
+      }
+    }
+  }
+  if ((CTR & CTR_DIC_BIT) == 0) {
+    bool EmittedPreIInvalBarrier = false;
+    for (void* Addr : Addrs) {
+      if (!Addr) {
+        continue;
+      }
+      if (!EmittedPreIInvalBarrier) {
+        __asm__ volatile("dsb ish" ::: "memory");
+        EmittedPreIInvalBarrier = true;
+      }
+      AnyFlushed = true;
+      const auto Plan = ARMEmitter::Detail::ComputeICacheMaintenancePlan(CTR, reinterpret_cast<uintptr_t>(Addr), 4);
+      for (uintptr_t Line = Plan.IStart; Line < Plan.End; Line += Plan.ILineSize) {
+        __asm__ volatile("ic ivau, %[addr]" ::[addr] "r"(Line) : "memory");
+      }
+    }
+  }
+  if (AnyFlushed) {
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+  }
+#else
   for (void* Addr : Addrs) {
     if (Addr) {
       ARMEmitter::Emitter::ClearICache(Addr, 4);
     }
   }
+#endif
 }
 
 void GuestToHostMap::RecordSMCMutationLocked(uint64_t EntryRIP, const LookupCacheWriteLockToken&) {
