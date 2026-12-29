@@ -21,6 +21,7 @@
 #include <FEXCore/fextl/vector.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,8 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <random>
+#include <span>
 #include <string_view>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -64,6 +67,12 @@ public:
   }
 };
 
+struct TestOptions {
+  bool EnableDisasm {};
+  bool ForceCryptoForDisasm {};
+  bool FullSMCChecks {};
+};
+
 struct TestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -85,7 +94,8 @@ struct TestEnv {
   //   5: GuardAfterA (PROT_NONE)
   //   6: BufB (1 page)
   //   7: GuardAfterB (PROT_NONE)
-  explicit TestEnv(bool EnableDisasm = false, bool ForceCryptoForDisasm = false) {
+  explicit TestEnv(const TestOptions& Options = {}) {
+    const auto [EnableDisasm, ForceCryptoForDisasm, FullSMCChecks] = Options;
     PageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
     TotalMemSize = PageSize * 8;
 
@@ -99,6 +109,9 @@ struct TestEnv {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED, "0");
+    if (FullSMCChecks) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS, fextl::fmt::format("{}", static_cast<uint32_t>(FEXCore::Config::CONFIG_SMC_FULL)));
+    }
     if (EnableDisasm) {
       Capture.emplace();
       FEXCore::Config::Set(FEXCore::Config::CONFIG_DISASSEMBLE,
@@ -331,6 +344,28 @@ void AppendVpxor(fextl::vector<uint8_t>& Out, bool L256, uint8_t Dst, uint8_t Sr
 
 void AppendVmovdqa(fextl::vector<uint8_t>& Out, bool L256, uint8_t Dst, uint8_t Src) {
   AppendVex3RR(Out, 1, 1, L256, 0x6F, Dst, 0, Src);
+}
+
+void AppendVpshufd256(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src, uint8_t Imm8) {
+  AppendVex3RR(Out, 1, 1, true, 0x70, Dst, 0, Src);
+  Out.push_back(Imm8);
+}
+
+// Puts the upper 64 bits of both sources (or the lower ones) next to each other and swaps the words in them, in each 128-bit lane. FEX
+// does the same to the operands of SHA256RNDS2.
+void AppendZipRev64(fextl::vector<uint8_t>& Out, bool High, uint8_t Dst, uint8_t Src1, uint8_t Src2) {
+  AppendVex3RR(Out, 1, 1, true, High ? 0x6D : 0x6C, Dst, Src1, Src2); // vpunpckhqdq or vpunpcklqdq
+  AppendVpshufd256(Out, Dst, Dst, 0xB1);
+}
+
+void AppendVinsertf128High(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Low, uint8_t High) {
+  AppendVex3RR(Out, 3, 1, true, 0x18, Dst, Low, High);
+  Out.push_back(1);
+}
+
+void AppendVextractf128High(fextl::vector<uint8_t>& Out, uint8_t Dst, uint8_t Src) {
+  AppendVex3RR(Out, 3, 1, true, 0x19, Src, 0, Dst);
+  Out.push_back(1);
 }
 
 void AppendVaes(fextl::vector<uint8_t>& Out, bool L256, uint8_t Op, uint8_t Dst, uint8_t Src1, uint8_t Src2) {
@@ -829,7 +864,7 @@ PcmpRefResult RefPcmpStr(bool IsExplicit, bool IsMask, bool Is64BitLen, uint8_t 
 
 TEST_CASE("Crypto: AVX128 128-bit and 256-bit VAES round fusion disassembly", "[StringCryptoArm64][Crypto][Disasm]") {
   RequireDisassembly();
-  TestEnv Env(true, true);
+  TestEnv Env {{.EnableDisasm = true, .ForceCryptoForDisasm = true}};
 
   SECTION("128-bit vpxor + vaesenc + vaesenclast fuses into 4 instructions") {
     fextl::vector<uint8_t> Code;
@@ -1425,7 +1460,7 @@ TEST_CASE("Crypto: SHA-256 and SHA-1 fusion execution against FIPS 180-4 and ali
 
 TEST_CASE("SSE4.2 Strings: disassembly checks for cmhi valid vec and EqualOrdered bitmask pack", "[StringCryptoArm64][SSE42][Disasm]") {
   RequireDisassembly();
-  TestEnv Env(true, false);
+  TestEnv Env {{.EnableDisasm = true}};
 
   SECTION("pcmpistrm EqualEach bytes uses cmhi and zero uxtb/uxth") {
     fextl::vector<uint8_t> Code;
@@ -1529,7 +1564,7 @@ TEST_CASE("SSE4.2 Strings: comprehensive PCMP*STR* execution edge cases (32-bit 
 
 TEST_CASE("StringOps: disassembly checks for const-len STOS/MOVS and 32B zero-scan SCAS", "[StringCryptoArm64][StringOps][Disasm]") {
   RequireDisassembly();
-  TestEnv Env(true, false);
+  TestEnv Env {{.EnableDisasm = true}};
 
   SECTION("Zero-length cld; mov ecx, 0; rep stosq / rep movsq emits zero memory ops") {
     for (bool IsMovs : {false, true}) {
@@ -1894,3 +1929,219 @@ TEST_CASE("StringOps: REP LODS hoisted zero-check, KnownConstDF, and partial-RAX
     }
   }
 }
+
+namespace Sha256Rounds {
+// The instructions of a SHA-256 round, and the ones that compilers move its operands with. All of them use XMM0 to XMM5.
+struct Inst {
+  enum class Kind : uint8_t { Rounds, HighHalf, Copy, Add, Count } Op;
+  uint8_t Dst, Src;
+};
+using enum Inst::Kind;
+using XMMs = std::array<std::array<uint32_t, 4>, 6>;
+
+static fextl::vector<uint8_t> Assemble(std::span<const Inst> Insts) {
+  fextl::vector<uint8_t> Code;
+  for (const auto& [Op, Dst, Src] : Insts) {
+    switch (Op) {
+    case Rounds: AppendSha256Rnds2(Code, Dst, Src); break;
+    case HighHalf: AppendPshufd(Code, Dst, Src, 0x0E); break;
+    case Copy: AppendMovdqa(Code, Dst, Src); break;
+    case Add: AppendPaddd(Code, Dst, Src); break;
+    case Count: break;
+    }
+  }
+  Code.push_back(0xC3);
+  return Code;
+}
+
+static XMMs Interpret(std::span<const Inst> Insts, XMMs Regs) {
+  for (const auto& [Op, Dst, Src] : Insts) {
+    const auto D = Regs[Dst], S = Regs[Src];
+    switch (Op) {
+    case Rounds: Regs[Dst] = RefSha256Rnds2(D, S, Regs[0]); break;
+    case HighHalf: Regs[Dst] = {S[2], S[3], S[0], S[0]}; break;
+    case Copy: Regs[Dst] = S; break;
+    case Add: Regs[Dst] = {D[0] + S[0], D[1] + S[1], D[2] + S[2], D[3] + S[3]}; break;
+    case Count: break;
+    }
+  }
+  return Regs;
+}
+
+// Four rounds each, with the state in XMM3 and XMM4 and the key in XMM0 or XMM5
+const std::array<fextl::vector<Inst>, 7> FourRounds {{
+  // OpenSSL
+  {{Rounds, 3, 4}, {HighHalf, 0, 0}, {Rounds, 4, 3}},
+  // LLVM: the shuffle comes first, and its result is copied later.
+  {{HighHalf, 1, 0}, {Rounds, 3, 4}, {Copy, 0, 1}, {Rounds, 4, 3}},
+  // LLVM: the shuffle comes after a copy of the key, from where that was copied.
+  {{Copy, 0, 5}, {Rounds, 3, 4}, {HighHalf, 0, 5}, {Rounds, 4, 3}},
+  // LLVM: the shuffle comes first, and then the copies of the key and of the shuffle's result.
+  {{HighHalf, 1, 5}, {Copy, 0, 5}, {Rounds, 3, 4}, {Copy, 0, 1}, {Rounds, 4, 3}},
+  // LLVM: something else is computed in the meantime in the register that the key came from, with three writes.
+  {{HighHalf, 1, 5}, {Copy, 0, 5}, {Rounds, 3, 4}, {Copy, 5, 2}, {Add, 5, 2}, {Add, 5, 2}, {Copy, 0, 1}, {Rounds, 4, 3}},
+  // The second half works on a copy of the state, or on its result.
+  {{Copy, 1, 4}, {Rounds, 3, 4}, {HighHalf, 0, 0}, {Rounds, 1, 3}, {Copy, 4, 1}},
+  {{Rounds, 3, 4}, {Copy, 1, 3}, {HighHalf, 0, 0}, {Rounds, 4, 1}},
+}};
+
+TEST_CASE("Crypto: SHA256RNDS2 pairs become one step of four rounds", "[StringCryptoArm64][Crypto][Disasm]") {
+  RequireDisassembly();
+  TestEnv Env {{.EnableDisasm = true, .ForceCryptoForDisasm = true}};
+  const auto NumSteps = [&](const fextl::vector<Inst>& Insts) {
+    return CountContaining(Env.CompileDisasm(Assemble(Insts), Insts.size()), "sha256h ");
+  };
+
+  for (size_t i = 0; i < FourRounds.size(); ++i) {
+    CAPTURE(i);
+    auto Insts = FourRounds[i];
+    CHECK(NumSteps(Insts) == 1);
+
+    // Twice, with a new key in between
+    Insts.insert(Insts.end(), {{Copy, 0, 2}, {Copy, 5, 2}});
+    Insts.insert(Insts.end(), FourRounds[i].begin(), FourRounds[i].end());
+    CHECK(NumSteps(Insts) == 2);
+
+    // Long after the last write of the key and the state, or without one
+    fextl::vector<Inst> Late(100, {Add, 2, 2});
+    Late.insert(Late.end(), FourRounds[i].begin(), FourRounds[i].end());
+    CHECK(NumSteps(Late) == 1);
+    for (uint8_t Written : {0, 3, 4, 5}) {
+      Late.insert(Late.begin(), {Add, Written, 2});
+    }
+    CHECK(NumSteps(Late) == 1);
+  }
+
+  // The key, the state or its order isn't the right one for the second half.
+  CHECK(NumSteps({{Rounds, 3, 4}, {HighHalf, 0, 2}, {Rounds, 4, 3}}) == 2);
+  CHECK(NumSteps({{Rounds, 3, 4}, {HighHalf, 0, 0}, {Add, 0, 2}, {Rounds, 4, 3}}) == 2);
+  CHECK(NumSteps({{Copy, 1, 0}, {Add, 1, 2}, {Rounds, 3, 4}, {HighHalf, 0, 1}, {Rounds, 4, 3}}) == 2);
+  CHECK(NumSteps({{Rounds, 3, 4}, {Rounds, 4, 3}}) == 2);
+  CHECK(NumSteps({{Rounds, 3, 4}, {HighHalf, 0, 0}, {Copy, 4, 2}, {Rounds, 4, 3}}) == 2);
+  CHECK(NumSteps({{Rounds, 3, 4}, {HighHalf, 0, 0}, {Add, 3, 2}, {Rounds, 4, 3}}) == 2);
+  CHECK(NumSteps({{Rounds, 3, 4}, {HighHalf, 0, 0}, {Rounds, 3, 4}}) == 2);
+}
+
+TEST_CASE("Crypto: SHA256RNDS2 next to moved operands computes the right rounds", "[StringCryptoArm64][Crypto][Exec]") {
+  TestEnv Env {{.FullSMCChecks = GENERATE(false, true)}};
+  if (!Env.Features.SupportsSHA) {
+    SKIP("Host CPU lacks FEAT_SHA2");
+  }
+  std::mt19937 Random {1};
+  const auto Below = [&](size_t End) {
+    return static_cast<uint8_t>(Random() % End);
+  };
+  const auto RandomInst = [&] {
+    return Inst {static_cast<Inst::Kind>(Below(static_cast<size_t>(Count))), Below(std::tuple_size_v<XMMs>), Below(std::tuple_size_v<XMMs>)};
+  };
+
+  for (int Iteration = 0; Iteration < 3000; ++Iteration) {
+    // A few steps as compilers emit them, and up to three changes that can break the pattern or not
+    fextl::vector<Inst> Insts;
+    for (int Step = 0; Step < 3; ++Step) {
+      const auto& Shape = FourRounds[Below(FourRounds.size())];
+      Insts.insert(Insts.end(), Shape.begin(), Shape.end());
+      Insts.push_back({Add, Below(2) ? uint8_t {0} : uint8_t {5}, 2});
+    }
+    for (int Changes = Below(4); Changes > 0; --Changes) {
+      const size_t At = Below(Insts.size() - 1);
+      switch (Below(4)) {
+      case 0: std::swap(Insts[At], Insts[At + 1]); break;
+      case 1: Insts.erase(Insts.begin() + At); break;
+      case 2: Insts.insert(Insts.begin() + At, RandomInst()); break;
+      case 3: Insts[At] = RandomInst(); break;
+      }
+    }
+
+    XMMs Regs;
+    Env.LoadCode(Assemble(Insts));
+    for (size_t i = 0; i < Regs.size(); ++i) {
+      std::generate(Regs[i].begin(), Regs[i].end(), [&] { return static_cast<uint32_t>(Random()); });
+      Env.SetXMM32(i, Regs[i]);
+    }
+    Env.Run();
+
+    const auto Expected = Interpret(Insts, Regs);
+    for (size_t i = 0; i < Regs.size(); ++i) {
+      CAPTURE(Iteration, i);
+      REQUIRE(Env.GetXMM32(i) == Expected[i]);
+    }
+  }
+}
+
+TEST_CASE("Crypto: SHA256RNDS2 keeps values that only an upper half of a YMM register has", "[StringCryptoArm64][Crypto][Exec]") {
+  TestEnv Env;
+  if (!Env.Features.SupportsSHA) {
+    SKIP("Host CPU lacks FEAT_SHA2");
+  }
+  std::mt19937 Random {1};
+  std::array<std::array<uint8_t, 32>, 6> Regs;
+  for (size_t i = 0; i < Regs.size(); ++i) {
+    std::generate(Regs[i].begin(), Regs[i].end(), [&] { return static_cast<uint8_t>(Random()); });
+    Env.SetYMM(i, Regs[i]);
+  }
+
+  // In both cases, nothing reads the key shuffle in XMM0 before a new key replaces it.
+  fextl::vector<uint8_t> Code;
+  std::array<uint8_t, 16> Expected;
+  SECTION("The key shuffle") {
+    AppendVpshufd256(Code, 1, 3, 0x0E);
+    AppendVextractf128High(Code, 0, 1);
+    std::memcpy(&Expected[0], &Regs[3][24], 8);
+    std::memcpy(&Expected[8], &Regs[3][16], 4);
+    std::memcpy(&Expected[12], &Regs[3][16], 4);
+  }
+  SECTION("The vector that the key comes from") {
+    AppendVinsertf128High(Code, 1, 1, 5);
+    AppendVpshufd256(Code, 2, 1, 0x0E);
+    AppendVextractf128High(Code, 0, 2);
+    AppendVmovdqa(Code, true, 2, 3);
+    std::memcpy(&Expected[0], &Regs[5][0], 16);
+  }
+  AppendMovdqa(Code, 0, 5);
+  AppendSha256Rnds2(Code, 4, 3);
+  Code.push_back(0xC3);
+
+  Env.LoadCode(Code);
+  Env.Run();
+  const auto Result = Env.GetYMM(1);
+  CHECK(std::ranges::equal(std::span {Result}.last<16>(), Expected));
+}
+
+TEST_CASE("Crypto: SHA256RNDS2 doesn't take a state that the guest rearranged for its operands", "[StringCryptoArm64][Crypto][Exec]") {
+  TestEnv Env;
+  if (!Env.Features.SupportsSHA) {
+    SKIP("Host CPU lacks FEAT_SHA2");
+  }
+  using Words = std::array<uint32_t, 4>;
+  std::mt19937 Random {1};
+  std::array<Words, 6> High;
+  for (size_t i = 0; i < High.size(); ++i) {
+    std::generate(High[i].begin(), High[i].end(), [&] { return static_cast<uint32_t>(Random()); });
+    Env.SetYMM(i, std::bit_cast<std::array<uint8_t, 32>>(std::array {High[i], High[i]}));
+  }
+  const auto ZipRev64 = [](size_t Half, const Words& A, const Words& B) {
+    return Words {A[Half + 1], A[Half], B[Half + 1], B[Half]};
+  };
+
+  // The state for the first SHA256RNDS2 is one half of XMM3 and XMM4 rearranged, but XMM3 isn't its source.
+  fextl::vector<uint8_t> Code;
+  AppendZipRev64(Code, true, 6, 3, 4);
+  AppendZipRev64(Code, true, 1, 5, 6);
+  AppendVextractf128High(Code, 1, 1);
+  AppendZipRev64(Code, false, 2, 5, 6);
+  AppendVextractf128High(Code, 2, 2);
+  AppendVextractf128High(Code, 3, 3);
+  AppendSha256Rnds2(Code, 1, 2);
+  AppendPshufd(Code, 0, 0, 0x0E);
+  AppendSha256Rnds2(Code, 3, 1);
+  Code.push_back(0xC3);
+  Env.LoadCode(Code);
+  Env.Run();
+
+  const auto& Key = High[0];
+  const auto Mixed = ZipRev64(2, High[3], High[4]);
+  const auto First = RefSha256Rnds2(ZipRev64(2, High[5], Mixed), ZipRev64(0, High[5], Mixed), Key);
+  CHECK(Env.GetXMM32(3) == RefSha256Rnds2(High[3], First, {Key[2], Key[3], Key[0], Key[0]}));
+}
+} // namespace Sha256Rounds

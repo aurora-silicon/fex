@@ -1078,11 +1078,7 @@ void OpDispatchBuilder::AVX128_VZERO(OpcodeArgs) {
   CurrentHeader->HasAVXHigh = true;
   _ContextClear(offsetof(FEXCore::Core::CPUState, avx_high), sizeof(FEXCore::Core::CPUState::avx_high[0]) * NumRegs);
 
-  const uint32_t Watermark = DualListData.ListSize() / sizeof(OrderedNode);
   RegCache.VectorZeroValid |= HighZeroMask << 16U;
-  for (uint32_t i = 0; i < NumRegs; ++i) {
-    RegCache.VectorZeroSince[16U + i] = Watermark;
-  }
 }
 
 void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {

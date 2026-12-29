@@ -6473,7 +6473,7 @@ void OpDispatchBuilder::StoreGPRRegisterPartial(uint32_t GPR, const Ref Src, IR:
   StoreGPRDirect(GPR, Reg);
   if (WasUpper32Zero && (Offset + IR::OpSizeAsBits(Size)) <= 32) {
     RegCache.Upper32Zero |= static_cast<uint16_t>(1U << GPR);
-    RegCache.Upper32ZeroSince[GPR] = DualListData.ListSize() / sizeof(OrderedNode);
+    RegCache.Upper32ZeroSince[GPR] = NextNodeID();
   }
 }
 
