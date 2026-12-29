@@ -42,7 +42,9 @@ struct CodeBuffer {
     BlockStartBitmap(BlockStartBitmap&&) = delete;
     BlockStartBitmap& operator=(BlockStartBitmap&&) = delete;
 
-    void Init(uintptr_t BaseAddr, size_t UsableSizeBytes);
+    // Returns false if there isn't enough memory.
+    [[nodiscard]]
+    bool Init(uintptr_t BaseAddr, size_t UsableSizeBytes);
     void Destroy();
     void Reset(size_t UsedBytes);
 
@@ -149,6 +151,7 @@ struct CodeBuffer {
   // Set once the move to the next generation has been asked for, see SharedCodeBufferManager::RequestNextIfNearlyFull.
   std::atomic<bool> NearlyFull {};
 
+  // UsableSize() is less than Size if the system doesn't provide that much memory.
   CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMCMutationTracker> HotSMC = nullptr);
   CodeBuffer(const CodeBuffer&) = delete;
   CodeBuffer& operator=(const CodeBuffer&) = delete;
@@ -250,6 +253,9 @@ struct CodeBuffer {
   }
 
 private:
+  // Allocates the memory for Size bytes of code. Returns false if the system doesn't provide it.
+  bool TryAllocate(size_t Size);
+
   uint8_t* Ptr;
   uint8_t* CodeBufferEnd;
   std::span<uint8_t> Reservation; // All of the memory, with the guards around the code
@@ -279,7 +285,7 @@ public:
     size_t MaxSize;
   };
 
-  static CodeBufferSizeLimits ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial, size_t GuardSize);
+  static CodeBufferSizeLimits ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax);
 
   SharedCodeBufferManager();
   virtual ~SharedCodeBufferManager();
@@ -300,7 +306,7 @@ public:
   // This is the only CodeBuffer that data may be written to.
   fextl::shared_ptr<CodeBuffer> GetLatest();
 
-  // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+  // Allocate a new CodeBuffer with geometric growth up to an internal maximum. It's smaller if the system is short of memory.
   // If another thread already replaced ExpectedCurrent, returns that newer buffer instead of allocating another one.
   fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent);
 
@@ -319,7 +325,7 @@ public:
   // Makes the generation from PrepareNextCodeBuffer the latest one, if there is one and it isn't yet
   void SwitchToNextCodeBuffer();
 
-  // Allocate a new CodeBuffer with maximum internal size.
+  // Allocate a new CodeBuffer with maximum internal size, or a smaller one if the system is short of memory.
   // Subsequent calls to GetLatest will point to the returned buffer.
   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
 

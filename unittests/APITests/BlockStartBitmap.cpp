@@ -133,7 +133,7 @@ TEST_CASE("BlockStartBitmap - direct bitmap lookup, multi-word scan, boundaries,
   constexpr size_t UsableSize = 64 * 1024; // 4096 16-byte slots = 64 uint64_t words
 
   FEXCore::CPU::CodeBuffer::BlockStartBitmap Bitmap;
-  Bitmap.Init(Base, UsableSize);
+  REQUIRE(Bitmap.Init(Base, UsableSize));
   REQUIRE(Bitmap.GetWordCount() == 64);
 
   // Empty bitmap returns 0 everywhere.

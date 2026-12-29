@@ -42,6 +42,11 @@ static constexpr size_t DEFAULT_MAX_CODE_SIZE = 1024ULL * 1024 * 512;
 // BlockStartBitmap::CollectOffsets (uint32_t) cannot overflow.
 static constexpr size_t HARD_MAX_CODE_SIZE = 1024ULL * 1024 * 2048;
 
+// Nothing can access the guards around the code, so running out of the buffer crashes. 64 KB matches Windows allocation granularity and is
+// a multiple of all host page sizes. With less, what the kernel places next to the buffer would often not be aligned to 16 KB, and take up
+// more memory where the kernel uses larger pages than the process.
+static constexpr size_t CODE_GUARD_SIZE = 64ULL * 1024;
+
 static size_t GetCodeBufferPMDSize() {
 #ifdef _WIN32
   // Windows/Wine GetSystemInfo() always reports 4 KB pages even on 16 KB ARM64 Linux hosts.
@@ -52,49 +57,66 @@ static size_t GetCodeBufferPMDSize() {
 #endif
 }
 
-static size_t GetCodeBufferGuardSize() {
+static uint32_t LastError() {
 #ifdef _WIN32
-  // 64 KB matches Windows allocation granularity and is a multiple of 4 KB, 16 KB, and 64 KB host pages,
-  // ensuring the trailing PROT_NONE guard never splits the preceding PMD-aligned RWX VMA.
-  return 64ULL * 1024;
+  return ::GetLastError();
 #else
-  return std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+  return errno;
 #endif
 }
 
 struct CodeMemory {
   std::span<uint8_t> Reservation; // What to free. Has a guard behind the code, and on Linux also one in front of it.
-  uint8_t* Code;
+  uint8_t* Code;                  // nullptr if the system doesn't provide that much, for the reason in Error
+  uint32_t Error;
 };
 
-static CodeMemory AllocateCodeMemory(size_t Size, size_t GuardSize) {
+static CodeMemory AllocateCodeMemory(size_t Size) {
+  using FEXCore::Allocator::ProtectOptions;
   const size_t PMDSize = GetCodeBufferPMDSize();
   const size_t Alignment = Size >= PMDSize ? PMDSize : (Size >= PMD_SIZE_4K ? PMD_SIZE_4K : FEXCore::Utils::FEX_PAGE_SIZE);
 #ifdef _WIN32
-  const size_t ReservedSize = Size + GuardSize;
+  const size_t ReservedSize = Size + CODE_GUARD_SIZE;
   auto* const Code = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocAligned(ReservedSize, Alignment, true));
-  LOGMAN_THROW_A_FMT(!!Code, "Couldn't allocate code buffer");
+  if (!Code) {
+    return {.Error = LastError()};
+  }
 
   // Protect the trailing guard region after the PMD-aligned RWX body to trigger SIGSEGV on overflow
   // without shrinking or splitting the executable huge-page VMA.
-  if (!FEXCore::Allocator::VirtualProtect(Code + Size, GuardSize, FEXCore::Allocator::ProtectOptions::None)) {
+  if (!FEXCore::Allocator::VirtualProtect(Code + Size, CODE_GUARD_SIZE, ProtectOptions::None)) {
     LogMan::Msg::EFmt("Failed to mprotect guard page of code buffer.");
   }
-  return {{Code, ReservedSize}, Code};
+  return {.Reservation = {Code, ReservedSize}, .Code = Code};
 #else
-  const size_t ReservedSize = GuardSize + Size + GuardSize + Alignment;
-  void* const Reserved = FEXCore::Allocator::mmap(nullptr, ReservedSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (Reserved == MAP_FAILED) {
-    ERROR_AND_DIE_FMT("Couldn't reserve {} MiB for a code buffer: {}", ReservedSize / 1024 / 1024, errno);
+  constexpr int Flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  const size_t ReservedSize = CODE_GUARD_SIZE + Size + CODE_GUARD_SIZE;
+  const size_t OverSize = ReservedSize + Alignment;
+  // With MAP_GROWSDOWN the kernel counts the code as stack instead of against RLIMIT_DATA, where it would count in full.
+  void* const Raw = FEXCore::Allocator::mmap(nullptr, OverSize, PROT_NONE, Flags | MAP_GROWSDOWN, -1, 0);
+  if (!Raw || Raw == MAP_FAILED) {
+    return {.Error = LastError()};
   }
 
-  auto* const Code = reinterpret_cast<uint8_t*>(FEXCore::AlignUp(reinterpret_cast<uintptr_t>(Reserved) + GuardSize, Alignment));
-  // With MAP_GROWSDOWN the kernel counts the code as stack instead of against RLIMIT_DATA, where it would count in full. It can't grow, as
-  // at least GuardSize in front of it stays reserved. This is within FEX's own reservation, so its allocator doesn't have to know.
-  if (::mmap(Code, Size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN, -1, 0) == MAP_FAILED) {
-    ERROR_AND_DIE_FMT("Couldn't map a code buffer of {} MiB: {}", Size / 1024 / 1024, errno);
+  // Only keep the aligned code and its guards.
+  auto* const Begin = static_cast<uint8_t*>(Raw);
+  auto* const Code = reinterpret_cast<uint8_t*>(FEXCore::AlignUp(reinterpret_cast<uintptr_t>(Begin) + CODE_GUARD_SIZE, Alignment));
+  auto* const Reserved = Code - CODE_GUARD_SIZE;
+  auto* const End = Reserved + ReservedSize;
+  if (Reserved != Begin) {
+    FEXCore::Allocator::munmap(Begin, Reserved - Begin);
   }
-  return {{static_cast<uint8_t*>(Reserved), ReservedSize}, Code};
+  FEXCore::Allocator::munmap(End, Begin + OverSize - End);
+
+  // The guard in front of the code replaces the part that could grow. If the system refuses to provide the memory for the code, the
+  // reservation stays as it is, so nothing else can get in between before it's freed.
+  if (FEXCore::Allocator::mmap(Reserved, CODE_GUARD_SIZE, PROT_NONE, Flags | MAP_FIXED, -1, 0) != Reserved ||
+      !FEXCore::Allocator::VirtualProtect(Code, Size, ProtectOptions::Read | ProtectOptions::Write | ProtectOptions::Exec)) {
+    const uint32_t Error = LastError();
+    FEXCore::Allocator::munmap(Reserved, ReservedSize);
+    return {.Error = Error};
+  }
+  return {.Reservation = {Reserved, ReservedSize}, .Code = Code};
 #endif
 }
 
@@ -102,18 +124,23 @@ CodeBuffer::BlockStartBitmap::~BlockStartBitmap() {
   Destroy();
 }
 
-void CodeBuffer::BlockStartBitmap::Init(uintptr_t BaseAddr, size_t UsableSizeBytes) {
+bool CodeBuffer::BlockStartBitmap::Init(uintptr_t BaseAddr, size_t UsableSizeBytes) {
   Destroy();
+  const size_t NumSlots = (UsableSizeBytes + Granularity - 1) >> GranularityShift;
+  const size_t NumWords = (NumSlots + 63) >> 6;
+  if (NumWords == 0) {
+    return true;
+  }
+  const size_t NumBytes = FEXCore::AlignUp(NumWords * sizeof(uint64_t), FEXCore::Utils::FEX_PAGE_SIZE);
+  Words = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(NumBytes, false));
+  if (!Words) {
+    return false;
+  }
   Base = BaseAddr;
   UsableSize = UsableSizeBytes;
-  const size_t NumSlots = (UsableSize + Granularity - 1) >> GranularityShift;
-  WordCount = (NumSlots + 63) >> 6;
-  if (WordCount == 0) {
-    return;
-  }
-  AllocSize = FEXCore::AlignUp(WordCount * sizeof(uint64_t), FEXCore::Utils::FEX_PAGE_SIZE);
-  Words = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(AllocSize, false));
-  LOGMAN_THROW_A_FMT(!!Words, "Couldn't allocate BlockStartBitmap");
+  WordCount = NumWords;
+  AllocSize = NumBytes;
+  return true;
 }
 
 void CodeBuffer::BlockStartBitmap::Destroy() {
@@ -146,11 +173,14 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
   HostPageStep = FEXCore::Utils::FEX_PAGE_SIZE;
 #endif
 
-  const size_t GuardSize = GetCodeBufferGuardSize();
-  UsableBytes = FEXCore::AlignUp(Size, GuardSize);
-  const auto Memory = AllocateCodeMemory(UsableBytes, GuardSize);
-  Reservation = Memory.Reservation;
-  Ptr = Memory.Code;
+  Size = FEXCore::AlignUp(Size, CODE_GUARD_SIZE);
+  // A smaller buffer only gets full sooner, so make do with that if the system is short of memory.
+  while (!TryAllocate(Size)) {
+    if (Size <= MIN_CODE_SIZE) {
+      ERROR_AND_DIE_FMT("Couldn't allocate even the smallest code buffer, see the errors above");
+    }
+    Size = FEXCore::AlignUp(std::max(Size / 2, MIN_CODE_SIZE), CODE_GUARD_SIZE);
+  }
 
   if (ShouldBeNamed) {
     FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, UsableBytes);
@@ -162,7 +192,6 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
   LookupCache = fextl::make_unique<GuestToHostMap>(std::move(HotSMC));
 
   CodeBufferEnd = Ptr + UsableSize();
-  BlockStarts.Init(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
 
 #ifdef ARCHITECTURE_arm64ec
   {
@@ -217,22 +246,36 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
   CodeBufferOffset = Ptr + ReservedHeaderBytes;
 }
 
+bool CodeBuffer::TryAllocate(size_t Size) {
+  const auto Memory = AllocateCodeMemory(Size);
+  if (!Memory.Code) {
+    LogMan::Msg::EFmt("Couldn't allocate a code buffer of {} MiB: error {}", Size / 1024 / 1024, Memory.Error);
+    return false;
+  }
+  if (!BlockStarts.Init(reinterpret_cast<uintptr_t>(Memory.Code), Size)) {
+    LogMan::Msg::EFmt("Couldn't allocate the block starts for a code buffer of {} MiB: error {}", Size / 1024 / 1024, LastError());
+    FEXCore::Allocator::VirtualFree(Memory.Reservation.data(), Memory.Reservation.size());
+    return false;
+  }
+  Reservation = Memory.Reservation;
+  Ptr = Memory.Code;
+  UsableBytes = Size;
+  return true;
+}
+
 CodeBuffer::~CodeBuffer() {
   FEXCore::Allocator::VirtualFree(Reservation.data(), Reservation.size());
 }
 
-SharedCodeBufferManager::CodeBufferSizeLimits
-SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial, size_t GuardSize) {
+SharedCodeBufferManager::CodeBufferSizeLimits SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax) {
   const size_t DefaultMax = DEFAULT_MAX_CODE_SIZE;
   const size_t HardMax = HARD_MAX_CODE_SIZE;
-  const size_t Align = std::max<size_t>(GuardSize, FEXCore::Utils::FEX_PAGE_SIZE);
 
   const size_t RawMax = ConfiguredMax != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredMax, HardMax)) : DefaultMax;
-  const size_t MaxSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawMax, MIN_CODE_SIZE, HardMax), Align), HardMax);
+  const size_t MaxSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawMax, MIN_CODE_SIZE, HardMax), CODE_GUARD_SIZE), HardMax);
 
-  const size_t RawInitial =
-    ConfiguredInitial != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredInitial, MaxSize)) : DefaultInitial;
-  const size_t InitialSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawInitial, MIN_CODE_SIZE, MaxSize), Align), MaxSize);
+  const size_t RawInitial = ConfiguredInitial != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredInitial, MaxSize)) : DEFAULT_INITIAL_CODE_SIZE;
+  const size_t InitialSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawInitial, MIN_CODE_SIZE, MaxSize), CODE_GUARD_SIZE), MaxSize);
 
   return {
     .InitialSize = InitialSize,
@@ -253,8 +296,7 @@ SharedCodeBufferManager::SharedCodeBufferManager()
   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
 
-  const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize(), DEFAULT_INITIAL_CODE_SIZE,
-                                             GetCodeBufferGuardSize());
+  const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize());
   InitialCodeSize = Limits.InitialSize;
   MaxCodeSize = Limits.MaxSize;
 }
