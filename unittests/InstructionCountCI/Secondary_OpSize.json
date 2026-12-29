@@ -812,7 +812,49 @@
         "0x66 0x0f 0x78"
       ],
       "ExpectedArm64ASM": [
-        "ushr v16.2d, v16.2d, #32"
+        "ushr d16, d16, #32"
+      ]
+    },
+    "extrq xmm0, 63, 0": {
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "SSE4a",
+        "0x66 0x0f 0x78"
+      ],
+      "ExpectedArm64ASM": [
+        "shl d16, d16, #1",
+        "ushr d16, d16, #1"
+      ]
+    },
+    "extrq xmm0, 63, 63": {
+      "ExpectedInstructionCount": 1,
+      "Comment": [
+        "SSE4a",
+        "0x66 0x0f 0x78"
+      ],
+      "ExpectedArm64ASM": [
+        "ushr d16, d16, #63"
+      ]
+    },
+    "extrq xmm0, 0, 31": {
+      "ExpectedInstructionCount": 1,
+      "Comment": [
+        "SSE4a",
+        "0x66 0x0f 0x78"
+      ],
+      "ExpectedArm64ASM": [
+        "ushr d16, d16, #31"
+      ]
+    },
+    "extrq xmm0, 31, 31": {
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "SSE4a",
+        "0x66 0x0f 0x78"
+      ],
+      "ExpectedArm64ASM": [
+        "shl d16, d16, #2",
+        "ushr d16, d16, #33"
       ]
     },
     "extrq xmm0, 0, 0": {
