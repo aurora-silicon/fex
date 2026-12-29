@@ -539,9 +539,14 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
   auto NewCodeBuffer = ValidationCTX->GetLatest();
   const size_t ReservedHeader = NewCodeBuffer->ReservedHeaderSize();
   while (CachedCode.size_bytes() + ReservedHeader > NewCodeBuffer->UsableSize()) {
+    const size_t PreviousSize = NewCodeBuffer->UsableSize();
     ValidationCTX->ClearCodeCache(ValidationThread.get());
     NewCodeBuffer = ValidationCTX->GetLatest();
-    LogMan::Msg::IFmt("Increased cache validation code buffer size to {} MiB", NewCodeBuffer->TotalAllocationSize() / 1024 / 1024);
+    if (NewCodeBuffer->UsableSize() <= PreviousSize) {
+      ERROR_AND_DIE_FMT("Cache validation failed: a code buffer of {} MiB is too small, and it can't get larger",
+                        NewCodeBuffer->UsableSize() / 1024 / 1024);
+    }
+    LogMan::Msg::IFmt("Increased cache validation code buffer size to {} MiB", NewCodeBuffer->UsableSize() / 1024 / 1024);
   }
 
   std::span<std::byte> CodeBufferRangeRef =

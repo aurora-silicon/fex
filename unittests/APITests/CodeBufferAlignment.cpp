@@ -3,11 +3,22 @@
 #include <FEXCore/Utils/Allocator.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <limits>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <sys/resource.h>
+#include <utility>
 
 namespace {
+constexpr size_t MiB = 1024 * 1024;
+// The guards are that large, so that mappings next to them are aligned for all page sizes.
+constexpr size_t GuardSize = 64 * 1024;
+
 class EmptyLayer final : public FEXCore::Config::Layer {
 public:
   EmptyLayer()
@@ -26,95 +37,150 @@ struct ScopedConfig {
     FEXCore::Config::Shutdown();
   }
 };
+
+// One of the sizes in /proc/self/status, in bytes
+size_t GetProcessSize(std::string_view Name) {
+  std::ifstream Status {"/proc/self/status"};
+  for (std::string Line; std::getline(Status, Line);) {
+    if (Line.starts_with(Name)) {
+      return std::stoull(Line.substr(Name.size())) * 1024;
+    }
+  }
+  FAIL("No " << Name << " in /proc/self/status");
+  return 0;
+}
+
+// Lets a size of the process grow by at most Extra bytes
+struct ScopedLimit {
+  ScopedLimit(decltype(RLIMIT_AS) Resource, std::string_view Name, size_t Extra)
+    : Resource {Resource} {
+    REQUIRE(::getrlimit(Resource, &Previous) == 0);
+    const rlimit Limit {.rlim_cur = GetProcessSize(Name) + Extra, .rlim_max = Previous.rlim_max};
+    REQUIRE(::setrlimit(Resource, &Limit) == 0);
+  }
+  ~ScopedLimit() {
+    ::setrlimit(Resource, &Previous);
+  }
+  decltype(RLIMIT_AS) Resource;
+  rlimit Previous {};
+};
+
+// Whether the range is part of a mapping that nothing can access, as a guard should be
+bool IsReserved(uint8_t* Range, size_t Size) {
+  std::ifstream Maps {"/proc/self/maps"};
+  for (std::string Line; std::getline(Maps, Line);) {
+    char Access[5] {};
+    uintptr_t Begin {}, End {};
+    if (std::sscanf(Line.c_str(), "%" SCNxPTR "-%" SCNxPTR " %4s", &Begin, &End, Access) == 3 &&
+        Begin <= reinterpret_cast<uintptr_t>(Range) && reinterpret_cast<uintptr_t>(Range) + Size <= End) {
+      return std::string_view {Access} == "---p";
+    }
+  }
+  return false;
+}
 } // namespace
 
-TEST_CASE("CodeBuffer - PMD alignment and trailing guard page") {
-  constexpr size_t Align2M = 2ULL * 1024 * 1024;
-  constexpr size_t Align32M = 32ULL * 1024 * 1024;
-
-  SECTION("VirtualAllocAligned honors 2 MB and 32 MB power-of-two alignments") {
-    void* P2M = FEXCore::Allocator::VirtualAllocAligned(Align2M, Align2M, false);
-    REQUIRE(P2M != nullptr);
-    CHECK((reinterpret_cast<uintptr_t>(P2M) & (Align2M - 1)) == 0);
-    FEXCore::Allocator::VirtualFree(P2M, Align2M);
-
-    void* P32M = FEXCore::Allocator::VirtualAllocAligned(Align32M, Align32M, false);
-    REQUIRE(P32M != nullptr);
-    CHECK((reinterpret_cast<uintptr_t>(P32M) & (Align32M - 1)) == 0);
-    FEXCore::Allocator::VirtualFree(P32M, Align32M);
-  }
+TEST_CASE("CodeBuffer - alignment, guards, and memory limits") {
+  constexpr size_t Align2M = 2 * MiB;
+  constexpr size_t Align32M = 32 * MiB;
+  constexpr size_t Size = 128 * MiB;
 
   SECTION("CodeBuffer preserves exact PMD-aligned usable size with trailing guard") {
-    const size_t HostPage = FEXCore::Allocator::GetHostPageSize();
-    const size_t ExpectedAlign = HostPage >= 16384 ? Align32M : Align2M;
+    const size_t LargeAlign = FEXCore::Allocator::GetHostPageSize() >= 16384 ? Align32M : Align2M;
+    for (const auto& [CodeSize, Align] : {std::pair {Align32M, LargeAlign}, std::pair {Align32M / 2, Align2M}}) {
+      CAPTURE(CodeSize);
+      FEXCore::CPU::CodeBuffer Buf(CodeSize, false);
+      CHECK((reinterpret_cast<uintptr_t>(Buf.GetBufferBase()) & (Align - 1)) == 0);
+      CHECK(Buf.UsableSize() == CodeSize);
+      CHECK(IsReserved(Buf.GetBufferBase() + Buf.UsableSize(), GuardSize));
+    }
+  }
 
-    FEXCore::CPU::CodeBuffer Buf(Align32M, false);
-    CHECK((reinterpret_cast<uintptr_t>(Buf.GetBufferBase()) & (ExpectedAlign - 1)) == 0);
-    CHECK(Buf.UsableSize() == Align32M);
-    CHECK(Buf.TotalAllocationSize() > Buf.UsableSize());
-    CHECK(Buf.TotalAllocationSize() - Buf.UsableSize() >= HostPage);
+  SECTION("A CodeBuffer doesn't count against RLIMIT_DATA and can't grow") {
+    const size_t DataBefore = GetProcessSize("VmData:");
+    FEXCore::CPU::CodeBuffer Buf(Size, false);
+    CHECK(GetProcessSize("VmData:") < DataBefore + Size / 4);
+
+    // The kernel can only extend the mapping if the page in front of it is free.
+    CHECK(IsReserved(Buf.GetBufferBase() - GuardSize, GuardSize));
+  }
+
+  SECTION("A CodeBuffer gives back the address space it only needed for the alignment") {
+    const size_t SizeBefore = GetProcessSize("VmSize:");
+    FEXCore::CPU::CodeBuffer Buf(Size, false);
+    CHECK(GetProcessSize("VmSize:") < SizeBefore + Size + Align32M / 2);
+  }
+
+  SECTION("A CodeBuffer gets smaller if there isn't enough memory for it") {
+    size_t Requested = Size, Expected {};
+    std::optional<ScopedLimit> Limit;
+    SECTION("because of the code") {
+      // The address space for the alignment is needed, too.
+      Limit.emplace(RLIMIT_AS, "VmSize:", 65 * MiB);
+      Expected = 32 * MiB;
+    }
+    SECTION("because of the code, down to the minimum") {
+      Limit.emplace(RLIMIT_AS, "VmSize:", 22 * MiB);
+      Requested = 24 * MiB;
+      Expected = 16 * MiB;
+    }
+    SECTION("because of the block starts, which are the only part that counts as data") {
+      Limit.emplace(RLIMIT_DATA, "VmData:", Size / 128 - 1);
+      Expected = Size / 2;
+    }
+    FEXCore::CPU::CodeBuffer Buf(Requested, false);
+    Limit.reset();
+    REQUIRE(Buf.UsableSize() == Expected);
+    // All of it can be used, and nothing behind it.
+    uint8_t* const End = Buf.GetBufferBase() + Expected;
+    End[-16] = 1;
+    Buf.MarkBlockStart(End - 16);
+    CHECK(Buf.FindBlockStart(reinterpret_cast<uintptr_t>(End) - 1) == reinterpret_cast<uintptr_t>(End) - 16);
+    CHECK(IsReserved(End, GuardSize));
   }
 }
 
 TEST_CASE("SharedCodeBufferManager - size resolution and guard alignment") {
-  constexpr size_t MiB = 1024ULL * 1024;
-  constexpr size_t Guard4K = 4096;
-  constexpr size_t Guard16K = 16384;
-  constexpr size_t Guard64K = 65536;
-
-  SECTION("Defaults keep initial allocation lean while scaling to 512 MiB") {
-    const auto Linux4K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 16 * MiB, Guard4K);
-    CHECK(Linux4K.InitialSize == 16 * MiB);
-    CHECK(Linux4K.MaxSize == 512 * MiB);
-
-    const auto Linux16K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 32 * MiB, Guard16K);
-    CHECK(Linux16K.InitialSize == 32 * MiB);
-    CHECK(Linux16K.MaxSize == 512 * MiB);
-
-    const auto Win64K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 32 * MiB, Guard64K);
-    CHECK(Win64K.InitialSize == 32 * MiB);
-    CHECK(Win64K.MaxSize == 512 * MiB);
+  SECTION("Without options, the initial size is 128 MiB and the maximum 512 MiB") {
+    const auto Sizes = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0);
+    CHECK(Sizes.InitialSize == 128 * MiB);
+    CHECK(Sizes.MaxSize == 512 * MiB);
   }
 
-  SECTION("Configurable overrides are clamped and guard-aligned safely") {
-    const auto Custom = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(64 * MiB, 1024 * MiB, 32 * MiB, Guard16K);
+  SECTION("Sizes are clamped and guard-aligned safely") {
+    const auto Custom = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(64 * MiB, 1024 * MiB);
     CHECK(Custom.InitialSize == 64 * MiB);
     CHECK(Custom.MaxSize == 1024 * MiB);
 
-    const auto WinCustom = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(256 * MiB, 1024 * MiB, 32 * MiB, Guard64K);
-    CHECK(WinCustom.InitialSize == 256 * MiB);
-    CHECK(WinCustom.MaxSize == 1024 * MiB);
-
-    const auto InitialClampedToMax = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(256 * MiB, 64 * MiB, 32 * MiB, Guard16K);
+    const auto InitialClampedToMax = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(256 * MiB, 64 * MiB);
     CHECK(InitialClampedToMax.InitialSize == 64 * MiB);
     CHECK(InitialClampedToMax.MaxSize == 64 * MiB);
 
-    const auto BelowMin = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(1, 1, 32 * MiB, Guard16K);
+    const auto DefaultClampedToMax = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 64 * MiB);
+    CHECK(DefaultClampedToMax.InitialSize == 64 * MiB);
+    CHECK(DefaultClampedToMax.MaxSize == 64 * MiB);
+
+    const auto BelowMin = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(1, 1);
     CHECK(BelowMin.InitialSize == 16 * MiB);
     CHECK(BelowMin.MaxSize == 16 * MiB);
 
-    const auto AboveHardMax = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(
-      std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max(), 32 * MiB, Guard16K);
+    const auto AboveHardMax = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(std::numeric_limits<uint64_t>::max(),
+                                                                                            std::numeric_limits<uint64_t>::max());
     CHECK(AboveHardMax.InitialSize == 2048 * MiB);
     CHECK(AboveHardMax.MaxSize == 2048 * MiB);
 
-    const auto Unaligned = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(16 * MiB + 1, 48 * MiB + 1, 32 * MiB, Guard16K);
-    CHECK(Unaligned.InitialSize == 16 * MiB + Guard16K);
-    CHECK(Unaligned.MaxSize == 48 * MiB + Guard16K);
+    const auto Unaligned = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(16 * MiB + 1, 48 * MiB + 1);
+    CHECK(Unaligned.InitialSize == 16 * MiB + GuardSize);
+    CHECK(Unaligned.MaxSize == 48 * MiB + GuardSize);
   }
 }
 
 TEST_CASE("SharedCodeBufferManager - geometric growth, config overrides, and >128 MiB bitmap offsets") {
-  constexpr size_t MiB = 1024ULL * 1024;
   ScopedConfig Cfg;
 
-  SECTION("Default manager starts lean and grows geometrically up to the platform cap") {
+  SECTION("Default manager starts at the platform size and grows geometrically up to the cap") {
     FEXCore::CPU::SharedCodeBufferManager Mgr;
-#ifdef _WIN32
-    const size_t ExpectedInitial = 32 * MiB;
-#else
-    const size_t ExpectedInitial = FEXCore::Allocator::GetHostPageSize() >= 16384 ? 32 * MiB : 16 * MiB;
-#endif
+    constexpr size_t ExpectedInitial = 128 * MiB;
     constexpr size_t ExpectedMax = 512 * MiB;
     CHECK(Mgr.GetInitialCodeBufferSize() == ExpectedInitial);
     CHECK(Mgr.GetMaxCodeBufferSize() == ExpectedMax);

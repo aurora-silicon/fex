@@ -175,37 +175,13 @@ FEX_DEFAULT_VISIBILITY extern void VirtualName(const char* Name, void* Ptr, size
 
 // All commit parameters are ignored here, they are unnecessary as Linux supports overcommit
 
-inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
-  return FEXCore::Allocator::mmap(nullptr, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-}
-
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
-  return FEXCore::Allocator::mmap(Base, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void* const Ptr = FEXCore::Allocator::mmap(Base, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return Ptr == MAP_FAILED ? nullptr : Ptr;
 }
 
-inline void* VirtualAllocAligned(size_t Size, size_t Alignment, bool Execute = false, bool Commit = true) {
-  if (Alignment <= FEXCore::Utils::FEX_PAGE_SIZE || (Alignment & (Alignment - 1)) != 0) {
-    return VirtualAlloc(Size, Execute, Commit);
-  }
-
-  const size_t OverSize = Size + Alignment;
-  void* Raw = VirtualAlloc(OverSize, Execute, Commit);
-  if (!Raw || Raw == MAP_FAILED) {
-    return VirtualAlloc(Size, Execute, Commit);
-  }
-
-  const uintptr_t RawAddr = reinterpret_cast<uintptr_t>(Raw);
-  const uintptr_t AlignedAddr = (RawAddr + Alignment - 1) & ~(Alignment - 1);
-  const size_t Prefix = AlignedAddr - RawAddr;
-  const size_t Suffix = Alignment - Prefix;
-
-  if (Prefix > 0) {
-    FEXCore::Allocator::munmap(Raw, Prefix);
-  }
-  if (Suffix > 0) {
-    FEXCore::Allocator::munmap(reinterpret_cast<void*>(AlignedAddr + Size), Suffix);
-  }
-  return reinterpret_cast<void*>(AlignedAddr);
+inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
+  return VirtualAlloc(nullptr, Size, Execute, Commit);
 }
 
 inline void VirtualFree(void* Ptr, size_t Size) {

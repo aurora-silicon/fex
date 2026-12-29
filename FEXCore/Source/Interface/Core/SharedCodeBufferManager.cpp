@@ -15,26 +15,37 @@
 
 #ifndef _WIN32
 #include <FEXCore/Utils/PrctlUtils.h>
+#include <cerrno>
+#include <sys/mman.h>
 #endif
 
 namespace FEXCore::CPU {
 static constexpr size_t PMD_SIZE_4K = 1024ULL * 1024 * 2;
 static constexpr size_t PMD_SIZE_16K = 1024ULL * 1024 * 32;
 static constexpr size_t MIN_CODE_SIZE = 1024ULL * 1024 * 16;
-#ifndef _WIN32
-static constexpr size_t INITIAL_CODE_SIZE_4K = 1024ULL * 1024 * 16;
+#ifdef _WIN32
+// The whole buffer is committed at once here, and nobody has measured a larger one.
+static constexpr size_t DEFAULT_INITIAL_CODE_SIZE = 1024ULL * 1024 * 32;
+#else
+// Large programs that start with a small buffer fill several in a row, and each time their live blocks get copied and linked again.
+// The kernel only backs the pages that code gets written to, so small programs don't use more memory. The whole buffer still counts with
+// vm.overcommit_memory=2 and after mlockall, so don't go higher without a good reason.
+static constexpr size_t DEFAULT_INITIAL_CODE_SIZE = 1024ULL * 1024 * 128;
 #endif
-static constexpr size_t INITIAL_CODE_SIZE_16K = 1024ULL * 1024 * 32;
 // ExitFunctionLink checks IsInt26(BranchOffset) and falls back to the indirect jump thunk +
 // IndirectBlockDelinker for inter-block links beyond +-128 MiB on all platforms (including
 // ARM64EC, where direct EC calls load targets from CpuStateFrame::Pointers and any future
 // PC-relative caller of the offset-0 trampoline island must likewise check IsInt26). Scaling up
-// to 512 MiB avoids repeated full-generation retirements in large workloads while keeping initial
-// allocations lean (16/32 MiB) for small processes.
+// to 512 MiB avoids repeated full-generation retirements in large workloads.
 static constexpr size_t DEFAULT_MAX_CODE_SIZE = 1024ULL * 1024 * 512;
 // Cap configurable max below UINT32_MAX so CodeCacheHeader::CodeBufferSize and
 // BlockStartBitmap::CollectOffsets (uint32_t) cannot overflow.
 static constexpr size_t HARD_MAX_CODE_SIZE = 1024ULL * 1024 * 2048;
+
+// Nothing can access the guards around the code, so running out of the buffer crashes. 64 KB matches Windows allocation granularity and is
+// a multiple of all host page sizes. With less, what the kernel places next to the buffer would often not be aligned to 16 KB, and take up
+// more memory where the kernel uses larger pages than the process.
+static constexpr size_t CODE_GUARD_SIZE = 64ULL * 1024;
 
 static size_t GetCodeBufferPMDSize() {
 #ifdef _WIN32
@@ -46,21 +57,66 @@ static size_t GetCodeBufferPMDSize() {
 #endif
 }
 
-static size_t GetDefaultInitialCodeBufferSize() {
+static uint32_t LastError() {
 #ifdef _WIN32
-  return INITIAL_CODE_SIZE_16K;
+  return ::GetLastError();
 #else
-  return FEXCore::Allocator::GetHostPageSize() >= 16384 ? INITIAL_CODE_SIZE_16K : INITIAL_CODE_SIZE_4K;
+  return errno;
 #endif
 }
 
-static size_t GetCodeBufferGuardSize() {
+struct CodeMemory {
+  std::span<uint8_t> Reservation; // What to free. Has a guard behind the code, and on Linux also one in front of it.
+  uint8_t* Code;                  // nullptr if the system doesn't provide that much, for the reason in Error
+  uint32_t Error;
+};
+
+static CodeMemory AllocateCodeMemory(size_t Size) {
+  using FEXCore::Allocator::ProtectOptions;
+  const size_t PMDSize = GetCodeBufferPMDSize();
+  const size_t Alignment = Size >= PMDSize ? PMDSize : (Size >= PMD_SIZE_4K ? PMD_SIZE_4K : FEXCore::Utils::FEX_PAGE_SIZE);
 #ifdef _WIN32
-  // 64 KB matches Windows allocation granularity and is a multiple of 4 KB, 16 KB, and 64 KB host pages,
-  // ensuring the trailing PROT_NONE guard never splits the preceding PMD-aligned RWX VMA.
-  return 64ULL * 1024;
+  const size_t ReservedSize = Size + CODE_GUARD_SIZE;
+  auto* const Code = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocAligned(ReservedSize, Alignment, true));
+  if (!Code) {
+    return {.Error = LastError()};
+  }
+
+  // Protect the trailing guard region after the PMD-aligned RWX body to trigger SIGSEGV on overflow
+  // without shrinking or splitting the executable huge-page VMA.
+  if (!FEXCore::Allocator::VirtualProtect(Code + Size, CODE_GUARD_SIZE, ProtectOptions::None)) {
+    LogMan::Msg::EFmt("Failed to mprotect guard page of code buffer.");
+  }
+  return {.Reservation = {Code, ReservedSize}, .Code = Code};
 #else
-  return std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+  constexpr int Flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  const size_t ReservedSize = CODE_GUARD_SIZE + Size + CODE_GUARD_SIZE;
+  const size_t OverSize = ReservedSize + Alignment;
+  // With MAP_GROWSDOWN the kernel counts the code as stack instead of against RLIMIT_DATA, where it would count in full.
+  void* const Raw = FEXCore::Allocator::mmap(nullptr, OverSize, PROT_NONE, Flags | MAP_GROWSDOWN, -1, 0);
+  if (!Raw || Raw == MAP_FAILED) {
+    return {.Error = LastError()};
+  }
+
+  // Only keep the aligned code and its guards.
+  auto* const Begin = static_cast<uint8_t*>(Raw);
+  auto* const Code = reinterpret_cast<uint8_t*>(FEXCore::AlignUp(reinterpret_cast<uintptr_t>(Begin) + CODE_GUARD_SIZE, Alignment));
+  auto* const Reserved = Code - CODE_GUARD_SIZE;
+  auto* const End = Reserved + ReservedSize;
+  if (Reserved != Begin) {
+    FEXCore::Allocator::munmap(Begin, Reserved - Begin);
+  }
+  FEXCore::Allocator::munmap(End, Begin + OverSize - End);
+
+  // The guard in front of the code replaces the part that could grow. If the system refuses to provide the memory for the code, the
+  // reservation stays as it is, so nothing else can get in between before it's freed.
+  if (FEXCore::Allocator::mmap(Reserved, CODE_GUARD_SIZE, PROT_NONE, Flags | MAP_FIXED, -1, 0) != Reserved ||
+      !FEXCore::Allocator::VirtualProtect(Code, Size, ProtectOptions::Read | ProtectOptions::Write | ProtectOptions::Exec)) {
+    const uint32_t Error = LastError();
+    FEXCore::Allocator::munmap(Reserved, ReservedSize);
+    return {.Error = Error};
+  }
+  return {.Reservation = {Reserved, ReservedSize}, .Code = Code};
 #endif
 }
 
@@ -68,18 +124,23 @@ CodeBuffer::BlockStartBitmap::~BlockStartBitmap() {
   Destroy();
 }
 
-void CodeBuffer::BlockStartBitmap::Init(uintptr_t BaseAddr, size_t UsableSizeBytes) {
+bool CodeBuffer::BlockStartBitmap::Init(uintptr_t BaseAddr, size_t UsableSizeBytes) {
   Destroy();
+  const size_t NumSlots = (UsableSizeBytes + Granularity - 1) >> GranularityShift;
+  const size_t NumWords = (NumSlots + 63) >> 6;
+  if (NumWords == 0) {
+    return true;
+  }
+  const size_t NumBytes = FEXCore::AlignUp(NumWords * sizeof(uint64_t), FEXCore::Utils::FEX_PAGE_SIZE);
+  Words = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(NumBytes, false));
+  if (!Words) {
+    return false;
+  }
   Base = BaseAddr;
   UsableSize = UsableSizeBytes;
-  const size_t NumSlots = (UsableSize + Granularity - 1) >> GranularityShift;
-  WordCount = (NumSlots + 63) >> 6;
-  if (WordCount == 0) {
-    return;
-  }
-  AllocSize = FEXCore::AlignUp(WordCount * sizeof(uint64_t), FEXCore::Utils::FEX_PAGE_SIZE);
-  Words = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(AllocSize, false));
-  LOGMAN_THROW_A_FMT(!!Words, "Couldn't allocate BlockStartBitmap");
+  WordCount = NumWords;
+  AllocSize = NumBytes;
+  return true;
 }
 
 void CodeBuffer::BlockStartBitmap::Destroy() {
@@ -106,26 +167,19 @@ void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
 }
 
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMCMutationTracker> HotSMC) {
-  const size_t GuardSize = GetCodeBufferGuardSize();
-  const size_t PMDSize = GetCodeBufferPMDSize();
 #ifndef _WIN32
   HostPageStep = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
 #else
   HostPageStep = FEXCore::Utils::FEX_PAGE_SIZE;
 #endif
 
-  UsableBytes = FEXCore::AlignUp(Size, GuardSize);
-  AllocatedSize = UsableBytes + GuardSize;
-
-  const size_t Alignment = UsableBytes >= PMDSize ? PMDSize : (UsableBytes >= PMD_SIZE_4K ? PMD_SIZE_4K : FEXCore::Utils::FEX_PAGE_SIZE);
-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocAligned(AllocatedSize, Alignment, true));
-  LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
-
-  // Protect the trailing guard region after the PMD-aligned RWX body to trigger SIGSEGV on overflow
-  // without shrinking or splitting the executable huge-page VMA.
-  void* GuardAddr = Ptr + UsableBytes;
-  if (!FEXCore::Allocator::VirtualProtect(GuardAddr, GuardSize, FEXCore::Allocator::ProtectOptions::None)) {
-    LogMan::Msg::EFmt("Failed to mprotect guard page of code buffer.");
+  Size = FEXCore::AlignUp(Size, CODE_GUARD_SIZE);
+  // A smaller buffer only gets full sooner, so make do with that if the system is short of memory.
+  while (!TryAllocate(Size)) {
+    if (Size <= MIN_CODE_SIZE) {
+      ERROR_AND_DIE_FMT("Couldn't allocate even the smallest code buffer, see the errors above");
+    }
+    Size = FEXCore::AlignUp(std::max(Size / 2, MIN_CODE_SIZE), CODE_GUARD_SIZE);
   }
 
   if (ShouldBeNamed) {
@@ -138,7 +192,6 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
   LookupCache = fextl::make_unique<GuestToHostMap>(std::move(HotSMC));
 
   CodeBufferEnd = Ptr + UsableSize();
-  BlockStarts.Init(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
 
 #ifdef ARCHITECTURE_arm64ec
   {
@@ -193,22 +246,36 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
   CodeBufferOffset = Ptr + ReservedHeaderBytes;
 }
 
-CodeBuffer::~CodeBuffer() {
-  FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+bool CodeBuffer::TryAllocate(size_t Size) {
+  const auto Memory = AllocateCodeMemory(Size);
+  if (!Memory.Code) {
+    LogMan::Msg::EFmt("Couldn't allocate a code buffer of {} MiB: error {}", Size / 1024 / 1024, Memory.Error);
+    return false;
+  }
+  if (!BlockStarts.Init(reinterpret_cast<uintptr_t>(Memory.Code), Size)) {
+    LogMan::Msg::EFmt("Couldn't allocate the block starts for a code buffer of {} MiB: error {}", Size / 1024 / 1024, LastError());
+    FEXCore::Allocator::VirtualFree(Memory.Reservation.data(), Memory.Reservation.size());
+    return false;
+  }
+  Reservation = Memory.Reservation;
+  Ptr = Memory.Code;
+  UsableBytes = Size;
+  return true;
 }
 
-SharedCodeBufferManager::CodeBufferSizeLimits
-SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial, size_t GuardSize) {
+CodeBuffer::~CodeBuffer() {
+  FEXCore::Allocator::VirtualFree(Reservation.data(), Reservation.size());
+}
+
+SharedCodeBufferManager::CodeBufferSizeLimits SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax) {
   const size_t DefaultMax = DEFAULT_MAX_CODE_SIZE;
   const size_t HardMax = HARD_MAX_CODE_SIZE;
-  const size_t Align = std::max<size_t>(GuardSize, FEXCore::Utils::FEX_PAGE_SIZE);
 
   const size_t RawMax = ConfiguredMax != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredMax, HardMax)) : DefaultMax;
-  const size_t MaxSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawMax, MIN_CODE_SIZE, HardMax), Align), HardMax);
+  const size_t MaxSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawMax, MIN_CODE_SIZE, HardMax), CODE_GUARD_SIZE), HardMax);
 
-  const size_t RawInitial =
-    ConfiguredInitial != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredInitial, MaxSize)) : DefaultInitial;
-  const size_t InitialSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawInitial, MIN_CODE_SIZE, MaxSize), Align), MaxSize);
+  const size_t RawInitial = ConfiguredInitial != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredInitial, MaxSize)) : DEFAULT_INITIAL_CODE_SIZE;
+  const size_t InitialSize = std::min(FEXCore::AlignUp(std::clamp<size_t>(RawInitial, MIN_CODE_SIZE, MaxSize), CODE_GUARD_SIZE), MaxSize);
 
   return {
     .InitialSize = InitialSize,
@@ -229,8 +296,7 @@ SharedCodeBufferManager::SharedCodeBufferManager()
   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
 
-  const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize(),
-                                             GetDefaultInitialCodeBufferSize(), GetCodeBufferGuardSize());
+  const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize());
   InitialCodeSize = Limits.InitialSize;
   MaxCodeSize = Limits.MaxSize;
 }

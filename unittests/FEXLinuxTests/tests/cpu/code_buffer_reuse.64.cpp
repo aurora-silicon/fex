@@ -5,6 +5,8 @@
 // that fills the buffer while it plays otherwise stalls while its whole working set is translated again. Whether code moved is
 // invisible to the guest other than in speed, so the test reads FEX's own compile count instead of timing anything. Every call
 // checks its result, so moving a translation of code that has since changed would fail.
+//
+// Run it with FEX_INITIALCODEBUFFERSIZE=16777216: the first code buffer is too large to get full otherwise.
 
 #include <catch2/catch_test_macros.hpp>
 

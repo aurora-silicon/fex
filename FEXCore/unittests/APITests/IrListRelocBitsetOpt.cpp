@@ -1228,7 +1228,7 @@ TEST_CASE("CodeCacheSharedBufDiskCacheOpt - BlockStartBitmap, TouchNext, sorted 
     constexpr uintptr_t Base = 0x2000'0000ULL;
     constexpr size_t Usable = 16 * 1024; // 1024 slots = 16 words
     FEXCore::CPU::CodeBuffer::BlockStartBitmap BM;
-    BM.Init(Base, Usable);
+    REQUIRE(BM.Init(Base, Usable));
 
     fextl::vector<uint32_t> Offsets;
     BM.CollectOffsets(Usable, Offsets);

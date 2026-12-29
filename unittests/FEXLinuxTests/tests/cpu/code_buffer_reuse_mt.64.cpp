@@ -6,6 +6,8 @@
 // If ExitFunctionLink patches a generation-relative branch into a retired ReuseSource buffer,
 // ReuseRetiredBlock copies that stale relative branch to a different address in the next generation,
 // causing SIGILL, SIGSEGV, or a misbranch returning the wrong value.
+//
+// Run it with FEX_INITIALCODEBUFFERSIZE=16777216: the first code buffer is too large to get full otherwise.
 
 #include <catch2/catch_test_macros.hpp>
 
