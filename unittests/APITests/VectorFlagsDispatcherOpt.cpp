@@ -135,11 +135,10 @@ struct JITEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
 #ifndef VIXL_SIMULATOR
     // Check the real host before overriding features for compile-only and disassembly coverage.
-    CanExecute = HostFeatures.SupportsAVX() &&
-                 (!Mode.EnableSVE256 || (HostFeatures.SupportsSVE256() && HostFeatures.SVEVectorLengthInBytes == 32)) &&
-                 (!Mode.EnableFCMA || HostFeatures.SupportsFCMA) && (!Mode.EnableAFP || HostFeatures.SupportsAFP) &&
-                 (!Mode.EnableFlagM || (HostFeatures.SupportsFlagM && HostFeatures.SupportsFlagM2)) &&
-                 (!Mode.EnableAPFLG || HostFeatures.SupportsAPFLG) && (!Mode.EnableSSE4a || HostFeatures.SupportsSSE4a);
+    CanExecute =
+      HostFeatures.SupportsAVX() && (!Mode.EnableSVE256 || (HostFeatures.SupportsSVE256() && HostFeatures.SVEVectorLengthInBytes == 32)) &&
+      (!Mode.EnableFCMA || HostFeatures.SupportsFCMA) && (!Mode.EnableAFP || HostFeatures.SupportsAFP) &&
+      (!Mode.EnableFlagM || (HostFeatures.SupportsFlagM && HostFeatures.SupportsFlagM2)) && (!Mode.EnableAPFLG || HostFeatures.SupportsAPFLG);
 #else
     // VIXL does not model FPCR.NEP upper-lane merging or Apple's parity/adjust flags.
     CanExecute = !Mode.EnableAFP && !Mode.EnableAPFLG;
@@ -911,72 +910,219 @@ TEST_CASE("PSHUFB known constants and SSE4a EXTRQ/INSERTQ", "[VectorFlagsDispatc
     Env.CompileOnly({0x66, 0x0F, 0xEF, 0xC9, 0x66, 0x0F, 0x38, 0x00, 0xC1, 0xC3}); // pxor; pshufb
   }
 
-  {
-    JITEnv Env({.Name = "SSE4a", .EnableSSE4a = true});
-    if (!Env.CanExecute) {
-      Env.CompileOnly({0x66, 0x0F, 0x78, 0xC0, 0x07, 0x05, 0xC3});
-      Env.CompileOnly({0xF2, 0x0F, 0x78, 0xC1, 0x07, 0x05, 0xC3});
-      Env.CompileOnly({0x66, 0x0F, 0x79, 0xC1, 0xC3});
-      Env.CompileOnly({0xF2, 0x0F, 0x79, 0xC1, 0xC3});
-      return;
-    }
-    // EXTRQ immediate: 66 0F 78 C0 imm8(len) imm8(idx)
-    const uint64_t Base = 0xFEDCBA9876543210ULL;
-    const std::pair<uint8_t, uint8_t> Cases[] = {{0, 0}, {0, 12}, {32, 32}, {1, 0}, {1, 63}, {7, 5}, {16, 40}, {24, 48}, {63, 1}};
-    for (auto [Len, Idx] : Cases) {
-      fextl::vector<uint8_t> Code = {0x66, 0x0F, 0x78, 0xC0, Len, Idx, 0xC3};
-      Env.LoadCode(Code);
-      Env.ResetRunState();
-      Env.SetYmm(0, {Base, 0xAAAAAAAAAAAAAAAAULL, 0, 0});
-      Env.Execute();
-      const uint64_t Mask = ~0ULL >> (Len == 0 ? 0 : (64 - Len));
-      const uint64_t Expected = (Base >> Idx) & Mask;
-      CHECK(Env.GetYmm(0)[0] == Expected);
-    }
+  const ModeSpec SSE4aModes[] = {
+    {.Name = "AdvSIMD+SSE4a", .EnableSVE256 = false, .EnableSSE4a = true},
+    {.Name = "SVE256+SSE4a", .EnableSVE256 = true, .EnableSSE4a = true},
+  };
+  const std::pair<uint8_t, uint8_t> Cases[] = {
+    {0, 0},   {0, 12},  {0, 31},  {0, 63},  {32, 32}, {1, 0},  {1, 63}, {7, 5},
+    {16, 40}, {24, 48}, {31, 16}, {31, 31}, {48, 8},  {63, 0}, {63, 1}, {63, 63},
+  };
+  const uint64_t Base = 0xFEDCBA9876543210ULL;
+  const uint64_t SrcVal = 0x123456789ABCDEF0ULL;
+  const uint64_t DirtyHi = 0xB76472A37404B890ULL;
+  const uint64_t High0 = 0x24426B4C72F110ADULL;
+  const uint64_t High1 = 0x8A6789F2D415A567ULL;
 
-    // INSERTQ immediate: F2 0F 78 C1 imm8(len) imm8(idx)
-    const uint64_t SrcVal = 0x123456789ABCDEF0ULL;
-    for (auto [Len, Idx] : Cases) {
-      fextl::vector<uint8_t> Code = {0xF2, 0x0F, 0x78, 0xC1, Len, Idx, 0xC3};
-      Env.LoadCode(Code);
-      Env.ResetRunState();
-      Env.SetYmm(0, {Base, 0xBBBBBBBBBBBBBBBBULL, 0, 0});
-      Env.SetYmm(1, {SrcVal, 0xCCCCCCCCCCCCCCCCULL, 0, 0});
-      Env.Execute();
-      const uint64_t Mask0 = ~0ULL >> (Len == 0 ? 0 : (64 - Len));
-      const uint64_t ShiftedMask = Mask0 << Idx;
-      const uint64_t Expected = (Base & ~ShiftedMask) | ((SrcVal & Mask0) << Idx);
-      CHECK(Env.GetYmm(0)[0] == Expected);
-    }
-
-    // EXTRQ reg-reg (66 0F 79 C1) and INSERTQ reg-reg (F2 0F 79 C1) with dirty upper selector bits
-    {
-      fextl::vector<uint8_t> Code = {0x66, 0x0F, 0x79, 0xC1, 0xC3};
-      Env.LoadCode(Code);
-      for (auto [Len, Idx] : Cases) {
-        const uint64_t DirtySel = 0xDEAD0000BEEF0000ULL | (uint64_t(Idx | 0xC0U) << 8) | uint64_t(Len | 0xC0U);
-        Env.ResetRunState();
-        Env.SetYmm(0, {Base, 0x1111111111111111ULL, 0, 0});
-        Env.SetYmm(1, {DirtySel, 0, 0, 0});
-        Env.Execute();
-        const uint64_t Mask = ~0ULL >> (Len == 0 ? 0 : (64 - Len));
-        CHECK(Env.GetYmm(0)[0] == ((Base >> Idx) & Mask));
+  for (const auto& Mode : SSE4aModes) {
+    DYNAMIC_SECTION(Mode.Name) {
+      JITEnv Env(Mode);
+      if (!Env.CanExecute) {
+        Env.CompileOnly({0x66, 0x0F, 0x78, 0xC0, 0x3F, 0x00, 0xC3});
+        Env.CompileOnly({0x66, 0x0F, 0x78, 0xC0, 0x3F, 0x3F, 0xC3});
+        Env.CompileOnly({0x66, 0x0F, 0x78, 0xC0, 0x00, 0x1F, 0xC3});
+        Env.CompileOnly({0xF2, 0x0F, 0x78, 0xC1, 0x20, 0x20, 0xC3});
+        Env.CompileOnly({0x66, 0x0F, 0x79, 0xC1, 0xC3});
+        Env.CompileOnly({0xF2, 0x0F, 0x79, 0xC1, 0xC3});
+        continue;
       }
 
-      Code = {0xF2, 0x0F, 0x79, 0xC1, 0xC3};
-      Env.LoadCode(Code);
+      // EXTRQ immediate: 66 0F 78 C0 imm8(len) imm8(idx)
       for (auto [Len, Idx] : Cases) {
-        const uint64_t DirtySel = 0xCAFE0000F00D0000ULL | (uint64_t(Idx | 0xC0U) << 8) | uint64_t(Len | 0xC0U);
+        fextl::vector<uint8_t> Code = {0x66, 0x0F, 0x78, 0xC0, Len, Idx, 0xC3};
+        Env.LoadCode(Code);
         Env.ResetRunState();
-        Env.SetYmm(0, {Base, 0x1111111111111111ULL, 0, 0});
-        Env.SetYmm(1, {SrcVal, DirtySel, 0, 0});
+        Env.SetYmm(0, {Base, DirtyHi, High0, High1});
+        Env.Execute();
+        const uint64_t Mask = ~0ULL >> (Len == 0 ? 0 : (64 - Len));
+        const uint64_t Expected = (Base >> Idx) & Mask;
+        const auto Got = Env.GetYmm(0);
+        CHECK(Got[0] == Expected);
+        CHECK(Got[1] == 0);
+        CHECK(Got[2] == High0);
+        CHECK(Got[3] == High1);
+      }
+
+      // INSERTQ immediate: F2 0F 78 C1 imm8(len) imm8(idx)
+      for (auto [Len, Idx] : Cases) {
+        fextl::vector<uint8_t> Code = {0xF2, 0x0F, 0x78, 0xC1, Len, Idx, 0xC3};
+        Env.LoadCode(Code);
+        Env.ResetRunState();
+        Env.SetYmm(0, {Base, DirtyHi, High0, High1});
+        Env.SetYmm(1, {SrcVal, 0xCCCCCCCCCCCCCCCCULL, 0, 0});
         Env.Execute();
         const uint64_t Mask0 = ~0ULL >> (Len == 0 ? 0 : (64 - Len));
-        const uint64_t Expected = (Base & ~(Mask0 << Idx)) | ((SrcVal & Mask0) << Idx);
-        CHECK(Env.GetYmm(0)[0] == Expected);
+        const uint64_t ShiftedMask = Mask0 << Idx;
+        const uint64_t Expected = (Base & ~ShiftedMask) | ((SrcVal & Mask0) << Idx);
+        const auto Got = Env.GetYmm(0);
+        CHECK(Got[0] == Expected);
+        CHECK(Got[1] == 0);
+        CHECK(Got[2] == High0);
+        CHECK(Got[3] == High1);
+      }
+
+      // EXTRQ reg-reg (66 0F 79 C1) and INSERTQ reg-reg (F2 0F 79 C1) with dirty upper selector bits
+      {
+        fextl::vector<uint8_t> Code = {0x66, 0x0F, 0x79, 0xC1, 0xC3};
+        Env.LoadCode(Code);
+        for (auto [Len, Idx] : Cases) {
+          const uint64_t DirtySel = 0xDEAD0000BEEF0000ULL | (uint64_t(Idx | 0xC0U) << 8) | uint64_t(Len | 0xC0U);
+          Env.ResetRunState();
+          Env.SetYmm(0, {Base, DirtyHi, High0, High1});
+          Env.SetYmm(1, {DirtySel, 0, 0, 0});
+          Env.Execute();
+          const uint64_t Mask = ~0ULL >> (Len == 0 ? 0 : (64 - Len));
+          const auto Got = Env.GetYmm(0);
+          CHECK(Got[0] == ((Base >> Idx) & Mask));
+          CHECK(Got[1] == 0);
+          CHECK(Got[2] == High0);
+          CHECK(Got[3] == High1);
+        }
+
+        Code = {0xF2, 0x0F, 0x79, 0xC1, 0xC3};
+        Env.LoadCode(Code);
+        for (auto [Len, Idx] : Cases) {
+          const uint64_t DirtySel = 0xCAFE0000F00D0000ULL | (uint64_t(Idx | 0xC0U) << 8) | uint64_t(Len | 0xC0U);
+          Env.ResetRunState();
+          Env.SetYmm(0, {Base, DirtyHi, High0, High1});
+          Env.SetYmm(1, {SrcVal, DirtySel, 0, 0});
+          Env.Execute();
+          const uint64_t Mask0 = ~0ULL >> (Len == 0 ? 0 : (64 - Len));
+          const uint64_t Expected = (Base & ~(Mask0 << Idx)) | ((SrcVal & Mask0) << Idx);
+          const auto Got = Env.GetYmm(0);
+          CHECK(Got[0] == Expected);
+          CHECK(Got[1] == 0);
+          CHECK(Got[2] == High0);
+          CHECK(Got[3] == High1);
+        }
+      }
+
+      // MMX 64-bit immediate shifts exercise OpSize::i64Bit paths in VUShrI/VSShrI/VShlI.
+      {
+        struct MmxShiftCase {
+          uint8_t Op;
+          uint8_t ModRM;
+          uint8_t Shift;
+          uint64_t In;
+          uint64_t Expected;
+        };
+        const MmxShiftCase MmxCases[] = {
+          {0x71, 0xD0, 5, 0x80017FFF00201234ULL, 0x040003FF00010091ULL},  // psrlw mm0, 5
+          {0x71, 0xE0, 5, 0x80017FFF0020F000ULL, 0xFC0003FF0001FF80ULL},  // psraw mm0, 5
+          {0x71, 0xE0, 20, 0x80017FFF0020F000ULL, 0xFFFF00000000FFFFULL}, // psraw mm0, 20 (clamped)
+          {0x71, 0xF0, 5, 0x80017FFF00201234ULL, 0x0020FFE004004680ULL},  // psllw mm0, 5
+          {0x72, 0xD0, 5, 0x800000207FFFFFFFULL, 0x0400000103FFFFFFULL},  // psrld mm0, 5
+          {0x72, 0xE0, 5, 0x800000207FFFFFFFULL, 0xFC00000103FFFFFFULL},  // psrad mm0, 5
+          {0x72, 0xE0, 40, 0x800000207FFFFFFFULL, 0xFFFFFFFF00000000ULL}, // psrad mm0, 40 (clamped)
+          {0x72, 0xF0, 5, 0x800000207FFFFFFFULL, 0x00000400FFFFFFE0ULL},  // pslld mm0, 5
+          {0x73, 0xD0, 5, 0x8000000000000020ULL, 0x0400000000000001ULL},  // psrlq mm0, 5
+          {0x73, 0xF0, 5, 0x8000000000000020ULL, 0x0000000000000400ULL},  // psllq mm0, 5
+        };
+        for (const auto& C : MmxCases) {
+          Env.LoadCode({0x0F, C.Op, C.ModRM, C.Shift, 0xC3});
+          Env.ResetRunState();
+          Env.SetMM(0, C.In);
+          Env.Execute();
+          CHECK(Env.GetMM(0) == C.Expected);
+        }
       }
     }
   }
+
+#if defined(VIXL_DISASSEMBLER)
+  for (const auto& Mode : SSE4aModes) {
+    DYNAMIC_SECTION(fextl::fmt::format("{} disasm", Mode.Name)) {
+      JITEnv DisasmEnv(Mode, /*EnableDisasm=*/true);
+
+      // extrq xmm0, 0, 0 -> 64-bit mov .8b (never .2d)
+      {
+        auto Body = BodyBeforeRet(DisasmEnv.CompileDisasm({0x66, 0x0F, 0x78, 0xC0, 0x00, 0x00, 0xC3}));
+        CHECK(AnyLineContains(Body, "mov "));
+        CHECK(AnyLineContains(Body, ".8b"));
+        CHECK_FALSE(AnyLineContains(Body, ".2d"));
+      }
+
+      // extrq xmm0, 0, 31 -> scalar ushr d, d, #31 (never .2d)
+      {
+        auto Body = BodyBeforeRet(DisasmEnv.CompileDisasm({0x66, 0x0F, 0x78, 0xC0, 0x00, 0x1F, 0xC3}));
+        CHECK(AnyLineContains(Body, "ushr d"));
+        CHECK(AnyLineContains(Body, "#31"));
+        CHECK_FALSE(AnyLineContains(Body, ".2d"));
+      }
+
+      // extrq xmm0, 63, 63 -> scalar ushr d, d, #63 (never .2d)
+      {
+        auto Body = BodyBeforeRet(DisasmEnv.CompileDisasm({0x66, 0x0F, 0x78, 0xC0, 0x3F, 0x3F, 0xC3}));
+        CHECK(AnyLineContains(Body, "ushr d"));
+        CHECK(AnyLineContains(Body, "#63"));
+        CHECK_FALSE(AnyLineContains(Body, ".2d"));
+      }
+
+      // extrq xmm0, 63, 0 -> scalar shl d, d, #1 + ushr d, d, #1 (never .2d)
+      {
+        auto Body = BodyBeforeRet(DisasmEnv.CompileDisasm({0x66, 0x0F, 0x78, 0xC0, 0x3F, 0x00, 0xC3}));
+        CHECK(AnyLineContains(Body, "shl d"));
+        CHECK(AnyLineContains(Body, "ushr d"));
+        CHECK(AnyLineContains(Body, "#1"));
+        CHECK_FALSE(AnyLineContains(Body, ".2d"));
+      }
+
+      // extrq xmm0, 31, 31 -> scalar shl d, d, #2 + ushr d, d, #33 (never .2d)
+      {
+        auto Body = BodyBeforeRet(DisasmEnv.CompileDisasm({0x66, 0x0F, 0x78, 0xC0, 0x1F, 0x1F, 0xC3}));
+        CHECK(AnyLineContains(Body, "shl d"));
+        CHECK(AnyLineContains(Body, "#2"));
+        CHECK(AnyLineContains(Body, "ushr d"));
+        CHECK(AnyLineContains(Body, "#33"));
+        CHECK_FALSE(AnyLineContains(Body, ".2d"));
+      }
+
+      // insertq xmm0, xmm1, 32, 32 -> 64-bit zip1 .2s (never .4s)
+      {
+        auto Body = BodyBeforeRet(DisasmEnv.CompileDisasm({0xF2, 0x0F, 0x78, 0xC1, 0x20, 0x20, 0xC3}));
+        CHECK(AnyLineContains(Body, "zip1 "));
+        CHECK(AnyLineContains(Body, ".2s"));
+        CHECK_FALSE(AnyLineContains(Body, ".4s"));
+      }
+
+      // MMX 64-bit immediate shifts emit 64-bit .4h / .2s / scalar d encodings (never .8h / .4s / .2d)
+      {
+        auto BodyW = BodyBeforeRet(DisasmEnv.CompileDisasm({0x0F, 0x71, 0xD0, 0x05, 0xC3}));
+        CHECK(AnyLineContains(BodyW, "ushr "));
+        CHECK(AnyLineContains(BodyW, ".4h"));
+        CHECK_FALSE(AnyLineContains(BodyW, ".8h"));
+
+        auto BodyWS = BodyBeforeRet(DisasmEnv.CompileDisasm({0x0F, 0x71, 0xE0, 0x05, 0xC3}));
+        CHECK(AnyLineContains(BodyWS, "sshr "));
+        CHECK(AnyLineContains(BodyWS, ".4h"));
+        CHECK_FALSE(AnyLineContains(BodyWS, ".8h"));
+
+        auto BodyD = BodyBeforeRet(DisasmEnv.CompileDisasm({0x0F, 0x72, 0xF0, 0x05, 0xC3}));
+        CHECK(AnyLineContains(BodyD, "shl "));
+        CHECK(AnyLineContains(BodyD, ".2s"));
+        CHECK_FALSE(AnyLineContains(BodyD, ".4s"));
+
+        auto BodyQR = BodyBeforeRet(DisasmEnv.CompileDisasm({0x0F, 0x73, 0xD0, 0x05, 0xC3}));
+        CHECK(AnyLineContains(BodyQR, "ushr d"));
+        CHECK_FALSE(AnyLineContains(BodyQR, ".2d"));
+
+        auto BodyQL = BodyBeforeRet(DisasmEnv.CompileDisasm({0x0F, 0x73, 0xF0, 0x05, 0xC3}));
+        CHECK(AnyLineContains(BodyQL, "shl d"));
+        CHECK_FALSE(AnyLineContains(BodyQL, ".2d"));
+      }
+    }
+  }
+#endif
 }
 
 TEST_CASE("FMA3 128-bit scalar/packed, VPERMQ 256-selector sweep, VPMADDWD 256-bit", "[VectorFlagsDispatcherOpt][SVE256]") {

@@ -4127,9 +4127,17 @@ DEF_OP(VUShrI) {
       } else {
         lsr(SubRegSize, Dst.Z(), Vector.Z(), BitShift);
       }
+    } else if (OpSize == IR::OpSize::i64Bit) {
+      if (BitShift == 0) {
+        mov(Dst.D(), Vector.D());
+      } else if (ElementSize == IR::OpSize::i64Bit) {
+        ushr(ARMEmitter::ScalarRegSize::i64Bit, Dst, Vector, BitShift);
+      } else {
+        ushr(SubRegSize, Dst.D(), Vector.D(), BitShift);
+      }
     } else {
       if (BitShift == 0) {
-        if (Dst != Vector) {
+        if (HostSupportsSVE256 || Dst != Vector) {
           mov(Dst.Q(), Vector.Q());
         }
       } else {
@@ -4161,9 +4169,17 @@ DEF_OP(VSShrI) {
     } else {
       asr(SubRegSize, Dst.Z(), Vector.Z(), Shift);
     }
+  } else if (OpSize == IR::OpSize::i64Bit) {
+    if (Shift == 0) {
+      mov(Dst.D(), Vector.D());
+    } else if (ElementSize == IR::OpSize::i64Bit) {
+      sshr(ARMEmitter::ScalarRegSize::i64Bit, Dst, Vector, Shift);
+    } else {
+      sshr(SubRegSize, Dst.D(), Vector.D(), Shift);
+    }
   } else {
     if (Shift == 0) {
-      if (Dst != Vector) {
+      if (HostSupportsSVE256 || Dst != Vector) {
         mov(Dst.Q(), Vector.Q());
       }
     } else {
@@ -4196,9 +4212,17 @@ DEF_OP(VShlI) {
       } else {
         lsl(SubRegSize, Dst.Z(), Vector.Z(), BitShift);
       }
+    } else if (OpSize == IR::OpSize::i64Bit) {
+      if (BitShift == 0) {
+        mov(Dst.D(), Vector.D());
+      } else if (ElementSize == IR::OpSize::i64Bit) {
+        shl(ARMEmitter::ScalarRegSize::i64Bit, Dst, Vector, BitShift);
+      } else {
+        shl(SubRegSize, Dst.D(), Vector.D(), BitShift);
+      }
     } else {
       if (BitShift == 0) {
-        if (Dst != Vector) {
+        if (HostSupportsSVE256 || Dst != Vector) {
           mov(Dst.Q(), Vector.Q());
         }
       } else {
