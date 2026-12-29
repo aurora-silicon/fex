@@ -447,6 +447,20 @@ namespace {
     return {NonZero, NonOnes};
   }
 
+  // Fast 64-bit-only ARM64 logical bitmask immediate check (equivalent to ARMEmitter::Emitter::IsImmLogical(v, 64)).
+  // A non-zero, non-all-ones 64-bit word v is a valid 64-bit logical immediate iff its circular transition count
+  // k = popcount(v ^ rotl(v, 1)) is a power of two in {2, 4, 8, 16, 32, 64} and v repeats with period E = 128 / k.
+  static constexpr bool IsImmLogical64(uint64_t v) {
+    if (v == 0 || v == ~0ULL) {
+      return false;
+    }
+    const uint32_t k = static_cast<uint32_t>(std::popcount(v ^ std::rotl(v, 1)));
+    if ((k & (k - 1U)) != 0) {
+      return false;
+    }
+    return k == 2U || v == std::rotl(v, static_cast<int>(128U >> std::countr_zero(k)));
+  }
+
   // Finds a 2-instruction `orr + movk` materialization for a 64-bit constant by testing
   // whether replacing one 16-bit chunk with 0x0000, 0xFFFF, or its opposite 32-bit lane
   // chunk produces a valid 64-bit ARM64 logical bitmask immediate.
@@ -495,7 +509,7 @@ namespace {
           continue;
         }
         const uint64_t Candidate = Base | (static_cast<uint64_t>(Cand) << (i * 16));
-        if (ARMEmitter::Emitter::IsImmLogical(Candidate, 64)) {
+        if (IsImmLogical64(Candidate)) {
           BaseImm = Candidate;
           PatchChunk = i;
           return true;
@@ -553,7 +567,7 @@ namespace {
             }
           }
           const uint64_t Candidate = Candidates[c];
-          if (ARMEmitter::Emitter::IsImmLogical(Candidate, 64)) {
+          if (IsImmLogical64(Candidate)) {
             BaseImm = Candidate;
             PatchChunk0 = i;
             PatchChunk1 = j;
@@ -566,7 +580,7 @@ namespace {
     // 2) Try duplicating either 32-bit half across both halves (covers E <= 32 repeated bitmasks).
     const uint64_t LoHalf = Value & 0xFFFF'FFFFULL;
     const uint64_t LoRep = LoHalf | (LoHalf << 32);
-    if (ARMEmitter::Emitter::IsImmLogical(LoRep, 64)) {
+    if (IsImmLogical64(LoRep)) {
       BaseImm = LoRep;
       PatchChunk0 = 2;
       PatchChunk1 = 3;
@@ -574,7 +588,7 @@ namespace {
     }
     const uint64_t HiHalf = Value >> 32;
     const uint64_t HiRep = HiHalf | (HiHalf << 32);
-    if (ARMEmitter::Emitter::IsImmLogical(HiRep, 64)) {
+    if (IsImmLogical64(HiRep)) {
       BaseImm = HiRep;
       PatchChunk0 = 0;
       PatchChunk1 = 1;
@@ -584,7 +598,7 @@ namespace {
     // 2b) Try cross-half 32-bit replication (covers E=32 logical immediates matching chunks {0,3} or {1,2}).
     const uint64_t Cross03 = (static_cast<uint64_t>(Parts[3]) << 16) | Parts[0];
     const uint64_t Cross03Rep = Cross03 | (Cross03 << 32);
-    if (ARMEmitter::Emitter::IsImmLogical(Cross03Rep, 64)) {
+    if (IsImmLogical64(Cross03Rep)) {
       BaseImm = Cross03Rep;
       PatchChunk0 = 1;
       PatchChunk1 = 2;
@@ -592,7 +606,7 @@ namespace {
     }
     const uint64_t Cross12 = (static_cast<uint64_t>(Parts[1]) << 16) | Parts[2];
     const uint64_t Cross12Rep = Cross12 | (Cross12 << 32);
-    if (ARMEmitter::Emitter::IsImmLogical(Cross12Rep, 64)) {
+    if (IsImmLogical64(Cross12Rep)) {
       BaseImm = Cross12Rep;
       PatchChunk0 = 0;
       PatchChunk1 = 3;
@@ -607,7 +621,7 @@ namespace {
           continue;
         }
         const uint64_t Rep = static_cast<uint64_t>(PartA) * 0x0001'0001'0001'0001ULL;
-        if (ARMEmitter::Emitter::IsImmLogical(Rep, 64)) {
+        if (IsImmLogical64(Rep)) {
           int p0 = -1, p1 = -1;
           for (int k = 0; k < 4; ++k) {
             if (k != a && k != b) {
@@ -727,6 +741,22 @@ namespace {
     return Width == 64U ? ~0ULL : (((1ULL << Width) - 1ULL) << Lo);
   }
 
+  // Precomputed 256-bit table of bytes b for which (b * 0x0101010101010101ULL) is a valid
+  // 64-bit logical immediate, excluding {0x55, 0xAA, 0x33, 0x0F} which are checked first as fixed bases.
+  static consteval std::array<uint64_t, 4> BuildValidLane8Table() {
+    std::array<uint64_t, 4> Table {};
+    for (uint32_t b = 1; b < 255; ++b) {
+      if (b == 0x55U || b == 0xAAU || b == 0x33U || b == 0x0FU) {
+        continue;
+      }
+      const uint64_t Base = static_cast<uint64_t>(b) * 0x0101'0101'0101'0101ULL;
+      if (IsImmLogical64(Base)) {
+        Table[b >> 6] |= (1ULL << (b & 63U));
+      }
+    }
+    return Table;
+  }
+
   // Finds 2-instruction orr(zr, #Imm1) + (orr|and|eor)(Reg, #Imm2) encodings for 64-bit constants.
   static bool FindTwoLogicalImm2Insn(uint64_t Value, TwoLogicalImmPlan& Out) {
     if (Value == 0 || Value == ~0ULL) {
@@ -753,18 +783,18 @@ namespace {
         Run1 = BitRangeMask64(P[1], P[2] - 1U);
         Run2 = Value ^ Run1;
       }
-      if ((Run1 | Run2) == Value && ARMEmitter::Emitter::IsImmLogical(Run1, 64) && ARMEmitter::Emitter::IsImmLogical(Run2, 64)) {
+      if ((Run1 | Run2) == Value && IsImmLogical64(Run1) && IsImmLogical64(Run2)) {
         Out = {Run1, Run2, TwoImmOp::Orr};
         return true;
       }
     }
 
-    auto TryBase = [&](uint64_t Base) -> bool {
-      if (!ARMEmitter::Emitter::IsImmLogical(Base, 64)) {
-        return false;
-      }
+    // Caller guarantees Base is already a valid 64-bit logical immediate.
+    // Single contiguous bit spans (KeepSpan, SetSpan) and their complements (~ClearSpan, ~ZeroSpan)
+    // are guaranteed non-zero, non-all-ones E=64 logical immediates whenever their disjointness check passes.
+    auto TryBaseKnownValid = [&](uint64_t Base) -> bool {
       const uint64_t XorDiff = Value ^ Base;
-      if (XorDiff != 0 && ARMEmitter::Emitter::IsImmLogical(XorDiff, 64)) {
+      if (XorDiff != 0 && IsImmLogical64(XorDiff)) {
         Out = {Base, XorDiff, TwoImmOp::Eor};
         return true;
       }
@@ -773,15 +803,14 @@ namespace {
         if (Clear != 0) {
           const uint64_t KeepSpan =
             BitRangeMask64(static_cast<uint32_t>(std::countr_zero(Value)), 63U - static_cast<uint32_t>(std::countl_zero(Value)));
-          if ((KeepSpan & Clear) == 0 && ARMEmitter::Emitter::IsImmLogical(KeepSpan, 64)) {
+          if ((KeepSpan & Clear) == 0) {
             Out = {Base, KeepSpan, TwoImmOp::And};
             return true;
           }
           const uint64_t ClearSpan =
             BitRangeMask64(static_cast<uint32_t>(std::countr_zero(Clear)), 63U - static_cast<uint32_t>(std::countl_zero(Clear)));
-          const uint64_t WrapMask = ~ClearSpan;
-          if ((ClearSpan & Value) == 0 && ARMEmitter::Emitter::IsImmLogical(WrapMask, 64)) {
-            Out = {Base, WrapMask, TwoImmOp::And};
+          if ((ClearSpan & Value) == 0) {
+            Out = {Base, ~ClearSpan, TwoImmOp::And};
             return true;
           }
         }
@@ -792,15 +821,14 @@ namespace {
         if (Set != 0 && KeepZero != 0) {
           const uint64_t SetSpan =
             BitRangeMask64(static_cast<uint32_t>(std::countr_zero(Set)), 63U - static_cast<uint32_t>(std::countl_zero(Set)));
-          if ((SetSpan & KeepZero) == 0 && ARMEmitter::Emitter::IsImmLogical(SetSpan, 64)) {
+          if ((SetSpan & KeepZero) == 0) {
             Out = {Base, SetSpan, TwoImmOp::Orr};
             return true;
           }
           const uint64_t ZeroSpan =
             BitRangeMask64(static_cast<uint32_t>(std::countr_zero(KeepZero)), 63U - static_cast<uint32_t>(std::countl_zero(KeepZero)));
-          const uint64_t WrapMask = ~ZeroSpan;
-          if ((ZeroSpan & Set) == 0 && ARMEmitter::Emitter::IsImmLogical(WrapMask, 64)) {
-            Out = {Base, WrapMask, TwoImmOp::Orr};
+          if ((ZeroSpan & Set) == 0) {
+            Out = {Base, ~ZeroSpan, TwoImmOp::Orr};
             return true;
           }
         }
@@ -808,34 +836,91 @@ namespace {
       return false;
     };
 
-    // 2) Fixed periodic bases (covers masked alternating patterns and EOR pairs like 0x5A5A..., 0x3C3C...).
+    // 2) Fixed periodic bases (all compile-time-valid logical immediates).
     for (uint64_t Base : {0x5555'5555'5555'5555ULL, 0xAAAA'AAAA'AAAA'AAAAULL, 0x3333'3333'3333'3333ULL, 0x0F0F'0F0F'0F0F'0F0FULL}) {
-      if (TryBase(Base)) {
+      if (TryBaseKnownValid(Base)) {
         return true;
       }
     }
 
-    // 3) Sample periodic bases from lanes of Value (E = 32, 16, 8, 4).
-    const uint64_t Lo32 = Value & 0xFFFF'FFFFULL;
-    const uint64_t Hi32 = Value >> 32;
-    if (TryBase(Lo32 | (Lo32 << 32)) || TryBase(Hi32 | (Hi32 << 32))) {
-      return true;
+    // 3) Sample periodic bases from lanes of Value (E = 32, 16, 8, 4), skipping zero/all-ones,
+    // fixed-base duplicates, and repeated lanes.
+    const uint32_t Lo32 = static_cast<uint32_t>(Value);
+    const uint32_t Hi32 = static_cast<uint32_t>(Value >> 32);
+    if (Lo32 != 0 && Lo32 != 0xFFFF'FFFFU) {
+      const uint64_t Base = static_cast<uint64_t>(Lo32) | (static_cast<uint64_t>(Lo32) << 32);
+      if (IsImmLogical64(Base) && TryBaseKnownValid(Base)) {
+        return true;
+      }
     }
+    if (Hi32 != 0 && Hi32 != 0xFFFF'FFFFU && Hi32 != Lo32) {
+      const uint64_t Base = static_cast<uint64_t>(Hi32) | (static_cast<uint64_t>(Hi32) << 32);
+      if (IsImmLogical64(Base) && TryBaseKnownValid(Base)) {
+        return true;
+      }
+    }
+
+    uint16_t Seen16[4];
+    int NumSeen16 = 0;
     for (int c = 0; c < 4; ++c) {
-      const uint64_t Lane16 = static_cast<uint16_t>(Value >> (c * 16));
-      if (TryBase(Lane16 * 0x0001'0001'0001'0001ULL)) {
+      const uint16_t Lane16 = static_cast<uint16_t>(Value >> (c * 16));
+      if (Lane16 == 0 || Lane16 == 0xFFFFU || Lane16 == 0x5555U || Lane16 == 0xAAAAU || Lane16 == 0x3333U || Lane16 == 0x0F0FU) {
+        continue;
+      }
+      bool Dup = false;
+      for (int i = 0; i < NumSeen16; ++i) {
+        if (Seen16[i] == Lane16) {
+          Dup = true;
+          break;
+        }
+      }
+      if (Dup) {
+        continue;
+      }
+      Seen16[NumSeen16++] = Lane16;
+      const uint64_t Base = static_cast<uint64_t>(Lane16) * 0x0001'0001'0001'0001ULL;
+      if (IsImmLogical64(Base) && TryBaseKnownValid(Base)) {
         return true;
       }
     }
+
+    static constexpr auto ValidLane8Table = BuildValidLane8Table();
+    uint8_t Seen8[4];
+    int NumSeen8 = 0;
+    // Skip 0, 0x3, 0x5, 0xA, 0xF (invalid or already checked in fixed bases); all other 4-bit splats are valid logical immediates.
+    uint32_t Seen4 = 0x8429U;
     for (int b : {0, 3, 4, 7}) {
-      const uint64_t Lane8 = static_cast<uint8_t>(Value >> (b * 8));
-      if (TryBase(Lane8 * 0x0101'0101'0101'0101ULL)) {
+      const uint8_t Lane8 = static_cast<uint8_t>(Value >> (b * 8));
+      if (((ValidLane8Table[Lane8 >> 6] >> (Lane8 & 63U)) & 1ULL) == 0) {
+        continue;
+      }
+      bool Dup = false;
+      for (int i = 0; i < NumSeen8; ++i) {
+        if (Seen8[i] == Lane8) {
+          Dup = true;
+          break;
+        }
+      }
+      if (Dup) {
+        continue;
+      }
+      Seen8[NumSeen8++] = Lane8;
+      if ((Lane8 >> 4) == (Lane8 & 0xFU)) {
+        Seen4 |= 1U << (Lane8 & 0xFU);
+      }
+      if (TryBaseKnownValid(static_cast<uint64_t>(Lane8) * 0x0101'0101'0101'0101ULL)) {
         return true;
       }
     }
+
     for (int n : {0, 7, 8, 15}) {
-      const uint64_t Lane4 = (Value >> (n * 4)) & 0xFULL;
-      if (TryBase(Lane4 * 0x1111'1111'1111'1111ULL)) {
+      const uint32_t Lane4 = static_cast<uint32_t>((Value >> (n * 4)) & 0xFULL);
+      const uint32_t Bit = 1U << Lane4;
+      if ((Seen4 & Bit) != 0) {
+        continue;
+      }
+      Seen4 |= Bit;
+      if (TryBaseKnownValid(static_cast<uint64_t>(Lane4) * 0x1111'1111'1111'1111ULL)) {
         return true;
       }
     }
