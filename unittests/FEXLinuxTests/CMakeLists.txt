@@ -68,7 +68,7 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_MAXCODEBUFFERSIZE=16777216")
     endif()
 
-    if(TEST_NAME STREQUAL "code_buffer_thread")
+    if(TEST_NAME MATCHES "^code_buffer_(reuse|reuse_mt|thread)$")
       # The smallest size, to have the first code buffer get full early
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_INITIALCODEBUFFERSIZE=16777216")
     endif()

@@ -15,22 +15,28 @@
 
 #ifndef _WIN32
 #include <FEXCore/Utils/PrctlUtils.h>
+#include <cerrno>
+#include <sys/mman.h>
 #endif
 
 namespace FEXCore::CPU {
 static constexpr size_t PMD_SIZE_4K = 1024ULL * 1024 * 2;
 static constexpr size_t PMD_SIZE_16K = 1024ULL * 1024 * 32;
 static constexpr size_t MIN_CODE_SIZE = 1024ULL * 1024 * 16;
-#ifndef _WIN32
-static constexpr size_t INITIAL_CODE_SIZE_4K = 1024ULL * 1024 * 16;
+#ifdef _WIN32
+// The whole buffer is committed at once here, and nobody has measured a larger one.
+static constexpr size_t DEFAULT_INITIAL_CODE_SIZE = 1024ULL * 1024 * 32;
+#else
+// Large programs that start with a small buffer fill several in a row, and each time their live blocks get copied and linked again.
+// The kernel only backs the pages that code gets written to, so small programs don't use more memory. The whole buffer still counts with
+// vm.overcommit_memory=2 and after mlockall, so don't go higher without a good reason.
+static constexpr size_t DEFAULT_INITIAL_CODE_SIZE = 1024ULL * 1024 * 128;
 #endif
-static constexpr size_t INITIAL_CODE_SIZE_16K = 1024ULL * 1024 * 32;
 // ExitFunctionLink checks IsInt26(BranchOffset) and falls back to the indirect jump thunk +
 // IndirectBlockDelinker for inter-block links beyond +-128 MiB on all platforms (including
 // ARM64EC, where direct EC calls load targets from CpuStateFrame::Pointers and any future
 // PC-relative caller of the offset-0 trampoline island must likewise check IsInt26). Scaling up
-// to 512 MiB avoids repeated full-generation retirements in large workloads while keeping initial
-// allocations lean (16/32 MiB) for small processes.
+// to 512 MiB avoids repeated full-generation retirements in large workloads.
 static constexpr size_t DEFAULT_MAX_CODE_SIZE = 1024ULL * 1024 * 512;
 // Cap configurable max below UINT32_MAX so CodeCacheHeader::CodeBufferSize and
 // BlockStartBitmap::CollectOffsets (uint32_t) cannot overflow.
@@ -46,14 +52,6 @@ static size_t GetCodeBufferPMDSize() {
 #endif
 }
 
-static size_t GetDefaultInitialCodeBufferSize() {
-#ifdef _WIN32
-  return INITIAL_CODE_SIZE_16K;
-#else
-  return FEXCore::Allocator::GetHostPageSize() >= 16384 ? INITIAL_CODE_SIZE_16K : INITIAL_CODE_SIZE_4K;
-#endif
-}
-
 static size_t GetCodeBufferGuardSize() {
 #ifdef _WIN32
   // 64 KB matches Windows allocation granularity and is a multiple of 4 KB, 16 KB, and 64 KB host pages,
@@ -61,6 +59,42 @@ static size_t GetCodeBufferGuardSize() {
   return 64ULL * 1024;
 #else
   return std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+#endif
+}
+
+struct CodeMemory {
+  std::span<uint8_t> Reservation; // What to free. Has a guard behind the code, and on Linux also one in front of it.
+  uint8_t* Code;
+};
+
+static CodeMemory AllocateCodeMemory(size_t Size, size_t GuardSize) {
+  const size_t PMDSize = GetCodeBufferPMDSize();
+  const size_t Alignment = Size >= PMDSize ? PMDSize : (Size >= PMD_SIZE_4K ? PMD_SIZE_4K : FEXCore::Utils::FEX_PAGE_SIZE);
+#ifdef _WIN32
+  const size_t ReservedSize = Size + GuardSize;
+  auto* const Code = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocAligned(ReservedSize, Alignment, true));
+  LOGMAN_THROW_A_FMT(!!Code, "Couldn't allocate code buffer");
+
+  // Protect the trailing guard region after the PMD-aligned RWX body to trigger SIGSEGV on overflow
+  // without shrinking or splitting the executable huge-page VMA.
+  if (!FEXCore::Allocator::VirtualProtect(Code + Size, GuardSize, FEXCore::Allocator::ProtectOptions::None)) {
+    LogMan::Msg::EFmt("Failed to mprotect guard page of code buffer.");
+  }
+  return {{Code, ReservedSize}, Code};
+#else
+  const size_t ReservedSize = GuardSize + Size + GuardSize + Alignment;
+  void* const Reserved = FEXCore::Allocator::mmap(nullptr, ReservedSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (Reserved == MAP_FAILED) {
+    ERROR_AND_DIE_FMT("Couldn't reserve {} MiB for a code buffer: {}", ReservedSize / 1024 / 1024, errno);
+  }
+
+  auto* const Code = reinterpret_cast<uint8_t*>(FEXCore::AlignUp(reinterpret_cast<uintptr_t>(Reserved) + GuardSize, Alignment));
+  // With MAP_GROWSDOWN the kernel counts the code as stack instead of against RLIMIT_DATA, where it would count in full. It can't grow, as
+  // at least GuardSize in front of it stays reserved. This is within FEX's own reservation, so its allocator doesn't have to know.
+  if (::mmap(Code, Size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN, -1, 0) == MAP_FAILED) {
+    ERROR_AND_DIE_FMT("Couldn't map a code buffer of {} MiB: {}", Size / 1024 / 1024, errno);
+  }
+  return {{static_cast<uint8_t*>(Reserved), ReservedSize}, Code};
 #endif
 }
 
@@ -106,27 +140,17 @@ void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
 }
 
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMCMutationTracker> HotSMC) {
-  const size_t GuardSize = GetCodeBufferGuardSize();
-  const size_t PMDSize = GetCodeBufferPMDSize();
 #ifndef _WIN32
   HostPageStep = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
 #else
   HostPageStep = FEXCore::Utils::FEX_PAGE_SIZE;
 #endif
 
+  const size_t GuardSize = GetCodeBufferGuardSize();
   UsableBytes = FEXCore::AlignUp(Size, GuardSize);
-  AllocatedSize = UsableBytes + GuardSize;
-
-  const size_t Alignment = UsableBytes >= PMDSize ? PMDSize : (UsableBytes >= PMD_SIZE_4K ? PMD_SIZE_4K : FEXCore::Utils::FEX_PAGE_SIZE);
-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocAligned(AllocatedSize, Alignment, true));
-  LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
-
-  // Protect the trailing guard region after the PMD-aligned RWX body to trigger SIGSEGV on overflow
-  // without shrinking or splitting the executable huge-page VMA.
-  void* GuardAddr = Ptr + UsableBytes;
-  if (!FEXCore::Allocator::VirtualProtect(GuardAddr, GuardSize, FEXCore::Allocator::ProtectOptions::None)) {
-    LogMan::Msg::EFmt("Failed to mprotect guard page of code buffer.");
-  }
+  const auto Memory = AllocateCodeMemory(UsableBytes, GuardSize);
+  Reservation = Memory.Reservation;
+  Ptr = Memory.Code;
 
   if (ShouldBeNamed) {
     FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, UsableBytes);
@@ -194,7 +218,7 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
 }
 
 CodeBuffer::~CodeBuffer() {
-  FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+  FEXCore::Allocator::VirtualFree(Reservation.data(), Reservation.size());
 }
 
 SharedCodeBufferManager::CodeBufferSizeLimits
@@ -229,8 +253,8 @@ SharedCodeBufferManager::SharedCodeBufferManager()
   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
 
-  const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize(),
-                                             GetDefaultInitialCodeBufferSize(), GetCodeBufferGuardSize());
+  const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize(), DEFAULT_INITIAL_CODE_SIZE,
+                                             GetCodeBufferGuardSize());
   InitialCodeSize = Limits.InitialSize;
   MaxCodeSize = Limits.MaxSize;
 }

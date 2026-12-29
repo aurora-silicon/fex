@@ -19,6 +19,7 @@ $end_info$
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <span>
 
 namespace FEXCore {
 struct GuestToHostMap;
@@ -204,11 +205,6 @@ struct CodeBuffer {
     return UsableBytes;
   }
 
-  // Returns the full size of the buffer, including the trailing guard page(s).
-  size_t TotalAllocationSize() const {
-    return AllocatedSize;
-  }
-
   // Returns the num of bytes currently allocated from the allocator.
   size_t AllocatedSpaceUsed() const {
     return CodeBufferOffset.load(std::memory_order_acquire) - Ptr;
@@ -256,8 +252,8 @@ struct CodeBuffer {
 private:
   uint8_t* Ptr;
   uint8_t* CodeBufferEnd;
+  std::span<uint8_t> Reservation; // All of the memory, with the guards around the code
   size_t UsableBytes;
-  size_t AllocatedSize; // UsableBytes + trailing guard region; see UsableSize()
   size_t ReservedHeaderBytes {};
   size_t HostPageStep {FEXCore::Utils::FEX_PAGE_SIZE};
 

@@ -2,6 +2,8 @@
 // When a code buffer is full, FEX starts a thread of its own that frees the old ones. The program doesn't know about it and must not
 // notice it: the kernel refuses unshare(CLONE_NEWUSER) in a process with a second thread, and that thread must not keep rights that the
 // program gives up.
+//
+// Run it with FEX_INITIALCODEBUFFERSIZE=16777216: the first code buffer is too large to get full otherwise.
 #include <catch2/catch_test_macros.hpp>
 
 #include <cerrno>
@@ -47,8 +49,8 @@ bool FillCodeBuffer() {
   // mov eax, Number; xor ecx, eax. FEX needs at least three instructions for that, as Number doesn't fit into one. Each pair is an entry
   // point of its own, from which FEX translates everything to the end of the function.
   constexpr size_t PairSize = 7, Pairs = 240, FunctionSize = PairSize * Pairs + 1, Functions = 128;
-  // The first code buffer has 32 MiB or less.
-  static_assert(Functions * (Pairs * (Pairs + 1) / 2) * 12 > 40 * 1024 * 1024);
+  // The first code buffer has 16 MiB, see above.
+  static_assert(Functions * (Pairs * (Pairs + 1) / 2) * 12 > 16 * 1024 * 1024);
 
   auto* Code =
     static_cast<uint8_t*>(mmap(nullptr, Functions * FunctionSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));

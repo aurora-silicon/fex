@@ -753,7 +753,7 @@ void ContextImpl::UpdateSingleCodeBufferCacheLocked() {
 
 void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>& Buffer) {
   if (Config.GlobalJITNaming()) {
-    Symbols.RegisterJITSpace(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
+    Symbols.RegisterJITSpace(Buffer->GetBufferBase(), Buffer->UsableSize());
   }
 
   {
@@ -2378,7 +2378,7 @@ void ContextImpl::RetireOldCodeBuffers() {
   for (auto& Buffer : Retired) {
     // Except the one whose blocks are copied out next.
     if (Buffer != ReuseSource) {
-      Allocator::VirtualAdviseCold(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
+      Allocator::VirtualAdviseCold(Buffer->GetBufferBase(), Buffer->UsableSize());
     }
   }
 }

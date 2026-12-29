@@ -395,7 +395,7 @@
         "AffectsCodeGen": "false",
         "Desc": [
           "Initial size in bytes of the JIT shared code buffer.",
-          "0 uses the platform default (16 MiB on 4 KiB pages, 32 MiB on 16 KiB pages or Windows).",
+          "0 uses the platform default (128 MiB on Linux, 32 MiB on Windows).",
           "Clamped to [16 MiB, MaxCodeBufferSize] and aligned up to the code buffer guard size."
         ]
       },
