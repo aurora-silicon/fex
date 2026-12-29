@@ -733,3 +733,81 @@ TEST_CASE("WinInvalidation: OverlapsKUserSharedData rejects KUSER_SHARED_DATA pa
   CHECK(OverlapsKUserSharedData(0x7FFD'0000ULL, 0x3'0000ULL));
   CHECK(OverlapsKUserSharedData(0x7FFE'0320ULL, std::numeric_limits<uint64_t>::max()));
 }
+
+TEST_CASE("WinInvalidation: NextUntrappedSubrange skips trapped spans cleanly", "[WinInvalidation]") {
+  FEXCore::IntervalList<uint64_t> Trapped;
+  const auto Full = NextUntrappedSubrange(0x10000, 0x20000, Trapped);
+  CHECK(Full.Offset == 0x10000);
+  CHECK(Full.End == 0x20000);
+
+  Trapped.Insert({0x10000, 0x14000});
+  Trapped.Insert({0x18000, 0x1C000});
+
+  std::vector<Interval> Untrapped;
+  for (uint64_t Pos = 0x10000; Pos < 0x20000;) {
+    const auto Sub = NextUntrappedSubrange(Pos, 0x20000, Trapped);
+    if (Sub.Offset >= Sub.End) {
+      break;
+    }
+    Untrapped.push_back(Sub);
+    Pos = Sub.End;
+  }
+  REQUIRE(Untrapped.size() == 2);
+  CHECK(Untrapped[0].Offset == 0x14000);
+  CHECK(Untrapped[0].End == 0x18000);
+  CHECK(Untrapped[1].Offset == 0x1C000);
+  CHECK(Untrapped[1].End == 0x20000);
+
+  // Once the remaining holes are inserted, nothing remains untrapped.
+  Trapped.Insert({0x14000, 0x18000});
+  Trapped.Insert({0x1C000, 0x20000});
+  const auto Empty = NextUntrappedSubrange(0x10000, 0x20000, Trapped);
+  CHECK(Empty.Offset == 0x20000);
+  CHECK(Empty.End == 0x20000);
+}
+
+TEST_CASE("WinInvalidation: IsRangeAlreadyTrappedForSMC handles 4K, 16K, inline SMC, and partial host pages", "[WinInvalidation]") {
+  constexpr uint64_t Page4K = 0x1000;
+  constexpr uint64_t Page16K = 0x4000;
+
+  FEXCore::IntervalList<uint64_t> RWX;
+  FEXCore::IntervalList<uint64_t> InlineSMC;
+  FEXCore::IntervalList<uint64_t> Trapped;
+
+  // Empty size and non-RWX ranges require no trap.
+  CHECK(IsRangeAlreadyTrappedForSMC(0x10000, 0, Page16K, RWX, InlineSMC, Trapped));
+  CHECK(IsRangeAlreadyTrappedForSMC(0x10000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+  CHECK(IsRangeAlreadyTrappedForSMC(0x10000, Page4K, Page4K, RWX, InlineSMC, Trapped));
+
+  // 16 KiB host pages: [0x10000..0x1C000) is 3 full RWX host pages; [0x1C000..0x1E000) is a partial 8 KiB RWX page.
+  RWX.Insert({0x10000, 0x1E000});
+  // Middle 16 KiB host page has one 4 KiB inline-SMC sub-page -> whole host page is skipped for trapping.
+  InlineSMC.Insert({0x15000, 0x16000});
+
+  CHECK_FALSE(IsRangeAlreadyTrappedForSMC(0x10000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+  // Middle host page (inline SMC) and trailing partial host page require no trap.
+  CHECK(IsRangeAlreadyTrappedForSMC(0x14000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+  CHECK(IsRangeAlreadyTrappedForSMC(0x16000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+  CHECK(IsRangeAlreadyTrappedForSMC(0x1C000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+
+  // Trap the first host page only -> first page is trapped, third is not.
+  Trapped.Insert({0x10000, 0x14000});
+  CHECK(IsRangeAlreadyTrappedForSMC(0x11000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+  CHECK_FALSE(IsRangeAlreadyTrappedForSMC(0x10000, 0xE000, Page16K, RWX, InlineSMC, Trapped));
+
+  // Trap the third host page -> entire [0x10000..0x1E000) needs no NtProtectVirtualMemory call.
+  Trapped.Insert({0x18000, 0x1C000});
+  CHECK(IsRangeAlreadyTrappedForSMC(0x10000, 0xE000, Page16K, RWX, InlineSMC, Trapped));
+  CHECK(IsRangeAlreadyTrappedForSMC(0x19000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+
+  // Untrapping the third host page forces re-trap on 16 KiB host.
+  Trapped.Remove({0x18000, 0x1C000});
+  CHECK_FALSE(IsRangeAlreadyTrappedForSMC(0x19000, Page4K, Page16K, RWX, InlineSMC, Trapped));
+
+  // 4 KiB host mode: inline-SMC only skips [0x15000..0x16000), sibling pages in [0x14000..0x18000) still require traps.
+  CHECK(IsRangeAlreadyTrappedForSMC(0x15000, Page4K, Page4K, RWX, InlineSMC, Trapped));
+  CHECK_FALSE(IsRangeAlreadyTrappedForSMC(0x16000, Page4K, Page4K, RWX, InlineSMC, Trapped));
+  Trapped.Insert({0x14000, 0x15000});
+  Trapped.Insert({0x16000, 0x1E000});
+  CHECK(IsRangeAlreadyTrappedForSMC(0x10000, 0xE000, Page4K, RWX, InlineSMC, Trapped));
+}
