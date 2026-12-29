@@ -65,6 +65,10 @@ bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
 
 FEXCore::Context::ReadOnlyState FEXCore::Context::ContextImpl::TrackReadOnlyRange(
   FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size, uint64_t CodeAddress) const {
+  const uint64_t End = Address + Size;
+  if (End <= Address) {
+    return ReadOnlyState::NotReadOnly;
+  }
   bool SameImageSection = false;
   if (SyscallHandler->IsGuestRangeReadOnly(Thread, Address, Size, CodeAddress, &SameImageSection)) {
     return SameImageSection ? ReadOnlyState::SameImage : ReadOnlyState::OtherImage;
@@ -72,7 +76,6 @@ FEXCore::Context::ReadOnlyState FEXCore::Context::ContextImpl::TrackReadOnlyRang
 
   // Also permit data embedded inside a verified non-writable, non-inline-SMC executable range
   // (e.g., .text constant pools, ARM64EC, or test harnesses implementing QueryGuestExecutableRange).
-  const uint64_t End = Address + Size;
   for (uint64_t Cur = Address; Cur < End;) {
     const auto Info = SyscallHandler->QueryGuestExecutableRange(Thread, Cur);
     const uint64_t RangeEnd = Info.Base + Info.Size;

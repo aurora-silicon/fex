@@ -235,6 +235,17 @@ void SetupConfig(const TempDir& Dir, uint64_t MaxFileSize) {
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMAXFILESIZE, std::to_string(MaxFileSize).c_str());
 }
 
+// 32-bit code can only run below 4 GiB.
+void* MapLow32BitMemory(size_t Size) {
+  for (uint64_t Address = 0x2000'0000; Address < 0xF000'0000; Address += 0x1000'0000) {
+    void* Memory = mmap(reinterpret_cast<void*>(Address), Size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (Memory != MAP_FAILED) {
+      return Memory;
+    }
+  }
+  return MAP_FAILED;
+}
+
 // A process with the disk cache enabled, and guest code made of `mov eax, Index; ret` blocks.
 struct Process {
   static constexpr size_t CodeSize = 4 * 4096;
@@ -248,10 +259,11 @@ struct Process {
   FEXCore::Core::CPUState::gdt_segment GDT[32] {};
   const size_t MappedSize;
   uint8_t* Code {};
+  FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
 
   explicit Process(bool HasCache = true, size_t MappedSize = CodeSize)
     : MappedSize {MappedSize} {
-    CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
+    CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(Is64BitMode()));
     Impl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -266,11 +278,14 @@ struct Process {
     auto* CSGDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
     FEXCore::Core::CPUState::SetGDTBase(CSGDT, 0);
     FEXCore::Core::CPUState::SetGDTLimit(CSGDT, 0xF'FFFFU);
-    CSGDT->L = 1;
+    CSGDT->L = Is64BitMode();
+    CSGDT->D = !Is64BitMode();
     Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CSGDT);
 
-    Code = static_cast<uint8_t*>(mmap(nullptr, MappedSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    REQUIRE(Code != MAP_FAILED);
+    void* Memory =
+      Is64BitMode() ? mmap(nullptr, MappedSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MapLow32BitMemory(MappedSize);
+    REQUIRE(Memory != MAP_FAILED);
+    Code = static_cast<uint8_t*>(Memory);
     memset(Code, 0xCC, MappedSize);
     for (uint32_t Index = 0; Index < CodeSize / BlockStride; ++Index) {
       Code[Index * BlockStride] = 0xB8;
@@ -333,6 +348,13 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
     }
   }
   return Files;
+}
+
+// The index file of the only cache file in the bucket.
+std::filesystem::path IndexPath(const TempDir& Dir) {
+  const auto Files = CacheFiles(Dir);
+  REQUIRE(Files.size() == 1);
+  return BucketDir(Dir) / (std::filesystem::path(*Files.begin()).stem().string() + "_idx.foz");
 }
 
 // The descriptors of all files of the cache that are open.
@@ -1388,11 +1410,8 @@ TEST_CASE("DiskCache - records after a partial index record still load") {
     P.Reopen();
 
     // The key and header of a record whose payload was never written, as a store killed half way left it.
-    const auto Files = CacheFiles(Dir);
-    REQUIRE(Files.size() == 1);
-    const auto IndexFile = BucketDir(Dir) / (Files.begin()->substr(0, Files.begin()->size() - 4) + "_idx.foz");
     {
-      std::ofstream Out(IndexFile, std::ios::binary | std::ios::app);
+      std::ofstream Out(IndexPath(Dir), std::ios::binary | std::ios::app);
       const char Key[40] = "0123456789abcdef0123456789abcdef";
       const uint32_t Header[4] = {116, 1, 0, 116};
       Out.write(Key, sizeof(Key));
@@ -2484,8 +2503,8 @@ constexpr FoldedCase FOLDED_CASES[] {
 };
 
 struct FoldedProcess final : Process {
-  // More than the four pages behind the entry point that the decoder follows branches in
-  static constexpr size_t FileSize = 7 * PageSize;
+  // More than the four pages behind the entry point that the decoder follows branches in, and room for a table 0x10000 bytes away
+  static constexpr size_t FileSize = 19 * PageSize;
   static constexpr uint32_t Entry = PageSize + 0x100;
   static constexpr uint32_t TailOffset = 0x40;
   static constexpr uint32_t Cases = 4;
@@ -2500,9 +2519,15 @@ struct FoldedProcess final : Process {
     , Case {Case} {
     memset(Code, 0xCC, FileSize);
     if (Case.IsTable) {
-      // cmp edi, 3; ja default; lea rdx, [rip + table]; movsxd rax, [rdx + rdi * 4]; add rax, rdx; jmp rax
-      Write(Entry, {0x83, 0xFF, 0x03, 0x77, 0x10, 0x48, 0x8D, 0x15, 0, 0, 0, 0, 0x48, 0x63, 0x04, 0xBA, 0x48, 0x01, 0xD0, 0xFF, 0xE0});
-      Write(Entry + 21, {0x31, 0xC0, 0xC3}); // xor eax, eax; ret
+      if (Is64BitMode()) {
+        // cmp edi, 3; ja default; lea rdx, [rip + table]; movsxd rax, [rdx + rdi * 4]; add rax, rdx; jmp rax
+        Write(Entry, {0x83, 0xFF, 0x03, 0x77, 0x13, 0x48, 0x8D, 0x15, 0, 0, 0, 0, 0x48, 0x63, 0x04, 0xBA, 0x48, 0x01, 0xD0, 0xFF, 0xE0});
+      } else {
+        // cmp edi, 3; ja default; call +0; pop edx; add edx, table - pop; mov eax, [edx + edi * 4]; add eax, edx; jmp eax
+        Write(Entry,
+              {0x83, 0xFF, 0x03, 0x77, 0x13, 0xE8, 0, 0, 0, 0, 0x5A, 0x81, 0xC2, 0, 0, 0, 0, 0x8B, 0x04, 0xBA, 0x01, 0xD0, 0xFF, 0xE0});
+      }
+      Write(Entry + 24, {0x31, 0xC0, 0xC3}); // default: xor eax, eax; ret
       for (uint32_t i = 0; i < Cases; ++i) {
         Write(CaseTarget(i), {0xB8, uint8_t(i), 0, 0, 0, 0xC3}); // mov eax, i; ret
       }
@@ -2555,7 +2580,12 @@ struct FoldedProcess final : Process {
     }
   }
   void UseTable(uint32_t Table) {
-    WriteRel32(Entry + 8, Table);
+    if (Is64BitMode()) {
+      WriteRel32(Entry + 8, Table);
+    } else {
+      const uint32_t FromPop = Table - (Entry + 10);
+      memcpy(Code + Entry + 13, &FromPop, sizeof(FromPop));
+    }
   }
 
   // Compiles and stores the block. The decoder has the information about it after that.
@@ -2685,10 +2715,15 @@ TEST_CASE("DiskCache - the same block with other code or data to fold is stored 
 }
 
 TEST_CASE("DiskCache - a switch isn't used with another table than its own") {
-  constexpr FoldedCase Case = TABLE_IN_TEXT;
+  const bool Is64Bit = GENERATE(true, false);
+  CAPTURE(Is64Bit);
+  constexpr FoldedCase Case {.Name = "table in .text far behind", .IsTable = true, .Folded = 18 * PageSize + 0x100};
+  // If DetectDataMasks also ran for 32-bit code, it would keep immediates of this size out of the hash.
+  static_assert(Case.Folded - (FoldedProcess::Entry + 10) >= 0x10000);
   constexpr uint32_t OtherTable = Case.Folded + 0x40;
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
   {
     FoldedProcess First {Case};
@@ -2697,7 +2732,7 @@ TEST_CASE("DiskCache - a switch isn't used with another table than its own") {
     FoldedProcess P {Case};
     P.WriteTable(OtherTable, {3, 2, 1, 0});
     CHECK(P.Lookup());
-    // Only the displacement of the lea changes. Both tables are still there.
+    // Only the distance to the table changes. Both tables are still there.
     P.UseTable(OtherTable);
     CHECK_FALSE(P.Lookup());
     P.UseTable(Case.Folded);
@@ -2777,6 +2812,71 @@ TEST_CASE("DiskCache - folded bytes in executable memory are compared after thei
     };
     CHECK_FALSE(P.Lookup());
     CHECK(HasWritten);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a block with corrupt folded ranges isn't used") {
+  const bool IsEmpty = GENERATE(true, false);
+  CAPTURE(IsEmpty);
+  constexpr FoldedCase Case {.Name = "function with a tail", .HasTail = true};
+  constexpr uint64_t LastPage = ~(PageSize - 1);
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+  {
+    FoldedProcess First {Case};
+    const auto Valid = First.Store().FoldedRanges;
+    REQUIRE(Valid.size() == 2);
+    FoldedProcess P {Case};
+    REQUIRE(P.Lookup());
+
+    // FEXOfflineCompiler has this executable range. So the first folded range is right, and its page is the last one there is.
+    P.SyscallHandler.ExecBegin = 0;
+    P.SyscallHandler.ExecSize = UINT64_MAX;
+    const uint64_t EntryAddress = P.Address(FoldedProcess::Entry);
+    auto Corrupt = Valid;
+    Corrupt[0].Offset = LastPage - EntryAddress;
+    if (IsEmpty) {
+      Corrupt[1].Size = 0;
+    } else {
+      // It begins at the last byte of the address space, so its end wraps.
+      Corrupt[1].Offset = UINT64_MAX - EntryAddress;
+    }
+    std::fstream Index(IndexPath(Dir), std::ios::in | std::ios::out | std::ios::binary);
+    const std::string Bytes(std::istreambuf_iterator<char>(Index), {});
+    const size_t Size = Valid.size() * sizeof(Valid[0]);
+    const auto Position = Bytes.find(std::string_view(reinterpret_cast<const char*>(Valid.data()), Size));
+    REQUIRE(Position != std::string::npos);
+    Index.seekp(Position);
+    Index.write(reinterpret_cast<const char*>(Corrupt.data()), Size);
+    Index.close();
+    REQUIRE(Index.good());
+    P.Reopen();
+
+    std::set<uint64_t> Protected;
+    P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t) {
+      Protected.insert(Base);
+      // Ends the test if the loop over the pages doesn't end.
+      REQUIRE(Protected.size() <= 2);
+    };
+    CHECK_FALSE(P.Lookup());
+    // The decoder always protects the page of the entry point.
+    CHECK(Protected == std::set {P.Address(PageSize), LastPage});
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - an empty range or one that wraps isn't read-only data") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    using enum FEXCore::Context::ReadOnlyState;
+    Process P;
+    const uint64_t Address = P.RIP(0);
+    CHECK(P.Impl->TrackReadOnlyRange(P.Thread, Address, 8, Address) == OtherImage);
+    CHECK(P.Impl->TrackReadOnlyRange(P.Thread, Address, 0, Address) == NotReadOnly);
+    CHECK(P.Impl->TrackReadOnlyRange(P.Thread, UINT64_MAX - 7, 16, Address) == NotReadOnly);
   }
   FEXCore::Config::Shutdown();
 }

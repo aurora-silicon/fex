@@ -4533,10 +4533,6 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
 
   // Step 4: Verify the entire jump table lies in immutable read-only memory.
   const uint64_t TableBytes = static_cast<uint64_t>(Count) * EntrySize;
-  if (TableBytes == 0 || TableAddr + TableBytes < TableAddr) {
-    return false;
-  }
-
   const auto TableMemory = CTX->TrackReadOnlyRange(Thread, TableAddr, TableBytes, JmpInst.PC);
   if (TableMemory == Context::ReadOnlyState::NotReadOnly) {
     return false;

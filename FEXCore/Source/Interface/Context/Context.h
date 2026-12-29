@@ -169,7 +169,7 @@ public:
 };
 
 enum class ReadOnlyState {
-  // The guest could write to it, or it isn't mapped.
+  // The guest could write to it, it isn't mapped, or the range is empty or wraps.
   NotReadOnly,
   // Read-only, but not in the same file mapping as the code that uses it. Its distance to that code can change.
   OtherImage,

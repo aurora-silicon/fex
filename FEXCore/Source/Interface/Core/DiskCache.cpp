@@ -1468,12 +1468,16 @@ namespace DiskCache {
 
   // Adds the pages from the byte at First to the one at Last. A page with only data isn't protected here, see TrackReadOnlyRange.
   static void TrackPages(Core::InternalThreadState* Thread, uint64_t First, uint64_t Last, bool IsCode, Frontend::FlatOrderedSet& Pages) {
-    for (uint64_t Page = First & Utils::FEX_PAGE_MASK; Page <= Last; Page += Utils::FEX_PAGE_SIZE) {
+    const uint64_t LastPage = Last & Utils::FEX_PAGE_MASK;
+    for (uint64_t Page = First & Utils::FEX_PAGE_MASK;; Page += Utils::FEX_PAGE_SIZE) {
       if (IsCode) {
         // Also if it is in Pages already: a page with a table isn't protected like this.
         Thread->FrontendDecoder->ProtectCodePage(Page);
       }
       Pages.insert(Page);
+      if (Page == LastPage) {
+        break;
+      }
     }
   }
 
@@ -1484,11 +1488,8 @@ namespace DiskCache {
     for (const auto& Range : Ranges) {
       const uint64_t Address = GuestRIP + Range.Offset;
       const uint64_t End = Address + Range.Size;
-      if (End <= Address) {
-        return false;
-      }
       if (Range.IsCode) {
-        if (Address < RangeInfo.Base || End > RangeInfo.Base + RangeInfo.Size) {
+        if (End <= Address || Address < RangeInfo.Base || End > RangeInfo.Base + RangeInfo.Size) {
           return false;
         }
       } else if (CTX->TrackReadOnlyRange(Thread, Address, Range.Size, GuestRIP) != Context::ReadOnlyState::SameImage) {
@@ -2367,7 +2368,8 @@ namespace DiskCache {
         return Overflow.empty() ? Inline[Idx] : Overflow[Idx];
       }
     } ExactGuestCodeExtents;
-    // The case targets are only right for one table, so the hash needs the displacement that names it.
+    // The case targets are only right for one table, so the hash needs the displacement that names it. 32-bit code can name it with an
+    // immediate, but has no data masks, so all its bytes are in the hash.
     const bool HasSwitch = !DecodedBlockInfo->SwitchTables.empty();
     uint64_t CurStartExtent = 0, CurEndExtent = 0;
     const Frontend::Decoder::DecodedBlocks* LastBlock = nullptr;
