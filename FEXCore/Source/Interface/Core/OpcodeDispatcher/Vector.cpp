@@ -6301,6 +6301,7 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
     return false;
   };
 
+  // Unlike TraceXMMValue, this only returns a load that can replace Node, so the register still has to have the value.
   auto ResolveCopySource = [this, &IsNonFaultingOp, &IsReadOnlyMemLoad, &NoFPRStoreBetween](Ref Node) -> Ref {
     const auto* Hdr = GetOpHeader(WrapNode(Node));
     if (Hdr->Op != OP_LOADREGISTER) {

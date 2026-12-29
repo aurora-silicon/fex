@@ -1383,6 +1383,129 @@ void OpDispatchBuilder::SHA256MSG2Op(OpcodeArgs) {
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
+// Matches `pshufd` with an immediate of 0x?e except 0xbe, `psrldq 8`, `punpckhqdq`, and `movhlps`.
+Ref OpDispatchBuilder::GetHighHalfSource(Ref Node) {
+  if (!Node) {
+    return nullptr;
+  }
+  const auto* Header = GetOpHeader(WrapNode(Node));
+  if (Header->Size != OpSize::i128Bit) {
+    return nullptr;
+  }
+  const bool Is64BitElement = Header->ElementSize == OpSize::i64Bit;
+  switch (Header->Op) {
+  case OP_VEXTR: {
+    // The bytes from Index on of both vectors in a row, with VectorUpper as the first 16
+    const auto* Extr = Header->C<IR::IROp_VExtr>();
+    const auto ShiftInBytes = Extr->Index * IR::OpSizeToSize(Header->ElementSize);
+    return ShiftInBytes == 8 ? UnwrapNode(Extr->VectorUpper) : ShiftInBytes == 24 ? UnwrapNode(Extr->VectorLower) : nullptr;
+  }
+  case OP_VDUPELEMENT: {
+    const auto* Dup = Header->C<IR::IROp_VDupElement>();
+    return Is64BitElement && Dup->Index == 1 ? UnwrapNode(Dup->Vector) : nullptr;
+  }
+  case OP_VZIP2: return Is64BitElement ? UnwrapNode(Header->C<IR::IROp_VZip2>()->VectorLower) : nullptr;
+  case OP_VINSELEMENT: {
+    const auto* Ins = Header->C<IR::IROp_VInsElement>();
+    return Is64BitElement && Ins->DestIdx == 0 && Ins->SrcIdx == 1 ? UnwrapNode(Ins->SrcVector) : nullptr;
+  }
+  case OP_VTBL1: {
+    // The index is the offset of a 16-byte table for each immediate of PSHUFD. The immediate's low half selects the low half.
+    const auto* Tbl = Header->C<IR::IROp_VTBL1>();
+    const auto* Indices = GetOpHeader(Tbl->VectorIndices);
+    if (Indices->Op != OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+      return nullptr;
+    }
+    const auto* Table = Indices->C<IR::IROp_LoadNamedVectorIndexedConstant>();
+    const bool IsHighHalf = Table->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD &&
+                            Table->Index % 16U == 0 && ((Table->Index / 16U) & 0x0FU) == 0x0EU;
+    return IsHighHalf ? UnwrapNode(Tbl->VectorTable) : nullptr;
+  }
+  default: return nullptr;
+  }
+}
+
+std::optional<OpDispatchBuilder::SHA256State> OpDispatchBuilder::MatchSHA256State(Ref Node, IROps ZipOp) {
+  const Ref Zip = GetArgIfOp(Node, OP_VREV64, 0);
+  const auto Is128Bit = [this](Ref Value, IR::OpSize ElementSize) {
+    const auto* Header = GetOpHeader(WrapNode(Value));
+    return Header->Size == OpSize::i128Bit && Header->ElementSize == ElementSize;
+  };
+  const Ref EFGH = GetArgIfOp(Zip, ZipOp, 0);
+  if (!EFGH || !Is128Bit(Node, OpSize::i32Bit) || !Is128Bit(Zip, OpSize::i64Bit)) {
+    return std::nullopt;
+  }
+  return SHA256State {.ABCD = GetArgIfOp(Zip, ZipOp, 1), .EFGH = EFGH};
+}
+
+// Looks for this pattern, where the current instruction is the second SHA256RNDS2:
+//   sha256rnds2 xmm1, xmm2
+//   pshufd xmm0, xmm0, 0xe (or another instruction that GetHighHalfSource knows)
+//   sha256rnds2 xmm2, xmm1
+// Code normally has it, as x86 needs two of them for the four words of a message vector. Compilers move the shuffle
+// around, also to before the first SHA256RNDS2, and copy registers in between. So this compares values, and not registers.
+//
+// Returns the state after the four rounds that the first one computed, or nothing if it isn't the pattern.
+std::optional<OpDispatchBuilder::SHA256State> OpDispatchBuilder::FindSHA256FourRounds(const XMMValue& Dest, const XMMValue& Src) {
+  const auto After = MatchSHA256State(Src.Node, OP_VZIP2);
+  if (!After) {
+    return std::nullopt;
+  }
+  const SHA256State Before {.ABCD = GetArgIfOp(After->ABCD, OP_VSHA256H, 0), .EFGH = GetArgIfOp(After->ABCD, OP_VSHA256H, 1)};
+  const Ref Key = GetArgIfOp(After->ABCD, OP_VSHA256H, 2);
+  if (!Key || GetArgIfOp(After->EFGH, OP_VSHA256H2, 0) != Before.EFGH || GetArgIfOp(After->EFGH, OP_VSHA256H2, 1) != Before.ABCD ||
+      GetArgIfOp(After->EFGH, OP_VSHA256H2, 2) != Key) {
+    return std::nullopt;
+  }
+
+  // The key of this instruction has to be the other half of the first one's.
+  const Ref KeySource = GetHighHalfSource(GetXMMValue(0).Node);
+  if (!KeySource || !TraceXMMValue(KeySource).IsKnownToEqual(TraceXMMValue(Key))) {
+    return std::nullopt;
+  }
+
+  // And its destination the source of the first one: the register itself, or if that was the result of four rounds, their state. The state
+  // before has the first one's operands only if both halves come from the same ones. If not, SHA256RNDS2Op got them from the guest's code.
+  const auto Operands = MatchSHA256State(Before.ABCD, OP_VZIP2);
+  const Ref FirstSrc = Operands && Operands == MatchSHA256State(Before.EFGH, OP_VZIP) ? Operands->EFGH : nullptr;
+  if ((FirstSrc && TraceXMMValue(FirstSrc).IsKnownToEqual(Dest)) || MatchSHA256State(Dest.Node, OP_VZIP) == Before) {
+    return After;
+  }
+  return std::nullopt;
+}
+
+// FindSHA256FourRounds bypasses the key shift `pshufd xmm0, xmm0, 0x0e` (or equivalent). If a non-faulting op (e.g. `movdqa xmm0, msg`)
+// then overwrites xmm0 before any read or faulting memory load, this removes the store of the key shift. Dead code elimination does the
+// rest.
+void OpDispatchBuilder::RemoveDeadSHA256KeyShift() {
+  if (GetGuestVectorLength() != OpSize::i128Bit) {
+    return;
+  }
+  const uint8_t KeyPhysRaw = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+  Ref Back = GetWriteCursor();
+  // Whether xmm0 is overwritten after Back, and nothing in between can read or see its old value.
+  bool IsDead = false;
+  for (uint32_t Steps = 0; Steps < 160; ++Steps) {
+    const auto* Hdr = GetOpHeader(WrapNode(Back));
+    if (Hdr->Op == OP_BEGINBLOCK) {
+      return;
+    }
+    if (Hdr->Op == OP_STOREREGISTER && Back->Reg == KeyPhysRaw) {
+      if (IsDead && GetHighHalfSource(UnwrapNode(Hdr->C<IR::IROp_StoreRegister>()->Value))) {
+        Remove(Back);
+        return;
+      }
+      IsDead = true;
+    } else if (!IsNonFaultingCryptoOp(Hdr->Op) || IsValueLoadRegister(WrapNode(Back), RegClass::FPR, 0)) {
+      IsDead = false;
+    }
+    if (Back->Header.Previous.IsInvalid()) {
+      return;
+    }
+    Back = UnwrapNode(Back->Header.Previous);
+  }
+}
+
 void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
   if (!CTX->HostFeatures.SupportsSHA) {
     UnimplementedOp(Op);
@@ -1400,409 +1523,37 @@ void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
     return _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
   };
 
-  // Match rev64.4s(ZipOp.2d(B, A)) produced by shuffle_abcd (OP_VZIP2) or shuffle_efgh (OP_VZIP).
-  auto MatchShuffledPair = [this](Ref Node, IROps ZipOp, Ref& OutA, Ref& OutB) -> bool {
-    if (!Node) {
-      return false;
-    }
-    const auto* RevHdr = GetOpHeader(WrapNode(Node));
-    if (RevHdr->Op != OP_VREV64 || RevHdr->Size != OpSize::i128Bit || RevHdr->ElementSize != OpSize::i32Bit) {
-      return false;
-    }
-    const Ref ZipNode = UnwrapNode(RevHdr->Args[0]);
-    const auto* ZipHdr = GetOpHeader(WrapNode(ZipNode));
-    if (ZipHdr->Op != ZipOp || ZipHdr->Size != OpSize::i128Bit || ZipHdr->ElementSize != OpSize::i64Bit) {
-      return false;
-    }
-    OutB = UnwrapNode(ZipHdr->Args[0]);
-    OutA = UnwrapNode(ZipHdr->Args[1]);
-    return OutA != nullptr && OutB != nullptr;
-  };
+  const int32_t DestXMM = VectorOperandIndex(Op->Dest) - FPR0Index;
+  const int32_t SrcXMM = VectorOperandIndex(Op->Src[0]) - FPR0Index; // Negative for memory
+  const XMMValue DestValue = GetXMMValue(DestXMM);
+  const XMMValue SrcValue = SrcXMM >= 0 ? GetXMMValue(SrcXMM) : XMMValue {};
 
-  auto TryElideDeadShufflePair = [this](int TargetXMM, IROps ZipOp) {
-    if (GetGuestVectorLength() != OpSize::i128Bit || TargetXMM <= 0 || TargetXMM >= 16) {
-      return;
-    }
-    Ref Def = RegCache.LastDef[FPR0Index + TargetXMM];
-    if (!Def || Def->GetUses() != 1) {
-      return;
-    }
-    const auto* RevHdr = GetOpHeader(WrapNode(Def));
-    if (RevHdr->Op != OP_VREV64 || RevHdr->Size != OpSize::i128Bit || RevHdr->ElementSize != OpSize::i32Bit) {
-      return;
-    }
-    Ref ZipNode = UnwrapNode(RevHdr->Args[0]);
-    const auto* ZipHdr = GetOpHeader(WrapNode(ZipNode));
-    if (ZipHdr->Op != ZipOp || ZipHdr->Size != OpSize::i128Bit || ZipHdr->ElementSize != OpSize::i64Bit || ZipNode->GetUses() != 1) {
-      return;
-    }
-    const uint8_t TargetPhysRaw = PhysicalRegister(RegClass::FPRFixed, TargetXMM).Raw;
-    Ref StoreNode = nullptr;
-    Ref Scan = Def;
-    for (uint32_t Steps = 0; Steps < 16 && !Scan->Header.Next.IsInvalid(); ++Steps) {
-      Scan = UnwrapNode(Scan->Header.Next);
-      const auto* ScanHdr = GetOpHeader(WrapNode(Scan));
-      if (ScanHdr->Op == OP_STOREREGISTER && Scan->Reg == TargetPhysRaw && ScanHdr->C<IR::IROp_StoreRegister>()->Value == WrapNode(Def)) {
-        StoreNode = Scan;
-        break;
-      }
-      if (!IsNonFaultingCryptoOp(ScanHdr->Op)) {
-        break;
-      }
-    }
-    if (!StoreNode) {
-      return;
-    }
-    Ref Cursor = StoreNode;
-    Ref End = GetWriteCursor();
-    bool Safe = false;
-    for (uint32_t Steps = 0; Steps < 64; ++Steps) {
-      if (Cursor == End) {
-        Safe = true;
-        break;
-      }
-      if (Cursor->Header.Next.IsInvalid()) {
-        break;
-      }
-      Cursor = UnwrapNode(Cursor->Header.Next);
-      const auto* Hdr = GetOpHeader(WrapNode(Cursor));
-      if (!IsNonFaultingCryptoOp(Hdr->Op)) {
-        break;
-      }
-      if (Hdr->Op == OP_LOADREGISTER && Hdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR &&
-          Hdr->C<IR::IROp_LoadRegister>()->Reg == static_cast<uint32_t>(TargetXMM)) {
-        break;
-      }
-      if (Hdr->Op == OP_STOREREGISTER && Cursor->Reg == TargetPhysRaw) {
-        break;
-      }
-    }
-    if (Safe) {
-      auto SafeRemove = [this](Ref N) {
-        if (GetWriteCursor() == N) {
-          SetWriteCursor(UnwrapNode(N->Header.Previous));
-        }
-        Remove(N);
-      };
-      SafeRemove(StoreNode);
-      ClearRegCacheDefReferences(Def);
-      SafeRemove(Def);
-      SafeRemove(ZipNode);
+  // Removes the store of the value that this instruction overwrites, if nothing read it.
+  const auto RemoveDeadDest = [&] {
+    const Ref Def = RegCache.LastDef[FPR0Index + DestXMM];
+    // SHA256RNDS2 also reads XMM0, as the key.
+    if (Def && DestXMM != 0 && GetGuestVectorLength() == OpSize::i128Bit) {
+      RemoveOverwrittenStore(Def, DestXMM);
     }
   };
 
-  // Peephole: Attempt to identify this pattern:
-  //   sha256rnds2 xmm1, xmm2
-  //   pshufd xmm0, xmm0, 0xe (or psrldq xmm0, 8)
-  //   sha256rnds2 xmm2, xmm1
-  // This is an idiom used by various crypto libraries (OpenSSL etc).
-  // Since the ARM64 SHA256 instructions compute all four rounds,
-  // we can elide the second SHA256RNDS2 and the key shuffle.
-  // Since this matching is done on IR nodes, this is somewhat fragile,
-  // since changes to the translation of the constitiuent instructions
-  // would break the pattern.
-  //
-  // NB: xmm1 and xmm2 are used here as examples, but note that
-  // xmm0 is hardcoded as the key register in SHA256RNDS2.
-
-  if (Op->Dest.IsGPR() && Op->Src[0].IsGPR()) {
-    // xmm1 in our example above.
-    const auto X = Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0;
-    // xmm2 in our example above.
-    const auto Y = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
-
-    const int KeyIndex = FPR0Index;
-    const int XIndex = FPR0Index + X;
-    const int YIndex = FPR0Index + Y;
-
-    // It is helpful to remember that the current Op
-    // is the "second" SHA256RNDS2 in the example, so we are looking
-    // backwards to find the rest of the pattern.
-    const Ref XLastWritten = RegCache.LastDef[XIndex];
-    const auto XLastWrittenIndex = RegCache.LastDefIndex[XIndex];
-    const Ref KeyLastWritten = RegCache.LastDef[KeyIndex];
-    // xmm0 and X must have been written to in in this block.
-    if (!XLastWritten || !KeyLastWritten) {
-      goto no_peephole;
-    }
-
-    // True if no instruction wrote Y after the first SHA256RNDS2.
-    const bool YUnchanged = !RegCache.LastDef[YIndex] || RegCache.LastDefIndex[YIndex] < XLastWrittenIndex;
-    // True if the key shift is after the first SHA256RNDS2, and no instruction wrote XMM0 afterwards.
-    const bool KeyUnchanged = RegCache.LastDefIndex[KeyIndex] > XLastWrittenIndex &&
-                              (!RegCache.PrevDef[KeyIndex] || RegCache.PrevDefIndex[KeyIndex] < XLastWrittenIndex);
-    if (!YUnchanged || !KeyUnchanged) {
-      goto no_peephole;
-    }
-
-    // If xmm0 was populated by copying another XMM register (e.g. `movdqa xmm0, xmm7;
-    // sha256rnds2; pshufd xmm0, xmm7, 0xe; sha256rnds2`) and that source register was not
-    // modified since the copy, shifting from that source register shifts the same key.
-    int KeySrcReg = -1;
-    if (RegCache.PrevDef[KeyIndex]) {
-      const auto* PrevKeyHdr = GetOpHeader(WrapNode(RegCache.PrevDef[KeyIndex]));
-      if (PrevKeyHdr->Op == OP_LOADREGISTER && PrevKeyHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
-        const uint32_t Reg = PrevKeyHdr->C<IR::IROp_LoadRegister>()->Reg;
-        if (Reg < 16 && (!RegCache.LastDef[FPR0Index + Reg] || RegCache.LastDefIndex[FPR0Index + Reg] < RegCache.PrevDefIndex[KeyIndex])) {
-          KeySrcReg = static_cast<int>(Reg);
-        }
-      }
-    }
-    auto IsKeyReg = [this, KeySrcReg](OrderedNodeWrapper Val) -> bool {
-      return IsValueLoadRegister(Val, RegClass::FPR, 0) || (KeySrcReg >= 0 && IsValueLoadRegister(Val, RegClass::FPR, KeySrcReg));
-    };
-
-    // Now make sure that the op that wrote the key moves xmm0[127:64] into xmm0[63:0].
-    // Matches `pshufd 0x0e/0x4e/0xee/0x5e/0xae/0xfe`, `psrldq 8`, `punpckhqdq`, and `movhlps`.
-    const auto KeyShift = GetOpHeader(WrapNode(KeyLastWritten));
-    bool IsKeyShift = false;
-    if (KeyShift->Size == OpSize::i128Bit) {
-      if (KeyShift->Op == OP_VEXTR) {
-        const auto* ExtrOp = KeyShift->C<IR::IROp_VExtr>();
-        const auto ShiftInBytes = ExtrOp->Index * IR::OpSizeToSize(KeyShift->ElementSize);
-        IsKeyShift = (ShiftInBytes == 8 && IsKeyReg(ExtrOp->VectorUpper)) || (ShiftInBytes == 24 && IsKeyReg(ExtrOp->VectorLower));
-      } else if (KeyShift->Op == OP_VDUPELEMENT && KeyShift->ElementSize == OpSize::i64Bit) {
-        const auto* DupOp = KeyShift->C<IR::IROp_VDupElement>();
-        IsKeyShift = DupOp->Index == 1 && IsKeyReg(DupOp->Vector);
-      } else if (KeyShift->Op == OP_VZIP2 && KeyShift->ElementSize == OpSize::i64Bit) {
-        const auto* Zip2Op = KeyShift->C<IR::IROp_VZip2>();
-        IsKeyShift = IsKeyReg(Zip2Op->VectorLower);
-      } else if (KeyShift->Op == OP_VINSELEMENT && KeyShift->ElementSize == OpSize::i64Bit) {
-        const auto* InsOp = KeyShift->C<IR::IROp_VInsElement>();
-        IsKeyShift = InsOp->DestIdx == 0 && InsOp->SrcIdx == 1 && IsKeyReg(InsOp->SrcVector);
-      } else if (KeyShift->Op == OP_VTBL1) {
-        const auto* TblOp = KeyShift->C<IR::IROp_VTBL1>();
-        const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
-        if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
-          const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
-          IsKeyShift = ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD &&
-                       (ConstOp->Index % 16U) == 0 && ((ConstOp->Index / 16U) & 0x0FU) == 0x0EU && IsKeyReg(TblOp->VectorTable);
-        }
-      }
-    }
-    if (!IsKeyShift) {
-      goto no_peephole;
-    }
-
-    // Now check that the rest of the OPs match the pattern.
-    Ref A = nullptr;
-    Ref B = nullptr;
-    if (!MatchShuffledPair(XLastWritten, OP_VZIP2, A, B)) {
-      goto no_peephole;
-    }
-    const Ref PrevA = GetArgIfOp(A, OP_VSHA256H, 0);
-    const Ref PrevB = GetArgIfOp(A, OP_VSHA256H, 1);
-    const Ref FirstKey = GetArgIfOp(A, OP_VSHA256H, 2);
-    if (!PrevA || !PrevB || !FirstKey || GetArgIfOp(B, OP_VSHA256H2, 0) != PrevB || GetArgIfOp(B, OP_VSHA256H2, 1) != PrevA ||
-        GetArgIfOp(B, OP_VSHA256H2, 2) != FirstKey) {
-      goto no_peephole;
-    }
-    // Figure out based on A what the source of the first SHA256RNDS2 was.
-    const Ref FirstSrc = GetArgIfOp(GetArgIfOp(PrevA, OP_VREV64, 0), OP_VZIP2, 0);
-    // True if X holds the result of the first SHA256RNDS2, and its source register was Y.
-    bool IsFirstResult = FirstSrc && IsValueLoadRegister(WrapNode(FirstSrc), RegClass::FPR, Y);
-    bool YMatchedPrevShuffle = false;
-    if (!IsFirstResult && FirstSrc) {
-      // Also match copy-aliased state: `movdqa Y, S; ...; sha256rnds2 X, S; pshufd; sha256rnds2 Y, X`
-      // or `movdqa S, Y; ...; sha256rnds2 X, S; pshufd; sha256rnds2 Y, X`.
-      const auto* FirstSrcHdr = GetOpHeader(WrapNode(FirstSrc));
-      if (FirstSrcHdr->Op == OP_LOADREGISTER && FirstSrcHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
-        const uint32_t FirstSrcReg = FirstSrcHdr->C<IR::IROp_LoadRegister>()->Reg;
-        if (FirstSrcReg < 16) {
-          const int FirstSrcIdx = FPR0Index + FirstSrcReg;
-          if (RegCache.LastDef[YIndex] && IsValueLoadRegister(WrapNode(RegCache.LastDef[YIndex]), RegClass::FPR, FirstSrcReg)) {
-            const uint32_t CopyIdx = RegCache.LastDefIndex[YIndex];
-            if (!RegCache.LastDef[FirstSrcIdx] || RegCache.LastDefIndex[FirstSrcIdx] < CopyIdx ||
-                (RegCache.LastDefIndex[FirstSrcIdx] > XLastWrittenIndex &&
-                 (!RegCache.PrevDef[FirstSrcIdx] || RegCache.PrevDefIndex[FirstSrcIdx] < CopyIdx))) {
-              IsFirstResult = true;
-            }
-          } else if (RegCache.LastDef[FirstSrcIdx] && RegCache.LastDefIndex[FirstSrcIdx] < XLastWrittenIndex &&
-                     IsValueLoadRegister(WrapNode(RegCache.LastDef[FirstSrcIdx]), RegClass::FPR, Y) &&
-                     (!RegCache.LastDef[YIndex] || RegCache.LastDefIndex[YIndex] < RegCache.LastDefIndex[FirstSrcIdx])) {
-            IsFirstResult = true;
-          }
-        }
-      }
-    }
-    if (!IsFirstResult) {
-      // Also recognize the chained involution case where the first SHA256RNDS2 directly
-      // reused (PrevA, PrevB) from Y = shuffle_efgh(PrevA, PrevB) and X = shuffle_abcd(PrevA, PrevB).
-      Ref YPrevA = nullptr;
-      Ref YPrevB = nullptr;
-      if (MatchShuffledPair(RegCache.LastDef[YIndex], OP_VZIP, YPrevA, YPrevB) && YPrevA == PrevA && YPrevB == PrevB) {
-        IsFirstResult = true;
-        YMatchedPrevShuffle = true;
-      } else if (RegCache.LastDef[YIndex]) {
-        const auto* YDefHdr = GetOpHeader(WrapNode(RegCache.LastDef[YIndex]));
-        if (YDefHdr->Op == OP_LOADREGISTER && YDefHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
-          const uint32_t OrigY = YDefHdr->C<IR::IROp_LoadRegister>()->Reg;
-          if (OrigY < 16 && RegCache.LastDef[FPR0Index + OrigY] && RegCache.LastDefIndex[FPR0Index + OrigY] < RegCache.LastDefIndex[YIndex] &&
-              MatchShuffledPair(RegCache.LastDef[FPR0Index + OrigY], OP_VZIP, YPrevA, YPrevB) && YPrevA == PrevA && YPrevB == PrevB) {
-            IsFirstResult = true;
-          }
-        }
-      }
-    }
-    if (!IsFirstResult) {
-      goto no_peephole;
-    }
-
-    if (YMatchedPrevShuffle) {
-      TryElideDeadShufflePair(Y, OP_VZIP);
-    }
-
-    // The pattern matched, so we can elide the second SHA256RNDS2,
-    // and instead use the result of the first pair of SHA256H and SHA256H2 instructions
-    // to populate the final result.
-    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, shuffle_efgh(A, B));
+  // The ARM64 instructions compute four rounds, so the second SHA256RNDS2 of a pair only has to pick up what the first one has computed.
+  if (const auto Rounds = FindSHA256FourRounds(DestValue, SrcValue)) {
+    RemoveDeadDest();
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, shuffle_efgh(Rounds->ABCD, Rounds->EFGH));
     return;
   }
 
-no_peephole:
-  // When a prior 4-round peephole bypassed the key-shift `pshufd xmm0, xmm0, 0x0e` (or equivalent)
-  // and a non-faulting op (e.g. `movdqa xmm0, msg`) subsequently overwrote xmm0 before any read or
-  // faulting memory load, elide the now-dead key shift store and its dead helper ops.
-  if (GetGuestVectorLength() == OpSize::i128Bit) {
-    const uint8_t KeyPhysRaw = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
-    Ref Back = GetWriteCursor();
-    bool SeenOverwrite = false;
-    bool SafeSinceOverwrite = false;
-    for (uint32_t Steps = 0; Steps < 160 && Back; ++Steps) {
-      const auto* Hdr = GetOpHeader(WrapNode(Back));
-      if (Hdr->Op == OP_BEGINBLOCK) {
-        break;
-      }
-      if (Hdr->Op == OP_STOREREGISTER && Back->Reg == KeyPhysRaw) {
-        if (SeenOverwrite && SafeSinceOverwrite) {
-          Ref KeyDef = UnwrapNode(Hdr->C<IR::IROp_StoreRegister>()->Value);
-          if (KeyDef && KeyDef->GetUses() == 1 && RegCache.Value[FPR0Index] != KeyDef) {
-            const auto* DefHdr = GetOpHeader(WrapNode(KeyDef));
-            bool IsKeyShiftDef = false;
-            if (DefHdr->Size == OpSize::i128Bit) {
-              if (DefHdr->Op == OP_VEXTR) {
-                const auto* ExtrOp = DefHdr->C<IR::IROp_VExtr>();
-                const uint32_t ShiftBytes = ExtrOp->Index * IR::OpSizeToSize(DefHdr->ElementSize);
-                IsKeyShiftDef = ShiftBytes == 8 || ShiftBytes == 24;
-              } else if (DefHdr->Op == OP_VDUPELEMENT && DefHdr->ElementSize == OpSize::i64Bit) {
-                IsKeyShiftDef = DefHdr->C<IR::IROp_VDupElement>()->Index == 1;
-              } else if (DefHdr->Op == OP_VZIP2 && DefHdr->ElementSize == OpSize::i64Bit) {
-                IsKeyShiftDef = true;
-              } else if (DefHdr->Op == OP_VINSELEMENT && DefHdr->ElementSize == OpSize::i64Bit) {
-                const auto* InsOp = DefHdr->C<IR::IROp_VInsElement>();
-                IsKeyShiftDef = InsOp->DestIdx == 0 && InsOp->SrcIdx == 1;
-              } else if (DefHdr->Op == OP_VTBL1) {
-                const auto* TblOp = DefHdr->C<IR::IROp_VTBL1>();
-                const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
-                if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
-                  const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
-                  IsKeyShiftDef = ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD &&
-                                  (ConstOp->Index % 16U) == 0 && ((ConstOp->Index / 16U) & 0x0FU) == 0x0EU;
-                }
-              }
-            }
-            if (IsKeyShiftDef) {
-              auto SafeRemove = [this](Ref N) {
-                if (GetWriteCursor() == N) {
-                  SetWriteCursor(UnwrapNode(N->Header.Previous));
-                }
-                Remove(N);
-              };
-              auto SafeRemoveDeadLoad = [this, &SafeRemove](Ref N) {
-                if (!N || N->GetUses() != 0) {
-                  return;
-                }
-                const auto* NHdr = GetOpHeader(WrapNode(N));
-                if (NHdr->Op == OP_LOADREGISTER && NHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
-                  const uint32_t Reg = NHdr->C<IR::IROp_LoadRegister>()->Reg;
-                  if (Reg < 16 && RegCache.Value[FPR0Index + Reg] == N) {
-                    RegCache.Cached &= ~(1ull << (FPR0Index + Reg));
-                    RegCache.Value[FPR0Index + Reg] = nullptr;
-                  }
-                  SafeRemove(N);
-                }
-              };
+  RemoveDeadSHA256KeyShift();
 
-              Ref Arg0 = nullptr;
-              Ref Arg1 = nullptr;
-              if (DefHdr->Op == OP_VEXTR) {
-                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VExtr>()->VectorLower);
-                Arg1 = UnwrapNode(DefHdr->C<IR::IROp_VExtr>()->VectorUpper);
-              } else if (DefHdr->Op == OP_VDUPELEMENT) {
-                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VDupElement>()->Vector);
-              } else if (DefHdr->Op == OP_VZIP2) {
-                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VZip2>()->VectorLower);
-                Arg1 = UnwrapNode(DefHdr->C<IR::IROp_VZip2>()->VectorUpper);
-              } else if (DefHdr->Op == OP_VINSELEMENT) {
-                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VInsElement>()->DestVector);
-                Arg1 = UnwrapNode(DefHdr->C<IR::IROp_VInsElement>()->SrcVector);
-              } else if (DefHdr->Op == OP_VTBL1) {
-                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VTBL1>()->VectorTable);
-              }
-
-              SafeRemove(Back);
-              ClearRegCacheDefReferences(KeyDef);
-              SafeRemove(KeyDef);
-
-              auto CleanupArg = [this, &SafeRemove, &SafeRemoveDeadLoad](Ref Arg) {
-                if (!Arg || Arg->GetUses() != 0) {
-                  return;
-                }
-                const auto* AHdr = GetOpHeader(WrapNode(Arg));
-                if (AHdr->Op == OP_VDUPELEMENT) {
-                  Ref Inner = UnwrapNode(AHdr->C<IR::IROp_VDupElement>()->Vector);
-                  ClearRegCacheDefReferences(Arg);
-                  SafeRemove(Arg);
-                  SafeRemoveDeadLoad(Inner);
-                } else {
-                  SafeRemoveDeadLoad(Arg);
-                }
-              };
-              CleanupArg(Arg0);
-              if (Arg1 && Arg1 != Arg0) {
-                CleanupArg(Arg1);
-              }
-              break;
-            }
-          }
-        }
-        SeenOverwrite = true;
-        SafeSinceOverwrite = true;
-      } else if (SeenOverwrite && SafeSinceOverwrite) {
-        if (!IsNonFaultingCryptoOp(Hdr->Op)) {
-          SafeSinceOverwrite = false;
-        } else if (Hdr->Op == OP_LOADREGISTER && Hdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR &&
-                   Hdr->C<IR::IROp_LoadRegister>()->Reg == 0) {
-          SafeSinceOverwrite = false;
-        }
-      }
-      if (Back->Header.Previous.IsInvalid()) {
-        break;
-      }
-      Back = UnwrapNode(Back->Header.Previous);
-    }
-  }
-
-  Ref ABCD {};
-  Ref EFGH {};
-  if (Op->Dest.IsGPR() && Op->Src[0].IsGPR()) {
-    const int DestXMM = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
-    const int DestIndex = FPR0Index + DestXMM;
-    const int SrcIndex = FPR0Index + (Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0);
-    Ref DestA = nullptr, DestB = nullptr, SrcA = nullptr, SrcB = nullptr;
-    if (DestIndex != SrcIndex && MatchShuffledPair(RegCache.LastDef[DestIndex], OP_VZIP2, DestA, DestB) &&
-        MatchShuffledPair(RegCache.LastDef[SrcIndex], OP_VZIP, SrcA, SrcB) && DestA == SrcA && DestB == SrcB) {
-      // (shuffle_abcd, shuffle_efgh) is an involution: reuse (A, B) directly.
-      ABCD = DestA;
-      EFGH = DestB;
-      TryElideDeadShufflePair(DestXMM, OP_VZIP2);
-    }
-  }
-  if (!ABCD) {
+  auto State = MatchSHA256State(DestValue.Node, OP_VZIP2);
+  if (State && State == MatchSHA256State(SrcValue.Node, OP_VZIP)) {
+    // (shuffle_abcd, shuffle_efgh) is an involution: reuse the state that both operands come from.
+    RemoveDeadDest();
+  } else {
     Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
     Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-    ABCD = shuffle_abcd(Dest, Src);
-    EFGH = shuffle_efgh(Dest, Src);
+    State = SHA256State {.ABCD = shuffle_abcd(Dest, Src), .EFGH = shuffle_efgh(Dest, Src)};
   }
   // Hardcoded to XMM0
   auto XMM0 = LoadXMMRegister(0);
@@ -1810,8 +1561,8 @@ no_peephole:
   // x86 uses only the lower 64 bits of the key for two rounds.
   // ARM64 does four rounds, so in order to support the peephole optimization,
   // we use the full key always.
-  auto A = _VSha256H(ABCD, EFGH, XMM0);
-  auto B = _VSha256H2(EFGH, ABCD, XMM0);
+  auto A = _VSha256H(State->ABCD, State->EFGH, XMM0);
+  auto B = _VSha256H2(State->EFGH, State->ABCD, XMM0);
   auto Result = shuffle_abcd(A, B);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
@@ -1843,6 +1594,13 @@ void OpDispatchBuilder::ClearRegCacheDefReferences(Ref Node) {
     }
     if (RegCache.PrevDef[Idx] == Node) {
       RegCache.PrevDef[Idx] = nullptr;
+    }
+    if (Idx >= FPR0Index && Idx <= FPR15Index) {
+      for (auto& Write : RegCache.XMMWrites[Idx - FPR0Index]) {
+        if (Write.Def == Node) {
+          Write.Def = nullptr;
+        }
+      }
     }
   }
 }

@@ -20,9 +20,11 @@
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <fmt/format.h>
+#include <optional>
 #include <span>
 #include <stddef.h>
 #include <utility>
@@ -1751,6 +1753,22 @@ protected:
   }
 
 private:
+  // If Node moves the high half of a vector to the low half, returns that vector.
+  Ref GetHighHalfSource(Ref Node);
+
+  struct SHA256State {
+    Ref ABCD {};
+    Ref EFGH {};
+    bool operator==(const SHA256State&) const = default;
+  };
+  // The state that Node has one half of, in x86's order: ABEF with OP_VZIP, and CDGH with OP_VZIP2. CDGH after four rounds is also ABEF
+  // after two. The state is made from the operands of SHA256RNDS2 in the same way, so for a half of it, this returns them: the destination
+  // as ABCD and the source as EFGH.
+  std::optional<SHA256State> MatchSHA256State(Ref Node, IROps ZipOp);
+  struct XMMValue;
+  std::optional<SHA256State> FindSHA256FourRounds(const XMMValue& Dest, const XMMValue& Src);
+  void RemoveDeadSHA256KeyShift();
+
   // What the last IROp_GuestOpcode of the instruction in this block says about the carry.
   enum class InstructionMark : uint8_t {
     CarryNotInverted,
@@ -2901,7 +2919,7 @@ private:
     // register. Used for MMX/x87 optimization.
     uint64_t Partial;
 
-    // Bitmask of register indices whose LastDef/PrevDef/LastDefIndex/PrevDefIndex
+    // Bitmask of register indices whose LastDef/PrevDef/LastDefIndex/PrevDefIndex/XMMWrites
     // entries were written in the current block and must be cleared on flush.
     uint64_t LastDefValid;
 
@@ -2916,26 +2934,39 @@ private:
     Ref PrevDef[64];
     uint32_t PrevDefIndex[64];
 
+    // The last writes of each XMM register, the newest first. Since is the ID that the next IR node had at that time, so a LoadRegister
+    // with a lower ID gets an older value. 0 if there was no such write. LLVM's SHA-256 code needs the fourth one: it writes up to
+    // three times to the register that it copied the key from, before the second SHA256RNDS2.
+    struct XMMWrite {
+      Ref Def;
+      uint32_t Since;
+    };
+    std::array<XMMWrite, 4> XMMWrites[16];
+
     // The index of the current instruction in the current block.
     uint32_t Index;
 
+    // The ID of the first IR node after XMMWrites was cleared. Older loads can't be traced.
+    uint32_t FirstNode;
+
     // Vector registers (slots 0..15: XMM0..15 / FPR0..15, slots 16..31: AVXHigh0..15)
     // whose lanes are known canonical masks (all-0 or all-1 at width CanonMaskWidth[slot]),
-    // known all-zero, or known all-ones, plus the IR node ID watermark after the write so
-    // older LoadRegister nodes are never misclassified.
+    // known all-zero, or known all-ones. XMMWrites tells whether a LoadRegister node gets that value.
     uint32_t CanonMaskValid;
     IR::OpSize CanonMaskWidth[32];
-    uint32_t CanonMaskSince[32];
     uint32_t VectorZeroValid;
-    uint32_t VectorZeroSince[32];
     uint32_t VectorAllOnesValid;
-    uint32_t VectorAllOnesSince[32];
 
     // GPRs (0..15) whose upper 32 bits [63:32] are known to be zero in the current block,
     // and the ID of the first IR node after the write so older LoadRegister nodes are never misclassified.
     uint16_t Upper32Zero;
     uint32_t Upper32ZeroSince[16];
   } RegCache {};
+
+  // The ID that the next IR node gets
+  uint32_t NextNodeID() const {
+    return DualListData.ListSize() / sizeof(OrderedNode);
+  }
 
   bool IsValueUpper32Zero(Ref Node, uint32_t Depth = 0) {
     if (!Is64BitMode || !Node || Node == InvalidNode) {
@@ -3118,7 +3149,7 @@ private:
     case OP_LOADREGISTER: {
       const auto* Load = Header->C<IR::IROp_LoadRegister>();
       if (Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.CanonMaskValid >> Load->Reg) & 1U) != 0 &&
-          Wrapped.ID().Value >= RegCache.CanonMaskSince[Load->Reg]) {
+          Wrapped.ID().Value >= RegCache.XMMWrites[Load->Reg][0].Since) {
         return RegCache.CanonMaskWidth[Load->Reg];
       }
       return OpSize::iUnsized;
@@ -3313,7 +3344,7 @@ private:
     case OP_LOADREGISTER: {
       const auto* Load = Header->C<IR::IROp_LoadRegister>();
       return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.VectorZeroValid >> Load->Reg) & 1U) != 0 &&
-             Wrapped.ID().Value >= RegCache.VectorZeroSince[Load->Reg];
+             Wrapped.ID().Value >= RegCache.XMMWrites[Load->Reg][0].Since;
     }
     default: return false;
     }
@@ -3333,7 +3364,7 @@ private:
     case OP_LOADREGISTER: {
       const auto* Load = Header->C<IR::IROp_LoadRegister>();
       return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.VectorAllOnesValid >> Load->Reg) & 1U) != 0 &&
-             Wrapped.ID().Value >= RegCache.VectorAllOnesSince[Load->Reg];
+             Wrapped.ID().Value >= RegCache.XMMWrites[Load->Reg][0].Since;
     }
     default: return false;
     }
@@ -3349,6 +3380,57 @@ private:
     return IsByteMask(Src) ? Src : _VCMPLTZ(Size, OpSize::i8Bit, Src);
   }
 
+  // A value in an XMM register, no matter which copies between registers it went through since RegCache.FirstNode: the node that computed
+  // it, or the register that had it at that point. Node is a load if its value can't be traced further, and with neither, nothing is known.
+  struct XMMValue {
+    static constexpr uint32_t NoReg = ~0U;
+    Ref Node {};
+    uint32_t FirstReg {NoReg};
+
+    // False only means that it isn't known.
+    bool IsKnownToEqual(const XMMValue& Other) const {
+      return (Node || FirstReg != NoReg) && Node == Other.Node && FirstReg == Other.FirstReg;
+    }
+  };
+
+  XMMValue TraceXMMValue(Ref Node) {
+    while (true) {
+      const uint32_t ID = WrapNode(Node).ID().Value;
+      const auto* Header = GetOpHeader(WrapNode(Node));
+      // It isn't known which registers were written between a load and FirstNode.
+      if (Header->Op != OP_LOADREGISTER || ID < RegCache.FirstNode) {
+        return {.Node = Node};
+      }
+      const auto* Load = Header->C<IR::IROp_LoadRegister>();
+      if (Load->Class != RegClass::FPR || Load->Reg >= 16) {
+        return {.Node = Node};
+      }
+
+      const auto& Writes = RegCache.XMMWrites[Load->Reg];
+      const auto Write = std::ranges::find_if(Writes, [ID](const auto& Entry) { return ID >= Entry.Since; });
+      if (Write == Writes.end()) {
+        return {.Node = Node};
+      }
+      if (!Write->Since) {
+        return {.FirstReg = Load->Reg};
+      }
+      // InvalidateReg was called, or a peephole removed the instruction, see ClearRegCacheDefReferences.
+      if (!Write->Def) {
+        return {.Node = Node};
+      }
+      Node = Write->Def;
+    }
+  }
+
+  // The value that Reg has now
+  XMMValue GetXMMValue(uint32_t Reg) {
+    const auto& [Def, Since] = RegCache.XMMWrites[Reg][0];
+    if (!Since) {
+      return {.FirstReg = Reg};
+    }
+    return Def ? TraceXMMValue(Def) : XMMValue {};
+  }
+
   void ClearLastDefCache() {
     uint64_t Mask = RegCache.LastDefValid;
     while (Mask != 0) {
@@ -3357,9 +3439,13 @@ private:
       RegCache.PrevDef[Index] = nullptr;
       RegCache.LastDefIndex[Index] = 0;
       RegCache.PrevDefIndex[Index] = 0;
+      if (Index >= FPR0Index && Index <= FPR15Index) {
+        RegCache.XMMWrites[Index - FPR0Index] = {};
+      }
       Mask &= Mask - 1;
     }
     RegCache.LastDefValid = 0;
+    RegCache.FirstNode = NextNodeID();
     RegCache.CanonMaskValid = 0;
     RegCache.VectorZeroValid = 0;
     RegCache.VectorAllOnesValid = 0;
@@ -3529,6 +3615,14 @@ private:
     return SelectAddressMode(this, A, GPRSize, HostSupportsTSOImm9, AtomicTSO, Vector, AccessSize, &CacheCtx, AllowInlineOffset);
   }
 
+  // Def is nullptr if the new value isn't known.
+  void RecordXMMWrite(uint32_t XMM, Ref Def) {
+    auto& Writes = RegCache.XMMWrites[XMM];
+    std::ranges::move_backward(Writes.begin(), Writes.end() - 1, Writes.end());
+    Writes[0] = {.Def = Def, .Since = NextNodeID()};
+    RegCache.LastDefValid |= 1ull << (FPR0Index + XMM);
+  }
+
   void InvalidateReg(uint8_t Index) {
     uint64_t Bit = (1ull << (uint64_t)Index);
     RegCache.Cached &= ~Bit;
@@ -3539,10 +3633,14 @@ private:
       RegCache.Upper32Zero &= ~(1U << (Index - GPR0Index));
     } else if (Index >= FPR0Index) {
       InvalidateVectorParts(Index);
-      const uint32_t SlotBit = 1U << (Index - FPR0Index);
+      const uint32_t Slot = Index - FPR0Index;
+      const uint32_t SlotBit = 1U << Slot;
       RegCache.CanonMaskValid &= ~SlotBit;
       RegCache.VectorZeroValid &= ~SlotBit;
       RegCache.VectorAllOnesValid &= ~SlotBit;
+      if (Slot < std::size(RegCache.XMMWrites)) {
+        RecordXMMWrite(Slot, nullptr);
+      }
     }
   }
 
@@ -3691,7 +3789,7 @@ private:
     RegCache.LastDefIndex[GPR] = RegCache.Index;
     const bool UpperZero = IsValueUpper32Zero(Value);
     RegCache.Upper32Zero = static_cast<uint16_t>((RegCache.Upper32Zero & ~(1U << GPR)) | (static_cast<uint32_t>(UpperZero) << GPR));
-    RegCache.Upper32ZeroSince[GPR] = DualListData.ListSize() / sizeof(OrderedNode);
+    RegCache.Upper32ZeroSince[GPR] = NextNodeID();
     ++AddrCache.GPRVersion[GPR];
   }
 
@@ -3715,31 +3813,31 @@ private:
       AddrCache.InvalidateGPR(GPR);
       const bool UpperZero = IsValueUpper32Zero(Value);
       RegCache.Upper32Zero = static_cast<uint16_t>((RegCache.Upper32Zero & ~(1U << GPR)) | (static_cast<uint32_t>(UpperZero) << GPR));
-      RegCache.Upper32ZeroSince[GPR] = DualListData.ListSize() / sizeof(OrderedNode);
+      RegCache.Upper32ZeroSince[GPR] = NextNodeID();
     } else if (Index >= FPR0Index) {
       InvalidateVectorParts(Index);
       const uint32_t Slot = Index - FPR0Index;
       const uint32_t SlotBit = 1U << Slot;
-      const uint32_t Watermark = DualListData.ListSize() / sizeof(OrderedNode);
       const IR::OpSize MaskWidth = GetCanonicalMaskWidth(Value);
       if (MaskWidth != OpSize::iUnsized) {
         RegCache.CanonMaskValid |= SlotBit;
         RegCache.CanonMaskWidth[Slot] = MaskWidth;
-        RegCache.CanonMaskSince[Slot] = Watermark;
       } else {
         RegCache.CanonMaskValid &= ~SlotBit;
       }
       if (IsVectorKnownZero(Value)) {
         RegCache.VectorZeroValid |= SlotBit;
-        RegCache.VectorZeroSince[Slot] = Watermark;
       } else {
         RegCache.VectorZeroValid &= ~SlotBit;
       }
       if (IsVectorKnownAllOnes(Value)) {
         RegCache.VectorAllOnesValid |= SlotBit;
-        RegCache.VectorAllOnesSince[Slot] = Watermark;
       } else {
         RegCache.VectorAllOnesValid &= ~SlotBit;
+      }
+      // Last, as the checks above still need the previous write for loads of the old value.
+      if (Slot < std::size(RegCache.XMMWrites)) {
+        RecordXMMWrite(Slot, Value);
       }
     }
   }
