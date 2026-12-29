@@ -71,6 +71,17 @@ namespace DiskCache {
     uint32_t Size;
   };
 
+  // In the index file, in front of the extents and folded ranges of a block
+  struct __attribute__((packed)) IndexExtraBlobHeader {
+    XXH128_hash_t GuestHash; // StoreCacheBlob will assume it's here, care if moving
+    uint64_t GuestFootprint;
+    uint32_t GuestSize;
+    uint32_t GuestExtentsCount;
+    uint32_t FoldedRangeCount;
+  };
+
+  using FoldedRange = Frontend::Decoder::FoldedRange;
+
   struct IndexEntry {
     IndexedDB* DB;
     uint64_t Offset;
@@ -80,6 +91,7 @@ namespace DiskCache {
     fextl::shared_ptr<fextl::vector<uint8_t>> MemoryBlob;
     // Empty when the entire guest block is one extent, [0, GuestSize).
     fextl::vector<uint32_t> SparseGuestExtents;
+    fextl::vector<FoldedRange> FoldedRanges;
     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUEntry;
   };
 
@@ -335,9 +347,10 @@ namespace DiskCache {
       return MaxTotalSize == 0 ? MAX_STEP : std::clamp<uint64_t>(MaxTotalSize / 16, 1, MAX_STEP);
     }
 
-    // Holds IndexExtraBlobHeader + up to 4 guest extent pairs inline to avoid per-block heap alloc/free on the compiling/writer threads.
+    // Holds IndexExtraBlobHeader + up to 4 guest extent pairs and 2 folded ranges inline
+    // to avoid per-block heap alloc/free on the compiling/writer threads.
     struct InlineIndexBlob {
-      static constexpr size_t INLINE_CAPACITY = 64;
+      static constexpr size_t INLINE_CAPACITY = 96;
       std::array<uint8_t, INLINE_CAPACITY> Inline {};
       fextl::vector<uint8_t> Overflow;
       uint8_t InlineSize {};

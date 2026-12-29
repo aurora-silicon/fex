@@ -1672,8 +1672,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
           OverlapsRange(CallPC, PrevLeaf.TailTargetRIP, PrevLeaf.TailSize) || OverlapsRange(NextRIP, PrevLeaf.TailTargetRIP, PrevLeaf.TailSize)) {
         break;
       }
-      if (PrevLeaf.HasMemoryWrite || TargetRIP < CallPC || (PrevLeaf.TailSize != 0 && PrevLeaf.TailTargetRIP < CallPC) ||
-          !PrevLeaf.IsDiskCacheWindowed) {
+      if (PrevLeaf.HasMemoryWrite || TargetRIP < CallPC || (PrevLeaf.TailSize != 0 && PrevLeaf.TailTargetRIP < CallPC) || !PrevLeaf.IsInBlockRange) {
         BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, CallPC);
       }
       const auto Leaf = PrevLeaf;
@@ -3684,20 +3683,17 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     RecordCodePage(LeafPages[i]);
   }
 
-  const bool PrimaryWindowed = TargetRIP >= EntryPoint && TargetRIP + Leaf.Size <= EntryPoint + MAX_FORWARD_BRANCH_DIST;
-  const bool TailWindowed =
-    Leaf.TailSize == 0 || (Leaf.TailTargetRIP >= EntryPoint && Leaf.TailTargetRIP + Leaf.TailSize <= EntryPoint + MAX_FORWARD_BRANCH_DIST);
-  Leaf.IsDiskCacheWindowed = !OuterResult.HasNestedCall && !HasLargeImm64 && PrimaryWindowed && TailWindowed;
-  if (Leaf.IsDiskCacheWindowed) {
-    DecodedMaxAddress = std::max(DecodedMaxAddress, TargetRIP + Leaf.Size);
+  Leaf.IsInBlockRange = ExtendBlockRange(TargetRIP, Leaf.Size) && (Leaf.TailSize == 0 || ExtendBlockRange(Leaf.TailTargetRIP, Leaf.TailSize));
+  if (!OuterResult.HasNestedCall && !HasLargeImm64) {
+    AddFoldedRange(TargetRIP, Leaf.Size, /*IsCode=*/true);
     if (Leaf.TailSize != 0) {
-      DecodedMaxAddress = std::max(DecodedMaxAddress, Leaf.TailTargetRIP + Leaf.TailSize);
+      AddFoldedRange(Leaf.TailTargetRIP, Leaf.TailSize, /*IsCode=*/true);
     }
   } else {
     BlockInfo.HasNonDiskCacheableInline = true;
   }
   if (Leaf.HasMemoryWrite || OuterResult.HasLoop || OuterResult.HasNestedCall || TargetRIP < CallPC ||
-      (Leaf.TailSize != 0 && Leaf.TailTargetRIP < CallPC) || !Leaf.IsDiskCacheWindowed) {
+      (Leaf.TailSize != 0 && Leaf.TailTargetRIP < CallPC) || !Leaf.IsInBlockRange) {
     BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, CallPC);
   }
 
@@ -4537,41 +4533,8 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
 
   // Step 4: Verify the entire jump table lies in immutable read-only memory.
   const uint64_t TableBytes = static_cast<uint64_t>(Count) * EntrySize;
-  if (TableBytes == 0 || TableAddr + TableBytes < TableAddr) {
-    return false;
-  }
-
-  bool SameImageSection = false;
-  bool TableReadOnly = CTX->SyscallHandler->IsGuestRangeReadOnly(Thread, TableAddr, TableBytes, JmpInst.PC, &SameImageSection);
-  if (!TableReadOnly) {
-    // Also permit tables embedded inside a verified non-writable, non-inline-SMC executable range
-    // (e.g., .text constant pools, ARM64EC, or test harnesses implementing QueryGuestExecutableRange).
-    bool AllInROExec = true;
-    uint64_t Cur = TableAddr;
-    const uint64_t End = TableAddr + TableBytes;
-    while (Cur < End) {
-      const auto Info = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Cur);
-      if (Info.Size == 0 || Info.Writable || Info.NeedsInlineSMCChecks) {
-        AllInROExec = false;
-        break;
-      }
-      const uint64_t RangeEnd = Info.Base + Info.Size;
-      if (RangeEnd <= Cur) {
-        AllInROExec = false;
-        break;
-      }
-      Cur = std::min(RangeEnd, End);
-    }
-    if (AllInROExec) {
-      TableReadOnly = true;
-      if (auto CodeSec = CTX->SyscallHandler->LookupExecutableFileSection(Thread, JmpInst.PC)) {
-        if (TableAddr >= CodeSec->FileStartVA && End <= CodeSec->EndVA) {
-          SameImageSection = true;
-        }
-      }
-    }
-  }
-  if (!TableReadOnly) {
+  const auto TableMemory = CTX->TrackReadOnlyRange(Thread, TableAddr, TableBytes, JmpInst.PC);
+  if (TableMemory == Context::ReadOnlyState::NotReadOnly) {
     return false;
   }
 
@@ -4700,15 +4663,16 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
     }
   }
 
-  const bool IsTableDiskCacheWindowed = SameImageSection && IsFileBacked && !IsDirectPointer &&
-                                        (GuardBaseReg == FEXCore::X86State::REG_INVALID || BaseIsRIPRelative) && TableAddr >= EntryPoint &&
-                                        TableAddr + TableBytes <= EntryPoint + MAX_FORWARD_BRANCH_DIST;
-  if (IsTableDiskCacheWindowed) {
-    DecodedMaxAddress = std::max(DecodedMaxAddress, TableAddr + TableBytes);
+  // The disk cache stores all addresses relative to the entry point, so the code has to name the table and the targets like that too.
+  // A table of pointers has no add base, so AddBaseIsRIPRel is false for it.
+  const bool IsTableRelocatable = TableMemory == Context::ReadOnlyState::SameImage && IsFileBacked && TableBaseIsRIPRel && AddBaseIsRIPRel;
+  if (IsTableRelocatable) {
+    AddFoldedRange(TableAddr, TableBytes, /*IsCode=*/false);
   } else {
     BlockInfo.HasNonDiskCacheableInline = true;
   }
-  if (TableAddr < JmpInst.PC || !IsTableDiskCacheWindowed) {
+  const bool IsTableInBlockRange = ExtendBlockRange(TableAddr, TableBytes);
+  if (TableAddr < JmpInst.PC || !IsTableInBlockRange) {
     BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, JmpInst.PC);
   }
 
@@ -5251,10 +5215,6 @@ void Decoder::AddBranchTarget(uint64_t Target) {
                 Table.ExpectedBase = Val;
                 Table.BaseIsRIPRelative = IsRIPRel;
                 Table.BaseOverwrittenBeforeJmp = OverwrittenBeforeJmp;
-                if (!IsRIPRel) {
-                  BlockInfo.HasNonDiskCacheableInline = true;
-                  BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, Table.JmpPC);
-                }
               };
               PromoteBase(Local.TableBaseReg, Local.TableBaseDefPC, Local.TableBaseVal, Local.TableBaseIsRIPRel, false,
                           Local.TableBaseOverwrittenBeforeJmp);
@@ -6037,6 +5997,20 @@ void Decoder::ProtectCodePage(uint64_t Page) {
   }
 }
 
+void Decoder::AddFoldedRange(uint64_t Address, uint64_t Size, bool IsCode) {
+  BlockInfo.FoldedRanges.push_back({.Offset = static_cast<int64_t>(Address - EntryPoint), .Size = static_cast<uint32_t>(Size), .IsCode = IsCode});
+}
+
+// Extends the address range of the block to these bytes if they are close enough behind its entry point. They have to be executable,
+// because a lookup rejects a block whose address range goes past the executable memory around its entry point.
+bool Decoder::ExtendBlockRange(uint64_t Address, uint64_t Size) {
+  if (Address < EntryPoint || Address + Size > std::min(EntryPoint + MAX_FORWARD_BRANCH_DIST, ExecutableRangeEnd)) {
+    return false;
+  }
+  DecodedMaxAddress = std::max(DecodedMaxAddress, Address + Size);
+  return true;
+}
+
 void Decoder::RecordCodePage(uint64_t Page) {
   if (Page != LastRecordedCodePage) {
     BlockInfo.CodePages.insert(Page);
@@ -6064,6 +6038,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.InlinedLeafInstructions.clear();
   BlockInfo.InlinedLeafBlocks.clear();
   BlockInfo.SwitchTables.clear();
+  BlockInfo.FoldedRanges.clear();
   BlockInfo.DevirtualizedBranches.clear();
   BlockInfo.LastFoldedBranch = 0;
   VisitedBlocks.clear();

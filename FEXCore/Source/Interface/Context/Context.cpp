@@ -14,6 +14,8 @@
 #include <FEXCore/Core/Thunks.h>
 #include "FEXCore/Debug/InternalThreadState.h"
 
+#include <algorithm>
+
 namespace FEXCore::Context {
 fextl::unique_ptr<FEXCore::Context::Context> FEXCore::Context::Context::CreateNewContext(const FEXCore::HostFeatures& Features) {
   return fextl::make_unique<FEXCore::Context::ContextImpl>(Features);
@@ -59,6 +61,35 @@ bool FEXCore::Context::ContextImpl::IsAddressInCodeBuffer(FEXCore::Core::Interna
 bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
   // Support relocation when generating a cache or when generating reference code for validation
   return CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHEVALIDATION() || DiskCache.IsWritingDiskCache();
+}
+
+FEXCore::Context::ReadOnlyState FEXCore::Context::ContextImpl::TrackReadOnlyRange(
+  FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size, uint64_t CodeAddress) const {
+  const uint64_t End = Address + Size;
+  if (End <= Address) {
+    return ReadOnlyState::NotReadOnly;
+  }
+  bool SameImageSection = false;
+  if (SyscallHandler->IsGuestRangeReadOnly(Thread, Address, Size, CodeAddress, &SameImageSection)) {
+    return SameImageSection ? ReadOnlyState::SameImage : ReadOnlyState::OtherImage;
+  }
+
+  // Also permit data embedded inside a verified non-writable, non-inline-SMC executable range
+  // (e.g., .text constant pools, ARM64EC, or test harnesses implementing QueryGuestExecutableRange).
+  for (uint64_t Cur = Address; Cur < End;) {
+    const auto Info = SyscallHandler->QueryGuestExecutableRange(Thread, Cur);
+    const uint64_t RangeEnd = Info.Base + Info.Size;
+    if (Info.Size == 0 || Info.Writable || Info.NeedsInlineSMCChecks || RangeEnd <= Cur) {
+      return ReadOnlyState::NotReadOnly;
+    }
+    Cur = std::min(RangeEnd, End);
+  }
+  // Unlike IsGuestRangeReadOnly, this can be shared memory with another mapping that is writable.
+  const uint64_t FirstPage = Address & Utils::FEX_PAGE_MASK;
+  SyscallHandler->MarkGuestExecutableRange(Thread, FirstPage, FEXCore::AlignUp(End, Utils::FEX_PAGE_SIZE) - FirstPage);
+
+  const auto CodeSection = SyscallHandler->LookupExecutableFileSection(Thread, CodeAddress);
+  return CodeSection && Address >= CodeSection->FileStartVA && End <= CodeSection->EndVA ? ReadOnlyState::SameImage : ReadOnlyState::OtherImage;
 }
 
 } // namespace FEXCore::Context

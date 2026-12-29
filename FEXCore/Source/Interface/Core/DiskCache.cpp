@@ -46,13 +46,6 @@ namespace DiskCache {
 
   } // namespace MesaFOZ
 
-  struct __attribute__((packed)) IndexExtraBlobHeader {
-    XXH128_hash_t GuestHash; // StoreCacheBlob will assume it's here, care if moving
-    uint64_t GuestFootprint;
-    uint32_t GuestSize;
-    uint32_t GuestExtentsCount;
-  };
-
   static FileMapperFunc FileMapper = nullptr;
   static FileUnmapperFunc FileUnmapper = nullptr;
 
@@ -261,8 +254,11 @@ namespace DiskCache {
   }
 
   // Callers have already matched the lookup key and guest footprint.
-  static bool SameBlock(const IndexEntry& A, const IndexEntry& B) {
-    return A.Size == B.Size && A.GuestSize == B.GuestSize && XXH128_isEqual(A.GuestHash, B.GuestHash) && A.SparseGuestExtents == B.SparseGuestExtents;
+  // For an IndexEntry, or a copy of its fields.
+  template<typename T>
+  static bool SameBlock(const T& A, const T& B) {
+    return A.Size == B.Size && A.GuestSize == B.GuestSize && XXH128_isEqual(A.GuestHash, B.GuestHash) &&
+           std::ranges::equal(A.SparseGuestExtents, B.SparseGuestExtents) && std::ranges::equal(A.FoldedRanges, B.FoldedRanges);
   }
 
   static constexpr size_t INDEX_RECORD_HEADER_SIZE = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
@@ -277,7 +273,8 @@ namespace DiskCache {
       reinterpret_cast<const IndexExtraBlobHeader*>(Data + INDEX_RECORD_HEADER_SIZE + sizeof(MesaFOZ::mesa_index_db_file_entry));
     if (!IsIndexRecordKey(*FOZKey) || FOZHeader->format != MesaFOZ::FOSSILIZE_COMPRESSION_NONE ||
         FOZHeader->uncompressed_size != FOZHeader->payload_size ||
-        FOZHeader->payload_size != INDEX_BLOB_MIN_SIZE + uint64_t {IndexBlobExtra->GuestExtentsCount} * sizeof(uint32_t)) {
+        FOZHeader->payload_size != INDEX_BLOB_MIN_SIZE + uint64_t {IndexBlobExtra->GuestExtentsCount} * sizeof(uint32_t) +
+                                     uint64_t {IndexBlobExtra->FoldedRangeCount} * sizeof(FoldedRange)) {
       return 0;
     }
     return INDEX_RECORD_HEADER_SIZE + FOZHeader->payload_size;
@@ -391,9 +388,12 @@ namespace DiskCache {
       }
       IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize,
                            IndexBlobExtra->GuestHash};
-      if (!SetGuestExtents(NewEntry, IndexBlobExtra + 1, IndexBlobExtra->GuestExtentsCount)) {
+      const auto* GuestExtents = reinterpret_cast<const uint8_t*>(IndexBlobExtra + 1);
+      if (!SetGuestExtents(NewEntry, GuestExtents, IndexBlobExtra->GuestExtentsCount)) {
         continue;
       }
+      const auto* FoldedRanges = reinterpret_cast<const FoldedRange*>(GuestExtents + IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t));
+      NewEntry.FoldedRanges.assign(FoldedRanges, FoldedRanges + IndexBlobExtra->FoldedRangeCount);
       if (!LookedUp) {
         It = CacheIndex.find(LookupKey);
         LookedUp = true;
@@ -1466,33 +1466,58 @@ namespace DiskCache {
     return true;
   }
 
-  // The pages with code of a block, in order. StartPage is the one of its entry point.
-  static std::span<const uint64_t> PagesOfExtents(uint64_t GuestRIP, const uint64_t& StartPage, uint64_t GuestSize,
-                                                  std::span<const uint32_t> Extents, fextl::vector<uint64_t>& Buffer) {
-    if (GuestSize <= Utils::FEX_PAGE_SIZE - (GuestRIP - StartPage)) {
-      return {&StartPage, 1};
-    }
-    Buffer.clear();
-    for (size_t i = 0; i < Extents.size(); i += 2) {
-      const uint64_t ExtLen = Extents[i + 1];
-      if (ExtLen == 0) {
-        continue;
+  // Adds the pages from the byte at First to the one at Last. A page with only data isn't protected here, see TrackReadOnlyRange.
+  static void TrackPages(Core::InternalThreadState* Thread, uint64_t First, uint64_t Last, bool IsCode, Frontend::FlatOrderedSet& Pages) {
+    const uint64_t LastPage = Last & Utils::FEX_PAGE_MASK;
+    for (uint64_t Page = First & Utils::FEX_PAGE_MASK;; Page += Utils::FEX_PAGE_SIZE) {
+      if (IsCode) {
+        // Also if it is in Pages already: a page with a table isn't protected like this.
+        Thread->FrontendDecoder->ProtectCodePage(Page);
       }
-      // Up to 8 bytes behind it can be left out, like the target of a branch: a relocation reads them.
-      const uint64_t LastByte = std::min(Extents[i] + ExtLen + 7, GuestSize - 1);
-      const uint64_t FirstPage = (Extents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
-      const uint64_t LastPage = (LastByte + GuestRIP) & Utils::FEX_PAGE_MASK;
-      for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
-        if (Buffer.empty() || Page > Buffer.back()) {
-          Buffer.push_back(Page);
+      Pages.insert(Page);
+      if (Page == LastPage) {
+        break;
+      }
+    }
+  }
+
+  // Whether the decoder could fold these ranges into a block at GuestRIP now. RangeInfo is the executable range of that block. Adds the
+  // pages of the ranges, and from now on a write to one of them drops the blocks that have it. So read the bytes after this.
+  static bool TrackFoldedRanges(const Context::ContextImpl* CTX, Core::InternalThreadState* Thread, uint64_t GuestRIP,
+                                const HLE::ExecutableRangeInfo& RangeInfo, std::span<const FoldedRange> Ranges, Frontend::FlatOrderedSet& Pages) {
+    for (const auto& Range : Ranges) {
+      const uint64_t Address = GuestRIP + Range.Offset;
+      const uint64_t End = Address + Range.Size;
+      if (Range.IsCode) {
+        if (End <= Address || Address < RangeInfo.Base || End > RangeInfo.Base + RangeInfo.Size) {
+          return false;
         }
+      } else if (CTX->TrackReadOnlyRange(Thread, Address, Range.Size, GuestRIP) != Context::ReadOnlyState::SameImage) {
+        return false;
+      }
+      TrackPages(Thread, Address, End - 1, Range.IsCode, Pages);
+    }
+    return true;
+  }
+
+  // Like TrackFoldedRanges, for the code of the block itself
+  static void TrackExtents(Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t GuestSize, std::span<const uint32_t> Extents,
+                           Frontend::FlatOrderedSet& Pages) {
+    // Without a page, nothing could drop the block.
+    TrackPages(Thread, GuestRIP, GuestRIP, /*IsCode=*/true, Pages);
+    for (size_t i = 0; i < Extents.size(); i += 2) {
+      if (Extents[i + 1] != 0) {
+        // Up to 8 bytes behind it can be left out, like the target of a branch: a relocation reads them.
+        const uint64_t Last = std::min(uint64_t {Extents[i]} + Extents[i + 1] + 7, GuestSize - 1);
+        TrackPages(Thread, GuestRIP + Extents[i], GuestRIP + Last, /*IsCode=*/true, Pages);
       }
     }
-    if (Buffer.empty()) {
-      // Without a page, nothing could drop the block.
-      return {&StartPage, 1};
-    }
-    return Buffer;
+  }
+
+  static bool HashFoldedRanges(XXH3_state_t* HashState, uint64_t GuestRIP, std::span<const FoldedRange> Ranges) {
+    return std::ranges::all_of(Ranges, [&](const FoldedRange& Range) {
+      return FaultSafeXXH3_128bits_update(HashState, reinterpret_cast<const uint8_t*>(GuestRIP + Range.Offset), Range.Size);
+    });
   }
 
   static bool HasInstructionBreakpoint(const Core::CPUState& State) {
@@ -1608,7 +1633,8 @@ namespace DiskCache {
     XXH128_hash_t LiveGuestHash;
     uint64_t LastFootprintHashed = 0;
     uint32_t LastGuestSize = 0;
-    bool FirstHash = true; // 0 is probably a valid footprint hash so we need an extra bit there
+    // Whether LiveGuestHash and GuestPages are those of LastFootprintHashed and LastGuestSize
+    bool HasLiveHash = false;
     bool TriedMainEntry = false;
     struct CandidateSnapshot {
       IndexedDB* DB {};
@@ -1619,6 +1645,7 @@ namespace DiskCache {
       // Safe to view the live IndexEntry's vector without copying: nodes are only erased in
       // RetireGeneration, which takes CodeInvalidationMutex exclusively while Lookup holds it shared.
       std::span<const uint32_t> SparseGuestExtents;
+      std::span<const FoldedRange> FoldedRanges;
       bool Valid {};
     };
     auto SnapshotEntry = [](const IndexEntry& Entry) -> CandidateSnapshot {
@@ -1629,6 +1656,7 @@ namespace DiskCache {
         .GuestSize = Entry.GuestSize,
         .GuestHash = Entry.GuestHash,
         .SparseGuestExtents = Entry.SparseGuestExtents,
+        .FoldedRanges = Entry.FoldedRanges,
         .Valid = true,
       };
     };
@@ -1636,6 +1664,8 @@ namespace DiskCache {
     // Avoid heap-allocating a copy of MainEntry.SparseGuestExtents under the shard lock in the common case.
     std::array<uint32_t, 16> MainExtentsInline;
     fextl::vector<uint32_t> MainExtentsOverflow;
+    // Most blocks have none.
+    fextl::vector<FoldedRange> MainFoldedRanges;
     CandidateSnapshot MainSnapshot {};
     fextl::shared_ptr<fextl::vector<uint8_t>> MainMemoryBlob;
     std::optional<fextl::list<MemoryLRUKey>::iterator> MainLRUEntry;
@@ -1667,6 +1697,7 @@ namespace DiskCache {
           CopiedMainExtents = MainExtentsOverflow;
         }
       }
+      MainFoldedRanges = LiveMain.FoldedRanges;
       MainSnapshot = {
         .DB = LiveMain.DB,
         .Offset = LiveMain.Offset,
@@ -1674,6 +1705,7 @@ namespace DiskCache {
         .GuestSize = LiveMain.GuestSize,
         .GuestHash = LiveMain.GuestHash,
         .SparseGuestExtents = CopiedMainExtents,
+        .FoldedRanges = MainFoldedRanges,
         .Valid = true,
       };
       MainLRUEntry = LiveMain.LRUEntry;
@@ -1697,9 +1729,7 @@ namespace DiskCache {
       }
     }
     // found a lookup key match, check for guest hash match now
-    const uint64_t StartPage = GuestRIP & Utils::FEX_PAGE_MASK;
-    fextl::vector<uint64_t> MultiplePages;
-    std::span<const uint64_t> GuestPages;
+    Frontend::FlatOrderedSet GuestPages;
     std::array<uint32_t, 2> WholeBlock;
     std::span<const uint32_t> GuestExtents;
     bool FoundMatchingHash = false;
@@ -1778,15 +1808,17 @@ namespace DiskCache {
       {
         const CandidateSnapshot& Entry = Candidate;
         // only renew the hash and the pages if the candidate footprint or size is different than previous
-        if (FirstHash || LastFootprintHashed != CurrentFootprint || LastGuestSize != Entry.GuestSize) {
-          GuestPages = PagesOfExtents(GuestRIP, StartPage, Entry.GuestSize, GuestExtents, MultiplePages);
+        if (!HasLiveHash || LastFootprintHashed != CurrentFootprint || LastGuestSize != Entry.GuestSize) {
           // Before the bytes are read: a write between the two wouldn't fault, and the block would run although its code has changed.
           // A write after this faults, and its invalidation waits until the block is in the lookup tables.
-          for (const uint64_t Page : GuestPages) {
-            Thread->FrontendDecoder->ProtectCodePage(Page);
+          GuestPages.clear();
+          HasLiveHash = TrackFoldedRanges(CTX, Thread, GuestRIP, RangeInfo, Entry.FoldedRanges, GuestPages);
+          if (!HasLiveHash) {
+            continue;
           }
+          TrackExtents(Thread, GuestRIP, Entry.GuestSize, GuestExtents, GuestPages);
 
-          if (GuestExtents.size() == 2 && GuestExtents[1] <= 4096) [[likely]] {
+          if (GuestExtents.size() == 2 && GuestExtents[1] <= 4096 && Entry.FoldedRanges.empty()) [[likely]] {
             uint8_t Buf[4096];
             const size_t Len = GuestExtents[1];
             if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(Buf, reinterpret_cast<const uint8_t*>(GuestRIP) + GuestExtents[0], Len) != Len)
@@ -1802,11 +1834,13 @@ namespace DiskCache {
                 return std::nullopt;
               }
             }
+            if (!HashFoldedRanges(&HashState, GuestRIP, Entry.FoldedRanges)) {
+              return std::nullopt;
+            }
             LiveGuestHash = XXH3_128bits_digest(&HashState);
           }
           LastFootprintHashed = CurrentFootprint;
           LastGuestSize = Entry.GuestSize;
-          FirstHash = false;
         }
 
         if (XXH128_isEqual(LiveGuestHash, Entry.GuestHash)) {
@@ -1858,7 +1892,7 @@ namespace DiskCache {
                                 "cached=[{:02x}]",
                                 KeyPrefix, *GuestCodeKey, Entry.GuestSize, DiffCount, DiffOffset, LiveDump, CacheDump);
             } else {
-              LogMan::Msg::IFmt("DiskCache: guest hash mismatch but no diff?");
+              LogMan::Msg::IFmt("DiskCache: guest hash mismatch but no diff, {} folded ranges", Entry.FoldedRanges.size());
             }
           }
         }
@@ -1884,9 +1918,7 @@ namespace DiskCache {
     const auto Record = std::span {HitData.Blob}.subspan(PageBytes);
     // Separate generations can contain the same block. Lookup tries the secondary entry first,
     // but LookupLocked promotes the matching block to the main entry. Reuse its cached copy.
-    if (!BlobRef && MainMemoryBlob && MainLRUEntry && MainEntryFootprint == CurrentFootprint && MainSnapshot.Size == Entry.Size &&
-        MainSnapshot.GuestSize == Entry.GuestSize && XXH128_isEqual(MainSnapshot.GuestHash, Entry.GuestHash) &&
-        std::ranges::equal(MainSnapshot.SparseGuestExtents, Entry.SparseGuestExtents)) {
+    if (!BlobRef && MainMemoryBlob && MainLRUEntry && MainEntryFootprint == CurrentFootprint && SameBlock(MainSnapshot, Entry)) {
       BlobRef = std::move(MainMemoryBlob);
       LRUIter = MainLRUEntry;
     }
@@ -2320,11 +2352,6 @@ namespace DiskCache {
         Overflow.push_back(Val);
       }
 
-      void clear() {
-        InlineCount = 0;
-        Overflow.clear();
-      }
-
       bool empty() const {
         return size() == 0;
       }
@@ -2337,18 +2364,13 @@ namespace DiskCache {
         return Overflow.empty() ? Inline.data() : Overflow.data();
       }
 
-      uint32_t& operator[](size_t Idx) {
-        return Overflow.empty() ? Inline[Idx] : Overflow[Idx];
-      }
-
       const uint32_t& operator[](size_t Idx) const {
         return Overflow.empty() ? Inline[Idx] : Overflow[Idx];
       }
-
-      uint32_t& back() {
-        return Overflow.empty() ? Inline[InlineCount - 1] : Overflow.back();
-      }
     } ExactGuestCodeExtents;
+    // The case targets are only right for one table, so the hash needs the displacement that names it. 32-bit code can name it with an
+    // immediate, but has no data masks, so all its bytes are in the hash.
+    const bool HasSwitch = !DecodedBlockInfo->SwitchTables.empty();
     uint64_t CurStartExtent = 0, CurEndExtent = 0;
     const Frontend::Decoder::DecodedBlocks* LastBlock = nullptr;
     for (auto& SubBlock : DecodedBlockInfo->Blocks) {
@@ -2371,7 +2393,8 @@ namespace DiskCache {
       }
       // split extents according to data masks as well
       for (auto& Mask : SubBlock.DataMasks) {
-        if (Mask.Type == Frontend::Decoder::DataMaskType::NOP || DataMasksConsumed.Contains(Mask.FieldAddress)) {
+        const bool CanNameTable = HasSwitch && Mask.Type == Frontend::Decoder::DataMaskType::DISP;
+        if (Mask.Type == Frontend::Decoder::DataMaskType::NOP || (!CanNameTable && DataMasksConsumed.Contains(Mask.FieldAddress))) {
           if (Mask.FieldAddress > CurStartExtent) {
             ExactGuestCodeExtents.push_back(CurStartExtent - GuestRIP);
             ExactGuestCodeExtents.push_back(Mask.FieldAddress - CurStartExtent);
@@ -2391,46 +2414,9 @@ namespace DiskCache {
       ExactGuestCodeExtents.push_back(GuestCode.size());
     }
 
-    if (!DecodedBlockInfo->InlinedLeaves.empty()) {
-      fextl::vector<std::pair<uint32_t, uint32_t>> Intervals;
-      Intervals.reserve(ExactGuestCodeExtents.size() / 2 + DecodedBlockInfo->InlinedLeaves.size() * 2);
-      for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
-        if (ExactGuestCodeExtents[i + 1] != 0) {
-          Intervals.emplace_back(ExactGuestCodeExtents[i], ExactGuestCodeExtents[i] + ExactGuestCodeExtents[i + 1]);
-        }
-      }
-      for (const auto& [CallPC, Leaf] : DecodedBlockInfo->InlinedLeaves) {
-        if (!Leaf.IsDiskCacheWindowed || Leaf.TargetRIP < GuestRIP || Leaf.TargetRIP + Leaf.Size > GuestRIP + GuestCode.size()) {
-          return false;
-        }
-        Intervals.emplace_back(static_cast<uint32_t>(Leaf.TargetRIP - GuestRIP),
-                               static_cast<uint32_t>(Leaf.TargetRIP + Leaf.Size - GuestRIP));
-        if (Leaf.TailSize != 0) {
-          if (Leaf.TailTargetRIP < GuestRIP || Leaf.TailTargetRIP + Leaf.TailSize > GuestRIP + GuestCode.size()) {
-            return false;
-          }
-          Intervals.emplace_back(static_cast<uint32_t>(Leaf.TailTargetRIP - GuestRIP),
-                                 static_cast<uint32_t>(Leaf.TailTargetRIP + Leaf.TailSize - GuestRIP));
-        }
-      }
-      std::sort(Intervals.begin(), Intervals.end());
-      ExactGuestCodeExtents.clear();
-      for (const auto& [Begin, End] : Intervals) {
-        if (!ExactGuestCodeExtents.empty()) {
-          const uint32_t PrevEnd = ExactGuestCodeExtents[ExactGuestCodeExtents.size() - 2] + ExactGuestCodeExtents.back();
-          if (Begin <= PrevEnd) {
-            if (End > PrevEnd) {
-              ExactGuestCodeExtents.back() = End - ExactGuestCodeExtents[ExactGuestCodeExtents.size() - 2];
-            }
-            continue;
-          }
-        }
-        ExactGuestCodeExtents.push_back(Begin);
-        ExactGuestCodeExtents.push_back(End - Begin);
-      }
-    }
-
-    uint64_t GuestFootprint = XXH3_64bits(ExactGuestCodeExtents.data(), ExactGuestCodeExtents.size() * sizeof(uint32_t));
+    const auto& FoldedRanges = DecodedBlockInfo->FoldedRanges;
+    const uint64_t ExtentsHash = XXH3_64bits(ExactGuestCodeExtents.data(), ExactGuestCodeExtents.size() * sizeof(uint32_t));
+    const uint64_t GuestFootprint = XXH3_64bits_withSeed(FoldedRanges.data(), FoldedRanges.size() * sizeof(FoldedRange), ExtentsHash);
 
     // Copy only the decoded extents fault-safely into BlobData BEFORE hashing or publishing:
     // a multiblock can branch over bytes it never decoded, and a concurrent mprotect/munmap
@@ -2442,13 +2428,16 @@ namespace DiskCache {
         return false;
       }
     }
-    if (ExactGuestCodeExtents.size() == 2) [[likely]] {
+    if (ExactGuestCodeExtents.size() == 2 && FoldedRanges.empty()) [[likely]] {
       Header.GuestHash = XXH3_128bits(BlobData + GuestCodeOffset + ExactGuestCodeExtents[0], ExactGuestCodeExtents[1]);
     } else {
       XXH3_state_t HashState;
       XXH3_128bits_reset(&HashState);
       for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
         XXH3_128bits_update(&HashState, BlobData + GuestCodeOffset + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
+      }
+      if (!HashFoldedRanges(&HashState, GuestRIP, FoldedRanges)) [[unlikely]] {
+        return false;
       }
       Header.GuestHash = XXH3_128bits_digest(&HashState);
     }
@@ -2466,6 +2455,7 @@ namespace DiskCache {
     if (!SetGuestExtents(NewEntry, ExactGuestCodeExtents.data(), ExactGuestCodeExtents.size())) {
       return false;
     }
+    NewEntry.FoldedRanges = FoldedRanges;
     {
       auto& Shard = IndexShards[ShardForKey(LookupKey)];
       std::lock_guard Guard(Shard.Lock);
@@ -2525,14 +2515,19 @@ namespace DiskCache {
       EncodeHex64(Key.bytes + 16, UniqueKey.low64);
     }
 
-    static_assert(InlineIndexBlob::INLINE_CAPACITY >= sizeof(IndexExtraBlobHeader) + 4 * sizeof(uint32_t));
+    static_assert(InlineIndexBlob::INLINE_CAPACITY >= sizeof(IndexExtraBlobHeader) + 8 * sizeof(uint32_t) + 2 * sizeof(FoldedRange));
     InlineIndexBlob IndexBlob;
     const size_t ExtentsBytes = ExactGuestCodeExtents.size() * sizeof(uint32_t);
-    uint8_t* IndexBlobDst = IndexBlob.Allocate(sizeof(IndexExtraBlobHeader) + ExtentsBytes);
+    const size_t FoldedBytes = FoldedRanges.size() * sizeof(FoldedRange);
+    uint8_t* IndexBlobDst = IndexBlob.Allocate(sizeof(IndexExtraBlobHeader) + ExtentsBytes + FoldedBytes);
 
-    IndexExtraBlobHeader IndexBlobHeader {Header.GuestHash, GuestFootprint, Header.GuestSize, (uint32_t)ExactGuestCodeExtents.size()};
+    IndexExtraBlobHeader IndexBlobHeader {Header.GuestHash, GuestFootprint, Header.GuestSize, (uint32_t)ExactGuestCodeExtents.size(),
+                                          (uint32_t)FoldedRanges.size()};
     memcpy(IndexBlobDst, &IndexBlobHeader, sizeof(IndexExtraBlobHeader));
     memcpy(IndexBlobDst + sizeof(IndexExtraBlobHeader), ExactGuestCodeExtents.data(), ExtentsBytes);
+    if (FoldedBytes != 0) {
+      memcpy(IndexBlobDst + sizeof(IndexExtraBlobHeader) + ExtentsBytes, FoldedRanges.data(), FoldedBytes);
+    }
 
     // Coalesce pending stores into bounded STORE_BATCH_SIZE batches on the Writer; keep at most one
     // CacheStoreWorkItem queued and wake its debounce wait immediately once STORE_BATCH_SIZE is reached.

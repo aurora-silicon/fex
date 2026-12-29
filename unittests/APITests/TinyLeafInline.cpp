@@ -349,7 +349,7 @@ TEST_CASE("TinyLeafInline - pure ALU leaf inlines with architectural stack write
   CHECK(Leaf.TargetRIP == reinterpret_cast<uint64_t>(Env.CodeBuf + 0x100));
   CHECK(Leaf.NumBodyInstructions == 2);
   CHECK(!Leaf.HasMemoryAccess);
-  CHECK(Leaf.IsDiskCacheWindowed);
+  CHECK(Leaf.IsInBlockRange);
 
 #ifdef VIXL_DISASSEMBLER
   // Zero CallRetStack push (`stp ..., [x27, #-16]!` or `bl`) for the inlined call,
@@ -392,8 +392,10 @@ TEST_CASE("TinyLeafInline - memory-reading getter preserves exact callee RIP and
   CHECK(Leaf.TargetRIP == LeafPC);
   CHECK(Leaf.NumBodyInstructions == 1);
   CHECK(Leaf.HasMemoryAccess);
-  CHECK(!Leaf.IsDiskCacheWindowed);
-  CHECK(Decoded->HasNonDiskCacheableInline);
+  CHECK(!Leaf.IsInBlockRange);
+  CHECK(!Decoded->HasNonDiskCacheableInline);
+  REQUIRE(Decoded->FoldedRanges.size() == 1);
+  CHECK(Decoded->FoldedRanges[0] == FEXCore::Frontend::Decoder::FoldedRange {.Offset = 0x080 - 0x1000, .Size = 5, .IsCode = true});
 
   // Both caller page and callee page must be protected & tracked in CodePages for SMC invalidation.
   CHECK(Decoded->CodePages.contains(Page0));

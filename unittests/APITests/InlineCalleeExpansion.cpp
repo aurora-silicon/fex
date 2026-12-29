@@ -800,7 +800,7 @@ TEST_CASE("InlineCalleeExpansion - 2-level nested calls (A -> B -> C) inline cle
     const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000);
     REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
     const auto& Leaf = Decoded->InlinedLeaves.at(CallPC);
-    CHECK(!Leaf.IsDiskCacheWindowed);
+    CHECK(Leaf.IsInBlockRange);
     CHECK(Decoded->HasNonDiskCacheableInline);
     CHECK(Decoded->LastFoldedBranch >= CallPC);
     CHECK(!Leaf.NeedsReturnAddrCheck);
