@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "Disassembly.h"
+#include "Common/BitSet.h"
 #include "Common/HostFeatures.h"
+#include "Common/SoftFloat.h"
 #include "Interface/Context/Context.h"
+#include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/IR/IntrusiveIRList.h"
+#include "Interface/IR/RegisterAllocationData.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -2540,3 +2545,569 @@ TEST_CASE("X87FpuStackOpt: Round-2 exec differential (FXTRACT, FILD64, FIST16, c
   }
 }
 #endif
+
+namespace {
+
+uint64_t SplitMix64(uint64_t& State) noexcept {
+  uint64_t Z = (State += 0x9E3779B97F4A7C15ULL);
+  Z = (Z ^ (Z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  Z = (Z ^ (Z >> 27)) * 0x94D049BB133111EBULL;
+  return Z ^ (Z >> 31);
+}
+
+softfloat_state MakeSFState(uint_fast8_t RoundMode, uint_fast8_t Precision = 80) noexcept {
+  softfloat_state S {};
+  S.roundingMode = RoundMode;
+  S.detectTininess = softfloat_tininess_afterRounding;
+  S.exceptionFlags = 0;
+  S.roundingPrecision = Precision;
+  return S;
+}
+
+X80SoftFloat MakeX80(uint16_t SignExp, uint64_t Sig) noexcept {
+  X80SoftFloat V;
+  V.Top.Raw = SignExp;
+  V.Significand = Sig;
+  return V;
+}
+
+bool SameX80(const X80SoftFloat& A, extFloat80_t B) noexcept {
+  return A.Top.Raw == B.signExp && A.Significand == B.signif;
+}
+
+fextl::vector<X80SoftFloat> BuildExt80Corpus() {
+  fextl::vector<X80SoftFloat> Out;
+  constexpr uint16_t Exps[] = {
+    0x0000, 0x0001, 0x0002, 0x1FFF, 0x2000, 0x3BFF, 0x3C00, 0x3C01, 0x3C02, 0x3F80, 0x3F81, 0x3F82, 0x3FFD,
+    0x3FFE, 0x3FFF, 0x4000, 0x4001, 0x400E, 0x400F, 0x401D, 0x401E, 0x4031, 0x4032, 0x403D, 0x403E, 0x403F,
+    0x407C, 0x407D, 0x407E, 0x43FC, 0x43FD, 0x43FE, 0x5FFF, 0x6000, 0x7FFC, 0x7FFD, 0x7FFE, 0x7FFF,
+  };
+  constexpr uint64_t Sigs[] = {
+    0x0000000000000000ULL, 0x0000000000000001ULL, 0x4000000000000000ULL, 0x7FFFFFFFFFFFFFFFULL, 0x8000000000000000ULL,
+    0x8000000000000001ULL, 0x8000000000000400ULL, 0x8000000000000800ULL, 0x8000000000000C00ULL, 0x8000000100000000ULL,
+    0x8000008000000000ULL, 0xAAAAAAAAAAAAAAAAULL, 0xC000000000000000ULL, 0xC000000000000001ULL, 0xFFFFFF0000000000ULL,
+    0xFFFFFF8000000000ULL, 0xFFFFFFFFFFFFF800ULL, 0xFFFFFFFFFFFFFC00ULL, 0xFFFFFFFFFFFFFFFEULL, 0xFFFFFFFFFFFFFFFFULL,
+  };
+  for (uint16_t Sign : {uint16_t {0}, uint16_t {0x8000U}}) {
+    for (uint16_t Exp : Exps) {
+      for (uint64_t Sig : Sigs) {
+        Out.push_back(MakeX80(static_cast<uint16_t>(Sign | Exp), Sig));
+      }
+    }
+  }
+  return Out;
+}
+
+} // namespace
+
+TEST_CASE("X80SoftFloat Round5 Bit-Exact Parity: Conversions, FCMP, FRNDINT, Vector", "[X87][SoftFloat][Round5]") {
+  constexpr uint_fast8_t AllRoundModes[] = {
+    softfloat_round_near_even, softfloat_round_minMag,      softfloat_round_min,
+    softfloat_round_max,       softfloat_round_near_maxMag, softfloat_round_odd,
+  };
+  const auto Corpus = BuildExt80Corpus();
+
+  // 1. float -> X80SoftFloat vs f32_to_extF80
+  {
+    constexpr uint32_t F32Cases[] = {
+      0x00000000U, 0x80000000U, 0x00000001U, 0x80000001U, 0x00000002U, 0x00400000U, 0x007FFFFFU, 0x807FFFFFU,
+      0x00800000U, 0x3F800000U, 0xBF800000U, 0x40490FDBU, 0x7F7FFFFFU, 0xFF7FFFFFU, 0x7F800000U, 0xFF800000U,
+      0x7F800001U, 0xFF800001U, 0x7FBFFFFFU, 0x7FC00000U, 0xFFC00000U, 0x7FC01234U, 0xFFFFFFFFU,
+    };
+    uint64_t Rng = 0x123456789ABCDEF0ULL;
+    for (size_t i = 0; i < std::size(F32Cases) + 512; ++i) {
+      const uint32_t Bits = (i < std::size(F32Cases)) ? F32Cases[i] : static_cast<uint32_t>(SplitMix64(Rng));
+      const float F = std::bit_cast<float>(Bits);
+      auto SFast = MakeSFState(softfloat_round_near_even);
+      auto SRef = MakeSFState(softfloat_round_near_even);
+      const X80SoftFloat Got(&SFast, F);
+      const extFloat80_t Ref = f32_to_extF80(&SRef, std::bit_cast<float32_t>(Bits));
+      REQUIRE(SameX80(Got, Ref));
+      REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+    }
+  }
+
+  // 2. double -> X80SoftFloat vs f64_to_extF80
+  {
+    constexpr uint64_t F64Cases[] = {
+      0x0000000000000000ULL, 0x8000000000000000ULL, 0x0000000000000001ULL, 0x8000000000000001ULL, 0x0008000000000000ULL,
+      0x000FFFFFFFFFFFFFULL, 0x800FFFFFFFFFFFFFULL, 0x0010000000000000ULL, 0x3FF0000000000000ULL, 0xBFF0000000000000ULL,
+      0x400921FB54442D18ULL, 0x7FEFFFFFFFFFFFFFULL, 0xFFEFFFFFFFFFFFFFULL, 0x7FF0000000000000ULL, 0xFFF0000000000000ULL,
+      0x7FF0000000000001ULL, 0xFFF0000000000001ULL, 0x7FF7FFFFFFFFFFFFULL, 0x7FF8000000000000ULL, 0xFFF8000000000000ULL,
+      0x7FF8000012345678ULL, 0xFFFFFFFFFFFFFFFFULL,
+    };
+    uint64_t Rng = 0xCAFEBABE11223344ULL;
+    for (size_t i = 0; i < std::size(F64Cases) + 512; ++i) {
+      const uint64_t Bits = (i < std::size(F64Cases)) ? F64Cases[i] : SplitMix64(Rng);
+      const double D = std::bit_cast<double>(Bits);
+      auto SFast = MakeSFState(softfloat_round_near_even);
+      auto SRef = MakeSFState(softfloat_round_near_even);
+      const X80SoftFloat Got(&SFast, D);
+      const extFloat80_t Ref = f64_to_extF80(&SRef, std::bit_cast<float64_t>(Bits));
+      REQUIRE(SameX80(Got, Ref));
+      REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+    }
+  }
+
+  // 3. float128_t -> X80SoftFloat vs f128_to_extF80 across all rounding modes & precision settings
+  {
+    constexpr uint16_t F128Exps[] = {0x0000, 0x0001, 0x0002, 0x3FFF, 0x4000, 0x7FFD, 0x7FFE, 0x7FFF};
+    uint64_t Rng = 0x55AA33CC77EE1122ULL;
+    for (uint_fast8_t RM : AllRoundModes) {
+      for (uint_fast8_t Prec : {uint_fast8_t {32}, uint_fast8_t {64}, uint_fast8_t {80}}) {
+        for (uint16_t Exp : F128Exps) {
+          for (uint64_t Sign : {0ULL, 1ULL << 63}) {
+            constexpr uint64_t LoPatterns[] = {
+              0ULL, 1ULL, 1ULL << 48, (1ULL << 48) - 1, (1ULL << 48) + 1, 1ULL << 49, (1ULL << 49) | (1ULL << 48), UINT64_MAX,
+            };
+            constexpr uint64_t HiFracPatterns[] = {0ULL, 1ULL, 0x0000800000000000ULL, 0x0000FFFFFFFFFFFFULL};
+            for (uint64_t HiFrac : HiFracPatterns) {
+              for (uint64_t Lo : LoPatterns) {
+                const float128_t F128 {{Lo, Sign | (static_cast<uint64_t>(Exp) << 48) | HiFrac}};
+                auto SFast = MakeSFState(RM, Prec);
+                auto SRef = MakeSFState(RM, Prec);
+                const X80SoftFloat Got(&SFast, F128);
+                const extFloat80_t Ref = f128_to_extF80(&SRef, F128);
+                REQUIRE(SameX80(Got, Ref));
+                REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+              }
+            }
+          }
+        }
+        for (int i = 0; i < 128; ++i) {
+          const float128_t F128 {{SplitMix64(Rng), SplitMix64(Rng)}};
+          auto SFast = MakeSFState(RM, Prec);
+          auto SRef = MakeSFState(RM, Prec);
+          const X80SoftFloat Got(&SFast, F128);
+          const extFloat80_t Ref = f128_to_extF80(&SRef, F128);
+          REQUIRE(SameX80(Got, Ref));
+          REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+        }
+      }
+    }
+  }
+
+  // 4. ToF32, ToF64, ToFMax, ToI32, ToI64, ToUI64, FRNDINT across full corpus & all rounding modes
+  for (uint_fast8_t RM : AllRoundModes) {
+    for (const auto& V : Corpus) {
+      const extFloat80_t Raw = V;
+
+      // ToF32
+      {
+        auto SFast = MakeSFState(RM);
+        auto SRef = MakeSFState(RM);
+        const uint32_t GotBits = std::bit_cast<uint32_t>(V.ToF32(&SFast));
+        const uint32_t RefBits = extF80_to_f32(&SRef, Raw).v;
+        REQUIRE(GotBits == RefBits);
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+
+      // ToF64
+      {
+        auto SFast = MakeSFState(RM);
+        auto SRef = MakeSFState(RM);
+        const uint64_t GotBits = std::bit_cast<uint64_t>(V.ToF64(&SFast));
+        const uint64_t RefBits = extF80_to_f64(&SRef, Raw).v;
+        REQUIRE(GotBits == RefBits);
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+
+      // ToFMax (note intentional normalization of pseudo-denormal exp==0 && bit63 to exp==1)
+      if (RM == softfloat_round_near_even) {
+        auto SFast = MakeSFState(RM);
+        auto SRef = MakeSFState(RM);
+        extFloat80_t AdjustedRaw = Raw;
+        if ((AdjustedRaw.signExp & 0x7FFFU) == 0 && (AdjustedRaw.signif & (1ULL << 63))) {
+          AdjustedRaw.signExp |= 1U;
+        }
+        const float128_t Got = V.ToFMax(&SFast);
+        const float128_t Ref = extF80_to_f128(&SRef, AdjustedRaw);
+        REQUIRE(Got.v[0] == Ref.v[0]);
+        REQUIRE(Got.v[1] == Ref.v[1]);
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+
+      // ToI32
+      {
+        auto SFast = MakeSFState(RM);
+        auto SRef = MakeSFState(RM);
+        const int32_t Got = V.ToI32(&SFast);
+        const int32_t Ref = static_cast<int32_t>(extF80_to_i32(&SRef, Raw, RM, false));
+        REQUIRE(Got == Ref);
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+
+      // ToI64
+      {
+        auto SFast = MakeSFState(RM);
+        auto SRef = MakeSFState(RM);
+        const int64_t Got = V.ToI64(&SFast);
+        const int64_t Ref = static_cast<int64_t>(extF80_to_i64(&SRef, Raw, RM, false));
+        REQUIRE(Got == Ref);
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+
+      // ToUI64
+      {
+        auto SFast = MakeSFState(RM);
+        auto SRef = MakeSFState(RM);
+        const uint64_t Got = V.ToUI64(&SFast);
+        const uint64_t Ref = static_cast<uint64_t>(extF80_to_ui64(&SRef, Raw, RM, false));
+        REQUIRE(Got == Ref);
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+
+      // FRNDINT
+      {
+        auto SFast = MakeSFState(RM);
+        auto SRef = MakeSFState(RM);
+        const X80SoftFloat Got = X80SoftFloat::FRNDINT(&SFast, V, RM);
+        const extFloat80_t Ref = extF80_roundToInt(&SRef, Raw, RM, false);
+        REQUIRE(SameX80(Got, Ref));
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+    }
+  }
+
+  // 5. FCMP exhaustive pair check on diverse subset + ToVector/VectorRegType roundtrip
+  {
+    fextl::vector<X80SoftFloat> CmpCases = {
+      MakeX80(0x0000, 0),
+      MakeX80(0x8000, 0),
+      MakeX80(0x0000, 1),
+      MakeX80(0x8000, 1),
+      MakeX80(0x0000, 1ULL << 63),
+      MakeX80(0x0001, 0),
+      MakeX80(0x0001, 1ULL << 63),
+      MakeX80(0x8001, 1ULL << 63),
+      MakeX80(0x3FFF, 1ULL << 63),
+      MakeX80(0xBFFF, 1ULL << 63),
+      MakeX80(0x3FFF, (1ULL << 63) | 1ULL),
+      MakeX80(0xBFFF, (1ULL << 63) | 1ULL),
+      MakeX80(0x4000, 1ULL << 63),
+      MakeX80(0x7FFE, UINT64_MAX),
+      MakeX80(0xFFFE, UINT64_MAX),
+      MakeX80(0x7FFF, 0),
+      MakeX80(0xFFFF, 0),
+      MakeX80(0x7FFF, 1ULL << 63),
+      MakeX80(0xFFFF, 1ULL << 63),
+      MakeX80(0x7FFF, (1ULL << 63) | 1ULL),
+      MakeX80(0x7FFF, 0xC000000000000000ULL),
+      MakeX80(0xFFFF, 0xC000000000000001ULL),
+      MakeX80(0x7FFF, 1ULL),
+    };
+    for (const auto& A : CmpCases) {
+      // Roundtrip through VectorRegType
+      const FEXCore::VectorRegType Vec = A.ToVector();
+      const X80SoftFloat Back(Vec);
+      REQUIRE(Back.Top.Raw == A.Top.Raw);
+      REQUIRE(Back.Significand == A.Significand);
+      const auto Words = std::bit_cast<std::array<uint64_t, 2>>(Vec);
+      REQUIRE((Words[1] >> 16) == 0);
+
+      for (const auto& B : CmpCases) {
+        auto SFast = MakeSFState(softfloat_round_near_even);
+        auto SRef = MakeSFState(softfloat_round_near_even);
+        bool FastEq = false, FastLt = false, FastNan = false;
+        X80SoftFloat::FCMP(&SFast, A, B, &FastEq, &FastLt, &FastNan);
+
+        // Reference semantics matching original X80SoftFloat::FCMP using extF80_lt
+        bool RefEq = false, RefLt = false, RefNan = false;
+        const bool IsNanA = ((A.Top.Exponent == 0x7FFF) && (A.Significand & ((1ULL << 63) - 1)));
+        const bool IsNanB = ((B.Top.Exponent == 0x7FFF) && (B.Significand & ((1ULL << 63) - 1)));
+        if (IsNanA || IsNanB) {
+          SRef.exceptionFlags |= softfloat_flag_invalid;
+          RefNan = true;
+        } else {
+          RefLt = extF80_lt(&SRef, A, B);
+          RefEq = !RefLt && !extF80_lt(&SRef, B, A);
+        }
+        REQUIRE(FastNan == RefNan);
+        REQUIRE(FastEq == RefEq);
+        REQUIRE(FastLt == RefLt);
+        REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+      }
+    }
+  }
+}
+
+TEST_CASE("X80SoftFloat Round5 Bit-Exact Parity: FADD, FSUB, FMUL, FDIV", "[X87][SoftFloat][Round5]") {
+  constexpr uint_fast8_t AllRoundModes[] = {
+    softfloat_round_near_even, softfloat_round_minMag,      softfloat_round_min,
+    softfloat_round_max,       softfloat_round_near_maxMag, softfloat_round_odd,
+  };
+  constexpr uint_fast8_t AllPrecs[] = {80, 64, 32, 0};
+
+  auto CheckAllFour = [](const X80SoftFloat& A, const X80SoftFloat& B, uint_fast8_t RM, uint_fast8_t Prec) {
+    // FADD
+    {
+      auto SFast = MakeSFState(RM, Prec);
+      auto SRef = MakeSFState(RM, Prec);
+      const X80SoftFloat Got = X80SoftFloat::FADD(&SFast, A, B);
+      const extFloat80_t Ref = extF80_add(&SRef, A, B);
+      REQUIRE(SameX80(Got, Ref));
+      REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+    }
+    // FSUB
+    {
+      auto SFast = MakeSFState(RM, Prec);
+      auto SRef = MakeSFState(RM, Prec);
+      const X80SoftFloat Got = X80SoftFloat::FSUB(&SFast, A, B);
+      const extFloat80_t Ref = extF80_sub(&SRef, A, B);
+      REQUIRE(SameX80(Got, Ref));
+      REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+    }
+    // FMUL
+    {
+      auto SFast = MakeSFState(RM, Prec);
+      auto SRef = MakeSFState(RM, Prec);
+      const X80SoftFloat Got = X80SoftFloat::FMUL(&SFast, A, B);
+      const extFloat80_t Ref = extF80_mul(&SRef, A, B);
+      REQUIRE(SameX80(Got, Ref));
+      REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+    }
+    // FDIV
+    {
+      auto SFast = MakeSFState(RM, Prec);
+      auto SRef = MakeSFState(RM, Prec);
+      const X80SoftFloat Got = X80SoftFloat::FDIV(&SFast, A, B);
+      const extFloat80_t Ref = extF80_div(&SRef, A, B);
+      REQUIRE(SameX80(Got, Ref));
+      REQUIRE(SFast.exceptionFlags == SRef.exceptionFlags);
+    }
+  };
+
+  // 1. Targeted corner pairs (cancellation, exact ties, expDiff 0..128, carry-out, div worst cases, NaN/Inf/subnormals)
+  fextl::vector<std::pair<X80SoftFloat, X80SoftFloat>> EdgePairs = {
+    // Exact cancellation & diffHi == 0 edge
+    {MakeX80(0x3FFF, 0x8000000000000000ULL), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+    {MakeX80(0x3FFF, 0x8000000000000000ULL), MakeX80(0xBFFF, 0x8000000000000000ULL)},
+    {MakeX80(0x3FFF, 0x8000000000000000ULL), MakeX80(0xBFFE, 0xFFFFFFFFFFFFFFFFULL)},
+    {MakeX80(0x3FFE, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0xBFFF, 0x8000000000000000ULL)},
+    {MakeX80(0x0040, 0x8000000000000000ULL), MakeX80(0x803F, 0xFFFFFFFFFFFFFFFFULL)},
+    {MakeX80(0x0041, 0x8000000000000000ULL), MakeX80(0x8040, 0xFFFFFFFFFFFFFFFFULL)},
+    // Overflow / near-overflow boundaries
+    {MakeX80(0x7FFD, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x7FFD, 0xFFFFFFFFFFFFFFFFULL)},
+    {MakeX80(0x7FFD, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x7FBD, 0x8000000000000000ULL)},
+    {MakeX80(0x7FFE, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x7FFE, 0x8000000000000000ULL)},
+    {MakeX80(0x5FFE, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x5FFF, 0xFFFFFFFFFFFFFFFFULL)},
+    {MakeX80(0x5FFF, 0xB504F333F9DE6484ULL), MakeX80(0x5FFF, 0xB504F333F9DE6485ULL)},
+    // Underflow / near-underflow boundaries
+    {MakeX80(0x0001, 0x8000000000000000ULL), MakeX80(0x8001, 0x8000000000000001ULL)},
+    {MakeX80(0x2000, 0x8000000000000000ULL), MakeX80(0x2000, 0x8000000000000000ULL)},
+    {MakeX80(0x2000, 0x8000000000000000ULL), MakeX80(0x1FFF, 0xFFFFFFFFFFFFFFFFULL)},
+    // Division worst-case trial quotients & exact/halfway remainders
+    {MakeX80(0x3FFF, 0x8000000000000000ULL), MakeX80(0x3FFF, 0xFFFFFFFFFFFFFFFFULL)},
+    {MakeX80(0x3FFF, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+    {MakeX80(0x3FFF, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x3FFF, 0x8000000000000001ULL)},
+    {MakeX80(0x3FFF, 0x8000000000000000ULL), MakeX80(0x3FFF, 0x80000000FFFFFFFFULL)},
+    {MakeX80(0x3FFF, 0x8000000000000000ULL), MakeX80(0x3FFF, 0x8000000100000000ULL)},
+    {MakeX80(0x3FFF, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x3FFF, 0xFFFFFFFF00000000ULL)},
+    {MakeX80(0x3FFF, 0xC000000000000000ULL), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+    {MakeX80(0x4005, 0x8000000000000001ULL), MakeX80(0x3FF9, 0x8000000000000002ULL)},
+    {MakeX80(0x7FFD, 0xFFFFFFFFFFFFFFFFULL), MakeX80(0x3FFE, 0x8000000000000000ULL)},
+    // Prec 64 / Prec 32 tie carry-outs
+    {MakeX80(0x3FFF, 0xFFFFFFFFFFFFFC00ULL), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+    {MakeX80(0x3FFF, 0xFFFFFF8000000000ULL), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+    // Subnormals, unnormals, zeros, Inf, NaN
+    {MakeX80(0x0000, 0), MakeX80(0x8000, 0)},
+    {MakeX80(0x0000, 1), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+    {MakeX80(0x3FFF, 0x4000000000000000ULL), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+    {MakeX80(0x7FFF, 0x8000000000000000ULL), MakeX80(0xFFFF, 0x8000000000000000ULL)},
+    {MakeX80(0x7FFF, 0x8000000000000001ULL), MakeX80(0x3FFF, 0x8000000000000000ULL)},
+  };
+
+  // Add alignment distance sweep dist = 0, 1, 2, 31, 32, 62, 63, 64, 65, 66, 125, 126, 127, 128, 200
+  constexpr uint16_t Dists[] = {0, 1, 2, 31, 32, 62, 63, 64, 65, 66, 125, 126, 127, 128, 200};
+  constexpr uint64_t EdgeSigs[] = {0x8000000000000000ULL, 0x8000000000000001ULL, 0xFFFFFFFFFFFFFFFEULL, 0xFFFFFFFFFFFFFFFFULL};
+  for (uint16_t Dist : Dists) {
+    for (uint64_t SA : EdgeSigs) {
+      for (uint64_t SB : EdgeSigs) {
+        EdgePairs.emplace_back(MakeX80(0x4100, SA), MakeX80(static_cast<uint16_t>(0x4100 - Dist), SB));
+        EdgePairs.emplace_back(MakeX80(0x4100, SA), MakeX80(static_cast<uint16_t>(0x8000U | (0x4100 - Dist)), SB));
+      }
+    }
+  }
+
+  for (uint_fast8_t RM : AllRoundModes) {
+    for (uint_fast8_t Prec : AllPrecs) {
+      for (const auto& [A, B] : EdgePairs) {
+        CheckAllFour(A, B, RM, Prec);
+      }
+    }
+  }
+
+  // 2. Deterministic PRNG stress over normal & mixed operands across rounding modes and precisions
+  uint64_t Rng = 0xDEADBEEF42424242ULL;
+  for (uint_fast8_t RM : AllRoundModes) {
+    for (uint_fast8_t Prec : {uint_fast8_t {80}, uint_fast8_t {64}, uint_fast8_t {32}}) {
+      for (int i = 0; i < 400; ++i) {
+        const uint64_t R1 = SplitMix64(Rng);
+        const uint64_t R2 = SplitMix64(Rng);
+        const uint64_t R3 = SplitMix64(Rng);
+        const uint16_t BaseExp = static_cast<uint16_t>(1U + (R3 % 0x7FFDU));
+        const int32_t Delta = static_cast<int32_t>((R3 >> 16) % 140U) - 70;
+        const int32_t ExpBInt = std::clamp<int32_t>(static_cast<int32_t>(BaseExp) + Delta, 1, 0x7FFE);
+        const uint16_t SignA = static_cast<uint16_t>((R3 >> 32) & 0x8000U);
+        const uint16_t SignB = static_cast<uint16_t>((R3 >> 33) & 0x8000U);
+        const X80SoftFloat A = MakeX80(static_cast<uint16_t>(SignA | BaseExp), R1 | (1ULL << 63));
+        const X80SoftFloat B = MakeX80(static_cast<uint16_t>(SignB | static_cast<uint16_t>(ExpBInt)), R2 | (1ULL << 63));
+        CheckAllFour(A, B, RM, Prec);
+      }
+    }
+  }
+}
+
+TEST_CASE("BitSet Round5 Word-Level Operations and Tail Masking", "[Common][BitSet][Round5]") {
+  auto TestWithType = []<typename ElemT>() {
+    constexpr size_t Sizes[] = {0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 130};
+    for (size_t N : Sizes) {
+      fextl::vector<ElemT> BufA(FEXCore::BitSet<ElemT>::WordCount(N) + 1, static_cast<ElemT>(~ElemT {0}));
+      fextl::vector<ElemT> BufB(FEXCore::BitSet<ElemT>::WordCount(N) + 1, static_cast<ElemT>(0));
+      FEXCore::BitSetView<ElemT> ViewA(BufA.data());
+      FEXCore::BitSetView<ElemT> ViewB(BufB.data());
+
+      // MemClear / None / Any / PopCount / FindFirstSet / FindFirstClear
+      ViewA.MemClear(N);
+      // Poison unused tail bits in the last word (if any) to verify tail-bit masking.
+      if (N > 0) {
+        constexpr size_t Bits = sizeof(ElemT) * 8;
+        const size_t Rem = N & (Bits - 1);
+        if (Rem != 0) {
+          BufA[FEXCore::BitSet<ElemT>::WordCount(N) - 1] |= static_cast<ElemT>(~((ElemT {1} << Rem) - ElemT {1}));
+        }
+      }
+      REQUIRE(ViewA.None(N));
+      REQUIRE_FALSE(ViewA.Any(N));
+      REQUIRE(ViewA.PopCount(N) == 0);
+      REQUIRE(ViewA.FindFirstSet(N) == N);
+      REQUIRE(ViewA.FindFirstClear(N) == (N > 0 ? 0 : N));
+
+      size_t VisitedCount = 0;
+      ViewA.ForEachSetBit(N, [&](size_t) { ++VisitedCount; });
+      REQUIRE(VisitedCount == 0);
+
+      // Set pattern via TestAndSet and verify Get / PopCount / FindFirstSet / ForEachSetBit
+      fextl::vector<size_t> Expected;
+      for (size_t i = 0; i < N; i += 3) {
+        REQUIRE_FALSE(ViewA.TestAndSet(i));
+        REQUIRE(ViewA.TestAndSet(i));
+        REQUIRE(ViewA.Get(i));
+        Expected.push_back(i);
+      }
+      REQUIRE(ViewA.PopCount(N) == Expected.size());
+      REQUIRE(ViewA.Any(N) == !Expected.empty());
+      REQUIRE(ViewA.None(N) == Expected.empty());
+
+      fextl::vector<size_t> Visited;
+      ViewA.ForEachSetBit(N, [&](size_t Bit) { Visited.push_back(Bit); });
+      REQUIRE(Visited == Expected);
+
+      // Verify FindFirstSet stepping
+      size_t Cursor = 0;
+      for (size_t ExpBit : Expected) {
+        REQUIRE(ViewA.FindFirstSet(N, Cursor) == ExpBit);
+        Cursor = ExpBit + 1;
+      }
+      REQUIRE(ViewA.FindFirstSet(N, Cursor) == N);
+
+      // BitwiseOr / BitwiseAnd / MemSet / TestAndClear
+      ViewB.MemSet(N);
+      REQUIRE(ViewB.PopCount(N) == N);
+      REQUIRE(ViewB.FindFirstClear(N) == N);
+      if (N > 0) {
+        REQUIRE(ViewB.TestAndClear(N - 1));
+        REQUIRE_FALSE(ViewB.TestAndClear(N - 1));
+        REQUIRE(ViewB.FindFirstClear(N) == N - 1);
+      }
+
+      ViewA.BitwiseAnd(ViewB, N);
+      if (!Expected.empty() && Expected.back() == N - 1) {
+        Expected.pop_back();
+      }
+      REQUIRE(ViewA.PopCount(N) == Expected.size());
+
+      ViewA.BitwiseOr(ViewB, N);
+      REQUIRE(ViewA.PopCount(N) == (N > 0 ? N - 1 : 0));
+    }
+  };
+
+  TestWithType.template operator()<uint8_t>();
+  TestWithType.template operator()<uint16_t>();
+  TestWithType.template operator()<uint32_t>();
+  TestWithType.template operator()<uint64_t>();
+}
+
+TEST_CASE("PhysicalRegister and IntrusiveIRList Round5 Invariants", "[IR][Round5]") {
+  static_assert(std::is_trivially_copyable_v<FEXCore::IR::PhysicalRegister>);
+  static_assert(sizeof(FEXCore::IR::PhysicalRegister) == 1);
+  static_assert(FEXCore::IR::PhysicalRegister::Invalid().IsInvalid());
+  static_assert(FEXCore::IR::PhysicalRegister::Invalid().Raw == 0);
+
+  for (uint8_t Cls = 0; Cls < 8; ++Cls) {
+    for (uint8_t Reg = 0; Reg < 32; ++Reg) {
+      const FEXCore::IR::PhysicalRegister PR(static_cast<FEXCore::IR::RegClass>(Cls), Reg);
+      REQUIRE(PR.Class == Cls);
+      REQUIRE(PR.Reg == Reg);
+      REQUIRE(static_cast<uint8_t>(PR.AsRegClass()) == Cls);
+      REQUIRE(PR.Raw == static_cast<uint8_t>((Cls << 5) | Reg));
+      const FEXCore::IR::PhysicalRegister From = FEXCore::IR::PhysicalRegister::FromRaw(PR.Raw);
+      REQUIRE(From == PR);
+      REQUIRE(PR.IsInvalid() == (Cls == static_cast<uint8_t>(FEXCore::IR::RegClass::Invalid) && Reg == 0));
+    }
+  }
+
+  // DualIntrusiveAllocatorMalloc & IRListView sentinel end() tests
+  FEXCore::IR::DualIntrusiveAllocatorMalloc Alloc(4096);
+  REQUIRE(Alloc.DataSize() == 0);
+  REQUIRE(Alloc.ListSize() == 0);
+  const auto Data0 = Alloc.DataAllocateOffset(64);
+  const auto List0 = Alloc.ListAllocateOffset(32);
+  REQUIRE(Data0 == 0);
+  REQUIRE(List0 == 0);
+  REQUIRE(Alloc.DataSize() == 64);
+  REQUIRE(Alloc.ListSize() == 32);
+  const auto Data1 = Alloc.DataAllocateOffset(128);
+  REQUIRE(Data1 == 64);
+  const void* DataPtr = Alloc.DataAllocate(64);
+  REQUIRE(reinterpret_cast<uintptr_t>(DataPtr) == Alloc.DataBegin() + 192);
+
+  // Empty CopyData must be safe
+  FEXCore::IR::DualIntrusiveAllocatorMalloc EmptyAlloc(256);
+  Alloc.CopyData(EmptyAlloc);
+  REQUIRE(Alloc.DataSize() == 0);
+  REQUIRE(Alloc.ListSize() == 0);
+
+  // IRListView valid header iteration and sentinel end() equality
+  auto* SentinelNode = static_cast<FEXCore::IR::OrderedNode*>(Alloc.ListAllocate(sizeof(FEXCore::IR::OrderedNode)));
+  auto* HeaderNode = static_cast<FEXCore::IR::OrderedNode*>(Alloc.ListAllocate(sizeof(FEXCore::IR::OrderedNode)));
+  auto* HeaderOp = static_cast<FEXCore::IR::IROp_IRHeader*>(Alloc.DataAllocate(sizeof(FEXCore::IR::IROp_IRHeader)));
+  std::memset(SentinelNode, 0, sizeof(*SentinelNode));
+  std::memset(HeaderNode, 0, sizeof(*HeaderNode));
+  std::memset(HeaderOp, 0, sizeof(*HeaderOp));
+  HeaderOp->Header.Op = FEXCore::IR::OP_IRHEADER;
+  HeaderNode->Header.Value.SetOffset(Alloc.DataBegin(), reinterpret_cast<uintptr_t>(HeaderOp));
+  FEXCore::IR::IRListView View(reinterpret_cast<void*>(Alloc.DataBegin()), reinterpret_cast<void*>(Alloc.ListBegin()), Alloc.DataSize(),
+                               Alloc.ListSize());
+  REQUIRE(View.GetBlocks().begin() == View.GetBlocks().end());
+  REQUIRE(View.GetAllCode().begin() == View.GetAllCode().end());
+  auto It = View.begin();
+  REQUIRE(It != View.end());
+  ++It;
+  REQUIRE(It == View.end());
+
+  // CPUBackend::EntryPointList lookup
+  FEXCore::CPU::CPUBackend::EntryPointList Entries;
+  REQUIRE(Entries.at(0x1000) == nullptr);
+  REQUIRE_FALSE(Entries.contains(0x1000));
+  uint8_t DummyA = 1, DummyB = 2, DummyC = 3;
+  Entries.emplace_back(0x1000, &DummyA);
+  Entries.emplace_back(0x2000, &DummyB);
+  Entries.emplace_back(0x3000, &DummyC);
+  REQUIRE(Entries.at(0x1000) == &DummyA);
+  REQUIRE(Entries.at(0x2000) == &DummyB);
+  REQUIRE(Entries.at(0x3000) == &DummyC);
+  REQUIRE(Entries.at(0x4000) == nullptr);
+  REQUIRE(Entries.contains(0x2000));
+  REQUIRE_FALSE(Entries.contains(0x4000));
+}

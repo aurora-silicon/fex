@@ -12,11 +12,27 @@
 #include "../Priv.h"
 
 namespace {
+struct EnvHashSlot {
+  const char* Name;
+  const char* Value;
+  uint32_t NameLen;
+  uint32_t Hash;
+};
+
 char* Env;
 char** EnvArray;
-} // namespace
+EnvHashSlot* EnvHashTable;
+size_t EnvHashMask;
 
-namespace {
+constexpr uint32_t HashEnvNameLower(const char* Name, size_t Len) noexcept {
+  uint32_t H = 2166136261U;
+  for (size_t i = 0; i < Len; ++i) {
+    H ^= FEXCore::WinRuntime::AsciiToLower(static_cast<unsigned char>(Name[i]));
+    H *= 16777619U;
+  }
+  return H;
+}
+
 void InitEnv() {
   RtlAcquirePebLock();
   auto* Peb = NtCurrentTeb()->ProcessEnvironmentBlock;
@@ -53,15 +69,62 @@ void InitEnv() {
     }
   }
 
-  EnvArray = reinterpret_cast<char**>(RtlAllocateHeap(GetProcessHeap(), 0, (EnvCount + 1) * sizeof(char*)));
-  if (EnvArray) {
-    if (Env) {
-      char* It = Env;
-      for (size_t i = 0; i < EnvCount; i++) {
-        EnvArray[i] = It;
-        It += strlen(It) + 1;
-      }
+  // Build an immutable power-of-2 open-addressed hash table so getenv() runs in O(1)
+  // while preserving first-match ASCII case-insensitive LookupEnvValue semantics.
+  size_t TableCap = 16;
+  while (TableCap < EnvCount * 2 && TableCap < (size_t {1} << 20)) {
+    TableCap <<= 1;
+  }
+  if (Env && EnvCount > 0 && TableCap > EnvCount) {
+    EnvHashTable = reinterpret_cast<EnvHashSlot*>(RtlAllocateHeap(GetProcessHeap(), HEAP_ZERO_MEMORY, TableCap * sizeof(EnvHashSlot)));
+    if (EnvHashTable) {
+      EnvHashMask = TableCap - 1;
     }
+  }
+
+  EnvArray = reinterpret_cast<char**>(RtlAllocateHeap(GetProcessHeap(), 0, (EnvCount + 1) * sizeof(char*)));
+  if (Env) {
+    char* It = Env;
+    for (size_t i = 0; i < EnvCount; i++) {
+      if (EnvArray) {
+        EnvArray[i] = It;
+      }
+      const char* Eq = nullptr;
+      char* Cur = It;
+      while (*Cur != '\0') {
+        if (!Eq && *Cur == '=') {
+          Eq = Cur;
+        }
+        ++Cur;
+      }
+      if (EnvHashTable && Eq && Eq != It) {
+        const size_t NameLen = static_cast<size_t>(Eq - It);
+        if (NameLen <= std::numeric_limits<uint32_t>::max()) {
+          const uint32_t Hash = HashEnvNameLower(It, NameLen);
+          size_t Idx = Hash & EnvHashMask;
+          while (true) {
+            EnvHashSlot& Slot = EnvHashTable[Idx];
+            if (!Slot.Name) {
+              Slot = EnvHashSlot {
+                .Name = It,
+                .Value = Eq + 1,
+                .NameLen = static_cast<uint32_t>(NameLen),
+                .Hash = Hash,
+              };
+              break;
+            }
+            if (Slot.Hash == Hash && Slot.NameLen == NameLen && FEXCore::WinRuntime::AsciiIEqualsN(Slot.Name, It, NameLen)) {
+              // First matching entry wins, matching LookupEnvValue.
+              break;
+            }
+            Idx = (Idx + 1) & EnvHashMask;
+          }
+        }
+      }
+      It = Cur + 1;
+    }
+  }
+  if (EnvArray) {
     EnvArray[EnvCount] = nullptr;
   }
 
@@ -76,7 +139,29 @@ DLLEXPORT_FUNC(char***, __p__environ, ()) {
 }
 
 char* getenv(const char* VarName) {
-  return const_cast<char*>(FEXCore::WinRuntime::LookupEnvValue(Env, VarName));
+  if (!VarName || VarName[0] == '\0') {
+    return nullptr;
+  }
+  if (!EnvHashTable) [[unlikely]] {
+    return const_cast<char*>(FEXCore::WinRuntime::LookupEnvValue(Env, VarName));
+  }
+  uint32_t Hash = 2166136261U;
+  size_t Len = 0;
+  for (const char* P = VarName; *P != '\0'; ++P, ++Len) {
+    Hash ^= FEXCore::WinRuntime::AsciiToLower(static_cast<unsigned char>(*P));
+    Hash *= 16777619U;
+  }
+  size_t Idx = Hash & EnvHashMask;
+  while (true) {
+    const EnvHashSlot& Slot = EnvHashTable[Idx];
+    if (!Slot.Name) {
+      return nullptr;
+    }
+    if (Slot.Hash == Hash && Slot.NameLen == Len && FEXCore::WinRuntime::AsciiIEqualsN(Slot.Name, VarName, Len)) {
+      return const_cast<char*>(Slot.Value);
+    }
+    Idx = (Idx + 1) & EnvHashMask;
+  }
 }
 
 int atexit(void (*)(void)) {

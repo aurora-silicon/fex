@@ -3,6 +3,7 @@
 
 #include "IR.h"
 #include <cstdint>
+#include <type_traits>
 
 namespace FEXCore::IR {
 
@@ -15,41 +16,46 @@ union PhysicalRegister {
     uint8_t Class : 3;
   };
 
-  bool operator==(const PhysicalRegister& Other) const {
+  constexpr bool operator==(const PhysicalRegister& Other) const noexcept {
     return Raw == Other.Raw;
   }
 
-  PhysicalRegister(RegClass Class, uint8_t Reg)
-    : Reg(Reg)
-    , Class(uint8_t(Class)) {}
+  constexpr PhysicalRegister(RegClass Class, uint8_t Reg) noexcept
+    : Raw(static_cast<uint8_t>((static_cast<uint8_t>(Class) << 5) | (Reg & 0x1FU))) { }
 
-  PhysicalRegister(OrderedNodeWrapper Arg)
-    : Raw(Arg.GetImmediate()) {}
+  PhysicalRegister(OrderedNodeWrapper Arg) noexcept
+    : Raw(static_cast<uint8_t>(Arg.GetImmediate())) { }
 
-  PhysicalRegister(Ref Node)
-    : Raw(Node->Reg) {}
+  PhysicalRegister(Ref Node) noexcept
+    : Raw(Node->Reg) { }
 
-  static PhysicalRegister FromRaw(uint8_t Raw) {
-    PhysicalRegister Ret(RegClass::Invalid, 0);
-    Ret.Raw = Raw;
-    return Ret;
+  static constexpr PhysicalRegister FromRaw(uint8_t Raw) noexcept {
+    return PhysicalRegister(RawTag {}, Raw);
   }
 
-  RegClass AsRegClass() const {
-    return RegClass {Class};
+  constexpr RegClass AsRegClass() const noexcept {
+    return RegClass {static_cast<uint8_t>(Raw >> 5)};
   }
 
-  static const PhysicalRegister Invalid() {
-    return PhysicalRegister(RegClass::Invalid, 0);
+  static constexpr PhysicalRegister Invalid() noexcept {
+    return PhysicalRegister(RawTag {}, 0);
   }
 
-  bool IsInvalid() const {
+  constexpr bool IsInvalid() const noexcept {
     static_assert(uint8_t(RegClass::Invalid) == 0);
     return Raw == 0;
   }
+
+private:
+  struct RawTag { };
+  constexpr PhysicalRegister(RawTag, uint8_t Raw_) noexcept
+    : Raw(Raw_) { }
 };
 
 static_assert(sizeof(PhysicalRegister) == 1);
+static_assert(std::is_trivially_copyable_v<PhysicalRegister>);
+static_assert(PhysicalRegister::Invalid().IsInvalid());
+static_assert(PhysicalRegister::Invalid().Raw == 0);
 
 // Inside a loop, the last dynamic FPRs can be set aside to hold the upper halves of guest YMM registers. IROp_CodeBlock says how
 // many are for each block. Accesses use FPRFixed registers directly after the static ones (16 in 64-bit mode, 8 in 32-bit mode):

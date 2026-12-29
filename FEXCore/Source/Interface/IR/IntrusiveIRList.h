@@ -24,79 +24,63 @@ namespace FEXCore::IR {
 class DualIntrusiveAllocator {
 public:
   [[nodiscard]]
-  bool DataCheckSize(size_t Size) const {
-    size_t NewOffset = DataCurrentOffset + Size;
-    return NewOffset <= MemorySize;
+  bool DataCheckSize(size_t Size) const noexcept {
+    return Size <= MemorySize - DataCurrentOffset;
   }
 
   [[nodiscard]]
-  bool ListCheckSize(size_t Size) const {
-    size_t NewOffset = ListCurrentOffset + Size;
-    return NewOffset <= MemorySize;
+  bool ListCheckSize(size_t Size) const noexcept {
+    return Size <= MemorySize - ListCurrentOffset;
   }
 
   [[nodiscard]]
   uint32_t DataAllocateOffset(size_t Size) {
-    LOGMAN_THROW_A_FMT(DataCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
-    const size_t Offset = DataCurrentOffset;
-    const size_t NewOffset = Offset + Size;
-    if (NewOffset > DataWritable) [[unlikely]] {
-      GrowDataWritable(NewOffset);
-    }
-    DataCurrentOffset = NewOffset;
-    return static_cast<uint32_t>(Offset);
+    return static_cast<uint32_t>(DataAllocateOffsetRaw(Size));
   }
 
   [[nodiscard]]
   uint32_t ListAllocateOffset(size_t Size) {
-    LOGMAN_THROW_A_FMT(ListCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
-    const size_t Offset = ListCurrentOffset;
-    const size_t NewOffset = Offset + Size;
-    if (NewOffset > ListWritable) [[unlikely]] {
-      GrowListWritable(NewOffset);
-    }
-    ListCurrentOffset = NewOffset;
-    return static_cast<uint32_t>(Offset);
+    return static_cast<uint32_t>(ListAllocateOffsetRaw(Size));
   }
 
   [[nodiscard]]
   void* DataAllocate(size_t Size) {
-    return reinterpret_cast<void*>(Data + DataAllocateOffset(Size));
+    return reinterpret_cast<void*>(Data + DataAllocateOffsetRaw(Size));
   }
 
   [[nodiscard]]
   void* ListAllocate(size_t Size) {
-    return reinterpret_cast<void*>(List + ListAllocateOffset(Size));
+    return reinterpret_cast<void*>(List + ListAllocateOffsetRaw(Size));
   }
 
   [[nodiscard]]
-  size_t DataSize() const {
+  size_t DataSize() const noexcept {
     return DataCurrentOffset;
   }
   [[nodiscard]]
-  size_t DataBackingSize() const {
+  size_t DataBackingSize() const noexcept {
     return MemorySize;
   }
 
   [[nodiscard]]
-  size_t ListSize() const {
+  size_t ListSize() const noexcept {
     return ListCurrentOffset;
   }
   [[nodiscard]]
-  size_t ListBackingSize() const {
+  size_t ListBackingSize() const noexcept {
     return MemorySize;
   }
 
   [[nodiscard]]
-  uintptr_t DataBegin() const {
+  uintptr_t DataBegin() const noexcept {
     return Data;
   }
   [[nodiscard]]
-  uintptr_t ListBegin() const {
+  uintptr_t ListBegin() const noexcept {
     return List;
   }
 
-  void Reset() {
+  void Reset() noexcept {
     DataCurrentOffset = 0;
     ListCurrentOffset = 0;
   }
@@ -110,8 +94,12 @@ public:
     if (ListCurrentOffset > ListWritable) [[unlikely]] {
       GrowListWritable(ListCurrentOffset);
     }
-    memcpy(reinterpret_cast<void*>(Data), reinterpret_cast<void*>(rhs.Data), DataCurrentOffset);
-    memcpy(reinterpret_cast<void*>(List), reinterpret_cast<void*>(rhs.List), ListCurrentOffset);
+    if (DataCurrentOffset != 0) {
+      memcpy(reinterpret_cast<void*>(Data), reinterpret_cast<const void*>(rhs.Data), DataCurrentOffset);
+    }
+    if (ListCurrentOffset != 0) {
+      memcpy(reinterpret_cast<void*>(List), reinterpret_cast<const void*>(rhs.List), ListCurrentOffset);
+    }
   }
 
 protected:
@@ -120,6 +108,30 @@ protected:
 
   // Makes at least the first Size bytes of Data or List writable. Returns how many there are.
   virtual size_t MakeWritable(uintptr_t Memory, size_t Size) = 0;
+
+  [[nodiscard]]
+  size_t DataAllocateOffsetRaw(size_t Size) {
+    LOGMAN_THROW_A_FMT(DataCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
+    const size_t Offset = DataCurrentOffset;
+    const size_t NewOffset = Offset + Size;
+    if (NewOffset > DataWritable) [[unlikely]] {
+      GrowDataWritable(NewOffset);
+    }
+    DataCurrentOffset = NewOffset;
+    return Offset;
+  }
+
+  [[nodiscard]]
+  size_t ListAllocateOffsetRaw(size_t Size) {
+    LOGMAN_THROW_A_FMT(ListCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
+    const size_t Offset = ListCurrentOffset;
+    const size_t NewOffset = Offset + Size;
+    if (NewOffset > ListWritable) [[unlikely]] {
+      GrowListWritable(NewOffset);
+    }
+    ListCurrentOffset = NewOffset;
+    return Offset;
+  }
 
   [[gnu::noinline, gnu::cold]] void GrowDataWritable(size_t NewOffset) {
     DataWritable = MakeWritable(Data, NewOffset);
@@ -190,60 +202,66 @@ class IRListView final {
 public:
   IRListView() = delete;
 
-  IRListView(DualIntrusiveAllocator* Data)
-    : IRListView(reinterpret_cast<void*>(Data->DataBegin()), reinterpret_cast<void*>(Data->ListBegin()), Data->DataSize(), Data->ListSize()) {}
+  IRListView(DualIntrusiveAllocator* Data) noexcept
+    : IRDataInternal(Data->DataBegin())
+    , ListDataInternal(Data->ListBegin())
+    , DataSize(Data->DataSize())
+    , ListSize(Data->ListSize()) { }
 
-  IRListView(IRListView* Old)
-    : IRListView(Old->IRDataInternal, Old->ListDataInternal, Old->DataSize, Old->ListSize) {}
+  IRListView(IRListView* Old) noexcept
+    : IRDataInternal(Old->IRDataInternal)
+    , ListDataInternal(Old->ListDataInternal)
+    , DataSize(Old->DataSize)
+    , ListSize(Old->ListSize) { }
 
-  IRListView(void* IRData_, void* ListData_, size_t DataSize_, size_t ListSize_)
-    : IRDataInternal(IRData_)
-    , ListDataInternal(ListData_)
+  IRListView(void* IRData_, void* ListData_, size_t DataSize_, size_t ListSize_) noexcept
+    : IRDataInternal(reinterpret_cast<uintptr_t>(IRData_))
+    , ListDataInternal(reinterpret_cast<uintptr_t>(ListData_))
     , DataSize(DataSize_)
-    , ListSize(ListSize_) {}
+    , ListSize(ListSize_) { }
 
   [[nodiscard]]
-  size_t GetDataSize() const {
+  size_t GetDataSize() const noexcept {
     return DataSize;
   }
   [[nodiscard]]
-  size_t GetListSize() const {
+  size_t GetListSize() const noexcept {
     return ListSize;
   }
   [[nodiscard]]
-  size_t GetSSACount() const {
+  size_t GetSSACount() const noexcept {
     return ListSize / sizeof(OrderedNode);
   }
 
   [[nodiscard]]
-  NodeID GetID(const Ref Node) const {
-    return Node->Wrapped(GetListData()).ID();
+  NodeID GetID(const Ref Node) const noexcept {
+    return Node->Wrapped(ListDataInternal).ID();
   }
 
   [[nodiscard]]
-  Ref GetHeaderNode() const {
-    return reinterpret_cast<Ref>(GetListData() + sizeof(OrderedNode));
+  Ref GetHeaderNode() const noexcept {
+    return reinterpret_cast<Ref>(ListDataInternal + sizeof(OrderedNode));
   }
 
   [[nodiscard]]
-  IROp_IRHeader* GetHeader() const {
+  IROp_IRHeader* GetHeader() const noexcept {
     return GetOp<IROp_IRHeader>(GetHeaderNode());
   }
 
   [[nodiscard]]
-  bool PostRA() const {
+  bool PostRA() const noexcept {
     return GetHeader()->PostRA;
   }
 
   [[nodiscard]]
-  uint32_t SpillSlots() const {
+  uint32_t SpillSlots() const noexcept {
     return GetHeader()->SpillSlots;
   }
 
   template<typename T>
   [[nodiscard]]
-  T* GetOp(Ref Node) const {
-    auto OpHeader = Node->Op(GetData());
+  T* GetOp(Ref Node) const noexcept {
+    auto OpHeader = Node->Op(IRDataInternal);
     auto Op = OpHeader->template CW<T>();
 
     // If we are casting to something narrower than just the header, check the opcode.
@@ -260,20 +278,20 @@ public:
 
   template<typename T>
   [[nodiscard]]
-  T* GetOp(OrderedNodeWrapper Wrapper) const {
-    auto Node = Wrapper.GetNode(GetListData());
+  T* GetOp(OrderedNodeWrapper Wrapper) const noexcept {
+    auto Node = Wrapper.GetNode(ListDataInternal);
     return GetOp<T>(Node);
   }
 
   [[nodiscard]]
-  Ref GetNode(OrderedNodeWrapper Wrapper) const {
-    return Wrapper.GetNode(GetListData());
+  Ref GetNode(OrderedNodeWrapper Wrapper) const noexcept {
+    return Wrapper.GetNode(ListDataInternal);
   }
 
   ///< Gets an OrderedNode from the IRListView as an OrderedNodeWrapper.
   [[nodiscard]]
-  OrderedNodeWrapper WrapNode(Ref Node) const {
-    return Node->Wrapped(GetListData());
+  OrderedNodeWrapper WrapNode(Ref Node) const noexcept {
+    return Node->Wrapped(ListDataInternal);
   }
 
   [[nodiscard]]
@@ -282,7 +300,7 @@ public:
     const size_t Bytes = static_cast<size_t>(Op->Count) * sizeof(OrderedNodeWrapper);
     LOGMAN_THROW_A_FMT((Offset % alignof(OrderedNodeWrapper)) == 0 && Offset <= DataSize && Bytes <= DataSize - Offset,
                        "SwitchJump target table out of bounds (Offset={}, Count={}, DataSize={})", Offset, Op->Count, DataSize);
-    return {reinterpret_cast<const OrderedNodeWrapper*>(GetData() + Offset), Op->Count};
+    return {reinterpret_cast<const OrderedNodeWrapper*>(IRDataInternal + Offset), Op->Count};
   }
 
 private:
@@ -297,8 +315,8 @@ private:
     using iterator = NodeIterator;
     const IRListView* View;
 
-    BlockRange(const IRListView* parent)
-      : View(parent) {};
+    BlockRange(const IRListView* parent) noexcept
+      : View(parent) { }
 
     [[nodiscard]]
     iterator begin() const noexcept {
@@ -308,7 +326,9 @@ private:
 
     [[nodiscard]]
     iterator end() const noexcept {
-      return iterator(View->GetListData(), View->GetData());
+      // NodeIterator::operator== compares only NodeOffset (0 for sentinel), so avoid
+      // reloading View pointers on every loop termination check.
+      return iterator(0, 0);
     }
   };
 
@@ -317,9 +337,9 @@ private:
     const IRListView* View;
     const Ref BlockNode;
 
-    CodeRange(const IRListView* parent, Ref block)
+    CodeRange(const IRListView* parent, Ref block) noexcept
       : View(parent)
-      , BlockNode(block) { };
+      , BlockNode(block) { }
 
     [[nodiscard]]
     iterator begin() const noexcept {
@@ -329,7 +349,7 @@ private:
 
     [[nodiscard]]
     iterator end() const noexcept {
-      return iterator(View->GetListData(), View->GetData());
+      return iterator(0, 0);
     }
   };
 
@@ -337,8 +357,8 @@ private:
     using iterator = AllNodesIterator; // Diffrent Iterator
     const IRListView* View;
 
-    AllCodeRange(const IRListView* parent)
-      : View(parent) {};
+    AllCodeRange(const IRListView* parent) noexcept
+      : View(parent) { }
 
     [[nodiscard]]
     iterator begin() const noexcept {
@@ -348,7 +368,7 @@ private:
 
     [[nodiscard]]
     iterator end() const noexcept {
-      return iterator(View->GetListData(), View->GetData());
+      return iterator(0, 0);
     }
   };
 
@@ -356,17 +376,17 @@ public:
   using iterator = NodeIterator;
 
   [[nodiscard]]
-  BlockRange GetBlocks() const {
+  BlockRange GetBlocks() const noexcept {
     return BlockRange(this);
   }
 
   [[nodiscard]]
-  CodeRange GetCode(const Ref block) const {
+  CodeRange GetCode(const Ref block) const noexcept {
     return CodeRange(this, block);
   }
 
   [[nodiscard]]
-  AllCodeRange GetAllCode() const {
+  AllCodeRange GetAllCode() const noexcept {
     return AllCodeRange(this);
   }
 
@@ -374,7 +394,7 @@ public:
   iterator begin() const noexcept {
     OrderedNodeWrapper Wrapped;
     Wrapped.NodeOffset = sizeof(OrderedNode);
-    return iterator(GetListData(), GetData(), Wrapped);
+    return iterator(ListDataInternal, IRDataInternal, Wrapped);
   }
 
   /**
@@ -384,9 +404,7 @@ public:
    */
   [[nodiscard]]
   iterator end() const noexcept {
-    OrderedNodeWrapper Wrapped;
-    Wrapped.NodeOffset = 0;
-    return iterator(GetListData(), GetData(), Wrapped);
+    return iterator(0, 0);
   }
 
   /**
@@ -395,36 +413,35 @@ public:
    */
   [[nodiscard]]
   iterator at(OrderedNodeWrapper Wrapped) const noexcept {
-    return iterator(GetListData(), GetData(), Wrapped);
+    return iterator(ListDataInternal, IRDataInternal, Wrapped);
   }
 
   [[nodiscard]]
   iterator at(NodeID ID) const noexcept {
     OrderedNodeWrapper Wrapped;
     Wrapped.NodeOffset = ID.Value * sizeof(OrderedNode);
-    return iterator(GetListData(), GetData(), Wrapped);
+    return iterator(ListDataInternal, IRDataInternal, Wrapped);
   }
 
   [[nodiscard]]
   iterator at(const Ref Node) const noexcept {
-    const auto ListData = GetListData();
-    auto Wrapped = Node->Wrapped(ListData);
-    return iterator(ListData, GetData(), Wrapped);
+    auto Wrapped = Node->Wrapped(ListDataInternal);
+    return iterator(ListDataInternal, IRDataInternal, Wrapped);
   }
 
   [[nodiscard]]
-  uintptr_t GetData() const {
-    return reinterpret_cast<uintptr_t>(IRDataInternal);
+  uintptr_t GetData() const noexcept {
+    return IRDataInternal;
   }
 
   [[nodiscard]]
-  uintptr_t GetListData() const {
-    return reinterpret_cast<uintptr_t>(ListDataInternal);
+  uintptr_t GetListData() const noexcept {
+    return ListDataInternal;
   }
 
 private:
-  void* IRDataInternal;
-  void* ListDataInternal;
+  uintptr_t IRDataInternal;
+  uintptr_t ListDataInternal;
   size_t DataSize;
   size_t ListSize;
 };

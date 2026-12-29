@@ -378,12 +378,12 @@ namespace CPU {
   }
 
   const CodeBuffer* CPUBackend::FindCodeBuffer(uintptr_t Address) const {
-    if (CurrentCodeBuffer && CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
-      return CurrentCodeBuffer.get();
+    if (const auto* Current = CurrentCodeBuffer.get(); Current && CheckCodeBuffer(*Current, Address)) [[likely]] {
+      return Current;
     }
     for (const auto& Buffer : SignalHandlerCodeBuffers) {
-      if (Buffer && CheckCodeBuffer(*Buffer, Address)) {
-        return Buffer.get();
+      if (const auto* Ptr = Buffer.get(); Ptr && CheckCodeBuffer(*Ptr, Address)) {
+        return Ptr;
       }
     }
     return nullptr;
@@ -408,18 +408,19 @@ namespace CPU {
     : Backend {Backend}
     , Futex {&GetTail(Block)->SpinLockFutex} {
     // First the note and then the lock, and the other way round at the end. So there is no moment with a lock that a child can't find.
-    Backend.PatchedAccess.store(Access);
-    Backend.PatchedBlock.store(Block);
+    // PatchedAccess is published by the seq_cst store to PatchedBlock and read only after acquire-exchanging PatchedBlock.
+    Backend.PatchedAccess.store(Access, std::memory_order_relaxed);
+    Backend.PatchedBlock.store(Block, std::memory_order_seq_cst);
     FEXCore::Utils::SpinWaitLock::lock(Futex);
   }
 
   CPUBackend::PatchLock::~PatchLock() {
     FEXCore::Utils::SpinWaitLock::unlock(Futex);
-    Backend.PatchedBlock.store(nullptr);
+    Backend.PatchedBlock.store(nullptr, std::memory_order_release);
   }
 
   void CPUBackend::FreePatchedBlockAfterFork() {
-    const auto Block = PatchedBlock.exchange(nullptr);
+    const auto Block = PatchedBlock.exchange(nullptr, std::memory_order_acquire);
     if (!Block) {
       return;
     }
@@ -428,7 +429,7 @@ namespace CPU {
     FEXCore::Utils::SpinWaitLock::unlock(&GetTail(Block)->SpinLockFutex);
     // Each step of a patch leaves code that is right. But if the thread has replaced the access, it may not have got to this one.
     // Don't clear more: other pages of a block from a code cache may not be loaded yet, and a fault would end the child here.
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(PatchedAccess.load()), sizeof(uint32_t));
+    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(PatchedAccess.load(std::memory_order_relaxed)), sizeof(uint32_t));
   }
 
 } // namespace CPU

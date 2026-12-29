@@ -47,6 +47,7 @@ struct FILE {
 namespace {
 std::mutex FileTableLock;
 std::vector<std::unique_ptr<FILE>> OpenFileTable;
+std::vector<int> FreeFileHandles;
 
 
 int ErrnoReturn(int Value) {
@@ -74,20 +75,26 @@ DWORD OpenFlagToCreation(int OpenFlag) {
   return OPEN_EXISTING;
 }
 
-int AllocateFile(std::unique_ptr<FILE>&& File) {
+FILE* AllocateFile(std::unique_ptr<FILE>&& File) {
   std::scoped_lock Lock {FileTableLock};
-  auto It = std::find(OpenFileTable.begin(), OpenFileTable.end(), nullptr);
-  if (It == OpenFileTable.end()) {
-    It = OpenFileTable.emplace(OpenFileTable.end(), std::move(File));
-  } else {
-    *It = std::move(File);
+  int HandleIdx = -1;
+  if (!FreeFileHandles.empty()) {
+    HandleIdx = FreeFileHandles.back();
+    FreeFileHandles.pop_back();
+    File->FileHandle = HandleIdx;
+    FILE* Ptr = File.get();
+    OpenFileTable[static_cast<size_t>(HandleIdx)] = std::move(File);
+    return Ptr;
   }
-  size_t Idx = std::distance(OpenFileTable.begin(), It);
+  const size_t Idx = OpenFileTable.size();
   if (Idx >= std::numeric_limits<int>::max()) {
     std::terminate();
   }
-  (*It)->FileHandle = static_cast<int>(Idx);
-  return (*It)->FileHandle;
+  HandleIdx = static_cast<int>(Idx);
+  File->FileHandle = HandleIdx;
+  FILE* Ptr = File.get();
+  OpenFileTable.emplace_back(std::move(File));
+  return Ptr;
 }
 
 FILE* GetFile(int FileHandle) {
@@ -99,12 +106,67 @@ FILE* GetFile(int FileHandle) {
 }
 
 bool RemoveFile(int FileHandle) {
-  std::scoped_lock Lock {FileTableLock};
-  if (!FEXCore::WinCRTIO::IsValidFDIndex(FileHandle, OpenFileTable.size()) || !OpenFileTable[FileHandle]) {
-    return false;
+  std::unique_ptr<FILE> Removed;
+  {
+    std::scoped_lock Lock {FileTableLock};
+    if (!FEXCore::WinCRTIO::IsValidFDIndex(FileHandle, OpenFileTable.size()) || !OpenFileTable[FileHandle]) {
+      return false;
+    }
+    Removed = std::move(OpenFileTable[FileHandle]);
+    FreeFileHandles.push_back(FileHandle);
   }
-  OpenFileTable[FileHandle].reset();
+  // CloseHandle runs via ~FILE() after releasing FileTableLock.
   return true;
+}
+
+template<typename Fn>
+auto WithWidePath(const char* Path, Fn&& Callback) {
+  if (Path) {
+    // 7-bit ASCII paths (< 0x80) map identically to UTF-16 under all Windows ANSI code pages,
+    // avoiding a heap-allocated UNICODE_STRING roundtrip on common paths.
+    constexpr size_t StackBufSize = 260;
+    wchar_t StackBuf[StackBufSize];
+    for (size_t i = 0; i < StackBufSize; ++i) {
+      const unsigned char C = static_cast<unsigned char>(Path[i]);
+      if (C >= 0x80U) {
+        break;
+      }
+      StackBuf[i] = static_cast<wchar_t>(C);
+      if (C == 0) {
+        return Callback(StackBuf);
+      }
+    }
+  }
+  UNICODE_STRING PathW {};
+  if (!RtlCreateUnicodeStringFromAsciiz(&PathW, Path)) {
+    return Callback(static_cast<const wchar_t*>(nullptr));
+  }
+  auto Ret = Callback(PathW.Buffer);
+  RtlFreeUnicodeString(&PathW);
+  return Ret;
+}
+
+FILE* OpenWideFile(const wchar_t* Filename, int OpenFlag, int ShareFlag, int PermMode) {
+  DWORD Attrs = 0;
+  if ((OpenFlag & _O_CREAT) && !(PermMode & _S_IWRITE)) {
+    Attrs = FILE_ATTRIBUTE_READONLY;
+  }
+  const auto Access = OpenFlagToAccess(OpenFlag);
+  const ULONG Sharing =
+    FEXCore::WinCRTIO::TranslateShareFlagToWin32(ShareFlag, _SH_DENYRW, _SH_DENYWR, _SH_DENYRD, FILE_SHARE_READ, FILE_SHARE_WRITE);
+
+  HANDLE Handle = CreateFileW(Filename, Access, Sharing, nullptr, OpenFlagToCreation(OpenFlag), Attrs, nullptr);
+  if (Handle != INVALID_HANDLE_VALUE) {
+    return AllocateFile(std::make_unique<FILE>(Handle, -1, (OpenFlag & _O_APPEND) != 0));
+  }
+
+  switch (GetLastError()) {
+  case ERROR_FILE_EXISTS: errno = EEXIST; break;
+  case ERROR_ACCESS_DENIED: errno = EACCES; break;
+  case ERROR_FILE_NOT_FOUND:
+  default: errno = ENOENT; break;
+  }
+  return nullptr;
 }
 
 DWORD OriginToMoveMethod(int Origin) {
@@ -119,36 +181,15 @@ DWORD OriginToMoveMethod(int Origin) {
 
 // io.h File Operatons
 DLLEXPORT_FUNC(int, _wsopen, (const wchar_t* Filename, int OpenFlag, int ShareFlag, ...)) {
-  DWORD Attrs = 0;
+  int PermMode = 0;
   if (OpenFlag & _O_CREAT) {
     va_list VA;
-    int PermMode;
     va_start(VA, ShareFlag);
     PermMode = va_arg(VA, int);
     va_end(VA);
-    if (!(PermMode & _S_IWRITE)) {
-      Attrs = FILE_ATTRIBUTE_READONLY;
-    }
   }
-  auto access = OpenFlagToAccess(OpenFlag);
-  ULONG sharing =
-    FEXCore::WinCRTIO::TranslateShareFlagToWin32(ShareFlag, _SH_DENYRW, _SH_DENYWR, _SH_DENYRD, FILE_SHARE_READ, FILE_SHARE_WRITE);
-
-  HANDLE Handle = CreateFileW(Filename, access, sharing, nullptr, OpenFlagToCreation(OpenFlag), Attrs, nullptr);
-  if (Handle != INVALID_HANDLE_VALUE) {
-    return AllocateFile(std::make_unique<FILE>(Handle, -1, OpenFlag & _O_APPEND));
-  }
-
-  if (GetLastError() == ERROR_FILE_EXISTS) {
-    return ErrnoReturn(EEXIST);
-  }
-  if (GetLastError() == ERROR_FILE_NOT_FOUND) {
-    return ErrnoReturn(ENOENT);
-  }
-  if (GetLastError() == ERROR_ACCESS_DENIED) {
-    return ErrnoReturn(EACCES);
-  }
-  return ErrnoReturn(ENOENT);
+  FILE* File = OpenWideFile(Filename, OpenFlag, ShareFlag, PermMode);
+  return File ? File->FileHandle : -1;
 }
 
 DLLEXPORT_FUNC(int, _wopen, (const wchar_t* Filename, int OpenFlag, ...)) {
@@ -164,23 +205,20 @@ DLLEXPORT_FUNC(int, _wopen, (const wchar_t* Filename, int OpenFlag, ...)) {
 }
 
 DLLEXPORT_FUNC(int, _sopen, (const char* Filename, int OpenFlag, int ShareFlag, ...)) {
-  UNICODE_STRING FilenameW;
-  if (!RtlCreateUnicodeStringFromAsciiz(&FilenameW, Filename)) {
-    return ErrnoReturn(EINVAL);
-  }
-  int ret = 0;
+  int PermMode = 0;
   if (OpenFlag & _O_CREAT) {
     va_list VA;
-    int PermMode;
     va_start(VA, ShareFlag);
     PermMode = va_arg(VA, int);
     va_end(VA);
-    ret = _wsopen(FilenameW.Buffer, OpenFlag, ShareFlag, PermMode);
-  } else {
-    ret = _wsopen(FilenameW.Buffer, OpenFlag, ShareFlag);
   }
-  RtlFreeUnicodeString(&FilenameW);
-  return ret;
+  return WithWidePath(Filename, [&](const wchar_t* FilenameW) -> int {
+    if (!FilenameW) {
+      return ErrnoReturn(EINVAL);
+    }
+    FILE* File = OpenWideFile(FilenameW, OpenFlag, ShareFlag, PermMode);
+    return File ? File->FileHandle : -1;
+  });
 }
 
 DLLEXPORT_FUNC(int, _open, (const char* Filename, int OpenFlag, ...)) {
@@ -303,21 +341,30 @@ DLLEXPORT_FUNC(intptr_t, _get_osfhandle, (int _FileHandle)) {
 }
 
 namespace {
-template<typename TStr, typename TChar, TStr (*StrchrFunc)(TStr, TChar)>
-int ModeToOpenFlag(TStr Mode) {
-  int OpenFlag = 0;
-  if (StrchrFunc(Mode, 'a')) {
-    OpenFlag |= _O_RDWR | _O_CREAT | _O_APPEND;
-  } else if (StrchrFunc(Mode, 'r')) {
-    if (StrchrFunc(Mode, '+')) {
-      OpenFlag |= _O_RDWR;
-    } else {
-      OpenFlag |= _O_RDONLY;
+template<typename TChar>
+int ModeToOpenFlag(const TChar* Mode) {
+  bool HasA = false;
+  bool HasR = false;
+  bool HasPlus = false;
+  bool HasX = false;
+  for (const TChar* P = Mode; *P != 0; ++P) {
+    switch (*P) {
+    case static_cast<TChar>('a'): HasA = true; break;
+    case static_cast<TChar>('r'): HasR = true; break;
+    case static_cast<TChar>('+'): HasPlus = true; break;
+    case static_cast<TChar>('x'): HasX = true; break;
+    default: break;
     }
+  }
+  int OpenFlag = 0;
+  if (HasA) {
+    OpenFlag |= _O_RDWR | _O_CREAT | _O_APPEND;
+  } else if (HasR) {
+    OpenFlag |= HasPlus ? _O_RDWR : _O_RDONLY;
   } else {
     OpenFlag |= _O_RDWR | _O_CREAT | _O_TRUNC;
   }
-  if (StrchrFunc(Mode, 'x')) {
+  if (HasX) {
     OpenFlag |= _O_EXCL;
   }
   return OpenFlag;
@@ -326,21 +373,19 @@ int ModeToOpenFlag(TStr Mode) {
 
 // stdio.h File Operations
 DLLEXPORT_FUNC(FILE*, _wfopen, (const wchar_t* __restrict__ Filename, const wchar_t* __restrict__ Mode)) {
-  int OpenFlag = ModeToOpenFlag<const wchar_t*, wchar_t, &wcschr>(Mode);
-  int Ret = _wopen(Filename, OpenFlag, _S_IWRITE | _S_IREAD);
-  if (Ret == -1) {
-    return nullptr;
-  }
-  return GetFile(Ret);
+  const int OpenFlag = ModeToOpenFlag(Mode);
+  return OpenWideFile(Filename, OpenFlag, _SH_DENYNO, _S_IWRITE | _S_IREAD);
 }
 
 FILE* fopen(const char* __restrict__ Filename, const char* __restrict__ Mode) {
-  int OpenFlag = ModeToOpenFlag<const char*, int, &strchr>(Mode);
-  int Ret = _open(Filename, OpenFlag, _S_IWRITE | _S_IREAD);
-  if (Ret == -1) {
-    return nullptr;
-  }
-  return GetFile(Ret);
+  const int OpenFlag = ModeToOpenFlag(Mode);
+  return WithWidePath(Filename, [&](const wchar_t* FilenameW) -> FILE* {
+    if (!FilenameW) {
+      errno = EINVAL;
+      return nullptr;
+    }
+    return OpenWideFile(FilenameW, OpenFlag, _SH_DENYNO, _S_IWRITE | _S_IREAD);
+  });
 }
 
 FILE* fdopen(int _FileHandle, const char* _Mode) {
@@ -481,34 +526,33 @@ DLLEXPORT_FUNC(int, _fileno, (FILE * _File)) {
 }
 
 int access(const char* Path, int AccessMode) {
-  UNICODE_STRING PathW;
-  if (!RtlCreateUnicodeStringFromAsciiz(&PathW, Path)) {
-    return ErrnoReturn(EINVAL);
-  }
+  return WithWidePath(Path, [&](const wchar_t* PathW) -> int {
+    if (!PathW) {
+      return ErrnoReturn(EINVAL);
+    }
 
-  UNICODE_STRING NTPath;
-  bool Success = RtlDosPathNameToNtPathName_U(PathW.Buffer, &NTPath, nullptr, nullptr);
-  RtlFreeUnicodeString(&PathW);
-  if (!Success) {
-    return ErrnoReturn(EINVAL);
-  }
+    UNICODE_STRING NTPath;
+    if (!RtlDosPathNameToNtPathName_U(PathW, &NTPath, nullptr, nullptr)) {
+      return ErrnoReturn(EINVAL);
+    }
 
-  OBJECT_ATTRIBUTES ObjAttributes;
-  InitializeObjectAttributes(&ObjAttributes, &NTPath, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+    OBJECT_ATTRIBUTES ObjAttributes;
+    InitializeObjectAttributes(&ObjAttributes, &NTPath, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 
-  FILE_BASIC_INFORMATION Info;
-  Success = !NtQueryAttributesFile(&ObjAttributes, &Info);
-  RtlFreeUnicodeString(&NTPath);
+    FILE_BASIC_INFORMATION Info;
+    const bool Success = !NtQueryAttributesFile(&ObjAttributes, &Info);
+    RtlFreeUnicodeString(&NTPath);
 
-  if (!Success) {
-    return ErrnoReturn(ENOENT);
-  }
+    if (!Success) {
+      return ErrnoReturn(ENOENT);
+    }
 
-  if ((AccessMode & W_OK) && (Info.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
-    return ErrnoReturn(EACCES);
-  }
+    if ((AccessMode & W_OK) && (Info.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+      return ErrnoReturn(EACCES);
+    }
 
-  return 0;
+    return 0;
+  });
 }
 
 int rename(const char* _OldFilename, const char* _NewFilename) {
