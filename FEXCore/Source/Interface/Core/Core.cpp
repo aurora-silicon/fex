@@ -2395,11 +2395,13 @@ void ContextImpl::SeverRetiredLinks() {
     const auto Base = reinterpret_cast<uintptr_t>(Buffer->GetBufferBase());
     const auto End = Base + Buffer->AllocatedSpaceUsed();
 
+    fextl::vector<void*> PatchedAddrs;
     uintptr_t MinAddr = UINTPTR_MAX;
     uintptr_t MaxAddr = 0;
     const auto Patched = [&](void* Address) {
       const auto Addr = reinterpret_cast<uintptr_t>(Address);
       if (Addr >= Base && Addr + 4 <= End) {
+        PatchedAddrs.push_back(Address);
         MinAddr = std::min(MinAddr, Addr);
         MaxAddr = std::max(MaxAddr, Addr);
       } else {
@@ -2412,8 +2414,15 @@ void ContextImpl::SeverRetiredLinks() {
 
     // Threads only have to leave this code at some point, and what gets invalidated meanwhile clears the cache for its own links. So
     // nothing has to wait for this.
-    if (MinAddr <= MaxAddr) {
-      ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(MinAddr), (MaxAddr - MinAddr) + 4);
+    if (!PatchedAddrs.empty()) {
+      // Flushing the full [MinAddr, MaxAddr] bounding span across a large CodeBuffer issues millions
+      // of `ic ivau` instructions on DIC=0 CPUs even when only sparse branch links were patched.
+      // Only collapse to a single range flush when patched links are denser than one per 64B line.
+      if (MinAddr <= MaxAddr && (MaxAddr - MinAddr) < PatchedAddrs.size() * 64) {
+        ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(MinAddr), (MaxAddr - MinAddr) + 4);
+      } else {
+        GuestToHostMap::FlushDeferredICache(PatchedAddrs);
+      }
     }
 
     // Freed without holding any lock
