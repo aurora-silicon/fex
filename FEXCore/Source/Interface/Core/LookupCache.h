@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Interface/Context/Context.h"
+#include "Interface/Core/BlockLinkTable.h"
 #include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -220,44 +221,14 @@ struct GuestToHostMap {
     return AcquireReadLock();
   }
 
-  struct BlockLinkTag {
-    uint64_t GuestDestination;
-    FEXCore::Context::ExitFunctionLinkData* HostLink;
-
-    bool operator<(const BlockLinkTag& other) const {
-      if (GuestDestination < other.GuestDestination) {
-        return true;
-      } else if (GuestDestination == other.GuestDestination) {
-        return HostLink < other.HostLink;
-      } else {
-        return false;
-      }
-    }
-  };
-
-  // Use a monotonic buffer resource to allocate both the std::pmr::map and its members.
-  // This allows us to quickly clear the block link map by clearing the monotonic allocator.
-  // If we had allocated the block link map without the MBR, then clearing the map would require slowly
-  // walking each block member and destructing objects.
+  // Use a monotonic buffer resource to allocate both the BlockLinkTable and its members.
+  // This allows us to quickly clear the table by clearing the monotonic allocator.
   //
   // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
   alignas(128) fextl::unique_ptr<fextl::pmr::named_monotonic_page_buffer_resource> BlockLinks_mbr;
-  using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
-  BlockLinksMapType* BlockLinks;
+  BlockLinkTable* BlockLinks;
   std::atomic<bool> HasBlockLinks {false};
-
-  // Calls Work for the next links, Count at most, and returns whether there are more. Last is the last one so far. BlockLinks can change
-  // from one call to the next, so its place is looked up again.
-  bool ForNextLinks(std::optional<BlockLinkTag>& Last, size_t Count, auto&& Work) {
-    std::lock_guard lk(BlockLinksLock);
-    auto It = Last ? BlockLinks->upper_bound(*Last) : BlockLinks->begin();
-    for (; Count && It != BlockLinks->end(); --Count, ++It) {
-      Last = It->first;
-      Work(It->first, It->second);
-    }
-    return It != BlockLinks->end();
-  }
 
   struct BlockEntry {
     uint64_t HostCode;
@@ -493,8 +464,7 @@ struct GuestToHostMap {
   void EraseSMCVariantsForPagesLocked(uint64_t StartPage, uint64_t EndPage, const LookupCacheWriteLockToken&);
   void ClearSMCVariantsLocked(const LookupCacheWriteLockToken&);
   bool TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint64_t MatchedBlockBegin, const LookupCacheWriteLockToken& lk,
-                                           uint64_t& OutHostCode, uint64_t& OutCodePage,
-                                           fextl::vector<void*>* DeferredICacheFlushes = nullptr);
+                                           uint64_t& OutHostCode, uint64_t& OutCodePage, fextl::vector<void*>& DeferredICacheFlushes);
 
   enum class SingleInlineSMCInvalidateResult : uint8_t {
     Invalidated,
@@ -504,7 +474,7 @@ struct GuestToHostMap {
 
   SingleInlineSMCInvalidateResult TryInvalidateSingleInlineSMCLocked(uint64_t EntryRIP, uint64_t FailingRIP, uint64_t HostBlockBegin,
                                                                      const LookupCacheWriteLockToken& lk, uintptr_t& OutLiveFailingHostCode,
-                                                                     fextl::vector<void*>* DeferredICacheFlushes = nullptr);
+                                                                     fextl::vector<void*>& DeferredICacheFlushes);
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
@@ -598,31 +568,21 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
-  void SeverLinksTo(uint64_t Address, fextl::vector<void*>* DeferredICacheFlushes = nullptr) {
+  // The caller has to pass DeferredICacheFlushes to FlushDeferredICache, best without holding a lock.
+  void SeverLinksTo(uint64_t Address, fextl::vector<void*>& DeferredICacheFlushes) {
     if (!HasBlockLinks.load(std::memory_order_acquire)) {
       return;
     }
     std::lock_guard LinksLk(BlockLinksLock);
-    if (!BlockLinks->empty()) {
-      for (auto it = BlockLinks->lower_bound({Address, nullptr});
-           it != BlockLinks->end() && it->first.GuestDestination == Address;
-           it = BlockLinks->erase(it)) {
-        if (DeferredICacheFlushes) {
-          if (void* Patched = it->second(it->first.HostLink, false)) {
-            DeferredICacheFlushes->push_back(Patched);
-          }
-        } else {
-          it->second(it->first.HostLink, true);
-        }
-      }
-      if (BlockLinks->empty()) {
-        HasBlockLinks.store(false, std::memory_order_release);
-      }
+    BlockLinks->Remove(Address, [&](Context::ExitFunctionLinkData* HostLink, Context::BlockDelinkerFunc Delinker) {
+      DeferredICacheFlushes.push_back(Delinker(HostLink));
+    });
+    if (BlockLinks->Empty()) {
+      HasBlockLinks.store(false, std::memory_order_release);
     }
   }
 
-  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&, bool UpdateCarriedStorage = true,
-             fextl::vector<void*>* DeferredICacheFlushes = nullptr) {
+  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&, fextl::vector<void*>& DeferredICacheFlushes, bool UpdateCarriedStorage = true) {
     // Sever any links to this block
     SeverLinksTo(Address, DeferredICacheFlushes);
 
@@ -677,7 +637,7 @@ struct GuestToHostMap {
             Snap->ErasePage(StartPage);
           }
           for (const auto& Entry : it->second) {
-            Erase(Entry, lk, true, &DeferredICacheFlushes);
+            Erase(Entry, lk, DeferredICacheFlushes);
           }
           CodePages.erase(it);
         }
@@ -686,7 +646,7 @@ struct GuestToHostMap {
           if (auto it = RetiredCodePages.find(StartPage); it != RetiredCodePages.end()) {
             HadEntries = true;
             for (const auto& Entry : it->second) {
-              SeverLinksTo(Entry);
+              SeverLinksTo(Entry, DeferredICacheFlushes);
               ReuseBlockList.erase(Entry);
             }
             RetiredCodePages.erase(it);
@@ -702,7 +662,7 @@ struct GuestToHostMap {
             Snap->ErasePage(it->first);
           }
           for (const auto& Entry : it->second) {
-            Erase(Entry, lk, true, &DeferredICacheFlushes);
+            Erase(Entry, lk, DeferredICacheFlushes);
           }
         }
         CodePages.erase(lower, upper);
@@ -714,7 +674,7 @@ struct GuestToHostMap {
           HadEntries |= lower != upper;
           for (auto it = lower; it != upper; it++) {
             for (const auto& Entry : it->second) {
-              SeverLinksTo(Entry);
+              SeverLinksTo(Entry, DeferredICacheFlushes);
               ReuseBlockList.erase(Entry);
             }
           }
@@ -809,9 +769,9 @@ struct GuestToHostMap {
           Invalidated = true;
           for (const auto Entry : LocalEntries) {
             if (IsLive) {
-              Erase(Entry, lk, true, &DeferredICacheFlushes);
+              Erase(Entry, lk, DeferredICacheFlushes);
             } else {
-              SeverLinksTo(Entry, &DeferredICacheFlushes);
+              SeverLinksTo(Entry, DeferredICacheFlushes);
               EntryMap.erase(Entry);
             }
             OutEntries.push_back(Entry);
@@ -928,9 +888,9 @@ struct GuestToHostMap {
         InvalidateTable(ReuseBlockList, ReuseBlocks, RetiredCodePages, false);
       }
       if (ReuseBlocksLinked) {
-        SeverLinksTo(EntryRIP, &DeferredICacheFlushes);
+        SeverLinksTo(EntryRIP, DeferredICacheFlushes);
         if (FailingRIP != EntryRIP) {
-          SeverLinksTo(FailingRIP, &DeferredICacheFlushes);
+          SeverLinksTo(FailingRIP, DeferredICacheFlushes);
         }
       }
     }
@@ -949,7 +909,7 @@ struct GuestToHostMap {
         return;
       }
       for (const auto Entry : Entries) {
-        SeverLinksTo(Entry, &DeferredICacheFlushes);
+        SeverLinksTo(Entry, DeferredICacheFlushes);
       }
     }
     if (!DeferredICacheFlushes.empty()) {
@@ -1214,7 +1174,7 @@ struct GuestToHostMap {
 
     // Becomes LinkedExits once it's complete
     fextl::vector<LinkedExit> Exits;
-    std::optional<BlockLinkTag> LastExit;
+    size_t LinkPosition {};
 
     // How many entries of Blocks, BlockList and the carried blocks FindUsedBlocks has seen
     size_t NumBlocksSeen {}, NumEntriesSeen {}, NumCarriedSeen {}, NumCarriedPageSeen {};
@@ -1750,7 +1710,7 @@ struct GuestToHostMap {
 
   void AddBlockLinkLocked(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
                           const FEXCore::Context::BlockDelinkerFunc& delinker) {
-    BlockLinks->insert({{GuestDestination, HostLink}, delinker});
+    BlockLinks->Add(GuestDestination, HostLink, delinker);
     if (!HasBlockLinks.load(std::memory_order_relaxed)) {
       HasBlockLinks.store(true, std::memory_order_release);
     }
@@ -1793,11 +1753,12 @@ struct GuestToHostMap {
   RetiredTables Retire(const LookupCacheWriteLockToken&);
 
   // Severs the next few links of a retired generation, and returns whether there are more. The caller clears the instruction cache, with
-  // the address that Patched gets for each of them. Requires CodeInvalidationMutex to be held.
-  bool SeverLinks(std::optional<BlockLinkTag>& Last, auto&& Patched) {
+  // the address that Patched gets for each of them. Position starts at 0. Requires CodeInvalidationMutex to be held.
+  bool SeverLinks(size_t& Position, auto&& Patched) {
     constexpr size_t LinksPerStep = 1024;
-    return ForNextLinks(Last, LinksPerStep, [&](const BlockLinkTag& Tag, const FEXCore::Context::BlockDelinkerFunc& Delinker) {
-      if (void* Address = Delinker(Tag.HostLink, false)) {
+    std::lock_guard LinksLk(BlockLinksLock);
+    return BlockLinks->VisitNext(Position, LinksPerStep, [&](uint64_t, Context::ExitFunctionLinkData* HostLink, Context::BlockDelinkerFunc Delinker) {
+      if (void* Address = Delinker(HostLink)) {
         Patched(Address);
       }
     });

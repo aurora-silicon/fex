@@ -90,8 +90,15 @@ struct Process {
     }
     return Target;
   }
+  // Where the parts of an exit are in its block
+  static constexpr uint64_t CallerOffset(size_t Exit) {
+    return 64 + Exit * 16;
+  }
+  static constexpr uint64_t ThunkOffset(size_t Exit) {
+    return 160 + Exit * 40;
+  }
   static ExitFunctionLinkData* RecordOf(uint64_t Host, size_t Exit) {
-    return reinterpret_cast<ExitFunctionLinkData*>(Host + 176 + Exit * 40);
+    return reinterpret_cast<ExitFunctionLinkData*>(Host + ThunkOffset(Exit) + 0x10);
   }
   static constexpr uint64_t EntryOffset = 16;
 
@@ -112,7 +119,8 @@ struct Process {
     return FEXCore::GuardSignalDeferringSection<std::shared_lock>(CTX->GetCodeInvalidationMutex(), Thread);
   }
 
-  Process() {
+  // With FirstTrigger, that is the first link, see AddTrigger.
+  explicit Process(ExitFunctionLinkData* FirstTrigger = nullptr) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -147,14 +155,20 @@ struct Process {
       Map.AddBlockRecord(Hosts[i], BlockSize, Entries, lk);
       Old->MarkBlockStart(Host);
     }
+    if (FirstTrigger) {
+      AddTrigger(FirstTrigger);
+    }
     for (size_t i = 0; i < NumBlocks; ++i) {
       std::lock_guard lk(Map.BlockLinksLock);
       for (size_t Exit = 0; Exit < NumExits; ++Exit) {
         auto* Record = RecordOf(Hosts[i], Exit);
         const auto Target = ExitTarget(i, Exit);
         Record->GuestRIP = Guest(Target);
-        Record->CallerOffset = static_cast<int64_t>(64 + Exit * 16) - static_cast<int64_t>(160 + Exit * 40);
-        Map.AddBlockLinkLocked(Record->GuestRIP, Record, FEXCore::CPU::Arm64JITCore::LinkBlockExit(Record, Hosts[Target] + EntryOffset));
+        Record->CallerOffset = static_cast<int64_t>(CallerOffset(Exit)) - static_cast<int64_t>(ThunkOffset(Exit));
+        // The callsite branches to the jump thunk, and that to the linker.
+        *reinterpret_cast<uint32_t*>(Hosts[i] + CallerOffset(Exit)) = 0x1400'0000 + (ThunkOffset(Exit) - CallerOffset(Exit)) / 4;
+        *reinterpret_cast<uint32_t*>(Hosts[i] + ThunkOffset(Exit)) = 0x1400'0002;
+        REQUIRE(FEXCore::CPU::Arm64JITCore::LinkCarriedExit(Map, Record, nullptr, Hosts[Target] + EntryOffset));
       }
     }
     auto lk = SharedLock();
@@ -205,10 +219,10 @@ struct Process {
   static inline std::function<void()> OnUndo;
 
   // Record belongs to no real exit, and nothing is written there.
-  void AddTrigger(uint64_t Target, ExitFunctionLinkData* Record) {
+  void AddTrigger(ExitFunctionLinkData* Record) {
     auto& Map = *Old->LookupCache;
     std::lock_guard lk(Map.BlockLinksLock);
-    Map.AddBlockLinkLocked(Target, Record, [](ExitFunctionLinkData*, bool) -> void* {
+    Map.AddBlockLinkLocked(0, Record, [](ExitFunctionLinkData*) -> void* {
       if (const auto Work = std::exchange(OnUndo, nullptr)) {
         Work();
       }
@@ -237,7 +251,7 @@ struct Process {
     }
     auto& Map = *New->LookupCache;
     auto& OldMap = *Old->LookupCache;
-    if (Map.CarryPending || !OldMap.BlockLinks->empty() || OldMap.ReuseBlocksLinked || OldMap.LinkedExits) {
+    if (Map.CarryPending || !OldMap.BlockLinks->Empty() || OldMap.ReuseBlocksLinked || OldMap.LinkedExits) {
       return "not done";
     }
 
@@ -268,7 +282,7 @@ struct Process {
         if (Record->GuestRIP != Guest(Target) || (Linked != HostOf(Target) && !(Cut && !Linked))) {
           return "block " + std::to_string(i) + " leads to the wrong code";
         }
-        if (Map.BlockLinks->contains({Guest(Target), const_cast<ExitFunctionLinkData*>(Record)}) != (Linked != 0)) {
+        if (Map.BlockLinks->Contains(Guest(Target), Record) != (Linked != 0)) {
           return "a link of block " + std::to_string(i) + " isn't recorded";
         }
       }
@@ -292,7 +306,7 @@ TEST_CASE("CodeBufferTurnover - threads go on in the old code buffer until the n
   for (const size_t Block : {size_t {0}, Process::NumBlocks - 16}) {
     REQUIRE(Process::IsHot(Block));
     const auto Host = OldMap.FindBlock(Process::Guest(Block), OldMap.AcquireReadLock())->HostCode - Process::EntryOffset;
-    P.AddTrigger(0, reinterpret_cast<ExitFunctionLinkData*>(Host + 128));
+    P.AddTrigger(reinterpret_cast<ExitFunctionLinkData*>(Host + 128));
   }
 
   P.Impl->RequestNextIfNearlyFull(*P.Old);
@@ -405,16 +419,18 @@ TEST_CASE("CodeBufferTurnover - the old code buffer is full when the move is abo
 }
 
 TEST_CASE("CodeBufferTurnover - a thread gets its old blocks back before the move is done with the links") {
-  // Threads ask for them right after the move, when the first links are severed, or all of them, but the mover isn't done yet. These two
-  // are severed first and last.
-  for (const uint64_t Target : {uint64_t {0}, UINT64_MAX}) {
-    CAPTURE(Target);
+  // Threads ask for them right after the move, when the first links are severed, or all of them, but the mover isn't done yet. The links
+  // are severed in the order in which they were added.
+  for (const bool First : {true, false}) {
+    CAPTURE(First);
     // Not hot, so these stay in the old code buffer. Their exits lead to others that aren't severed first.
     constexpr std::array<size_t, 2> Blocks {20004, 20005};
-    Process P;
-    auto& OldMap = *P.Old->LookupCache;
     ExitFunctionLinkData NoExit {};
-    P.AddTrigger(Target, &NoExit);
+    Process P {First ? &NoExit : nullptr};
+    if (!First) {
+      P.AddTrigger(&NoExit);
+    }
+    auto& OldMap = *P.Old->LookupCache;
     P.FillUp();
 
     std::array<uint64_t, 2> OldHosts {}, Hosts {};
@@ -447,7 +463,7 @@ TEST_CASE("CodeBufferTurnover - a thread gets its old blocks back before the mov
       Asker.join();
     }
     CHECK(Unfinished);
-    CHECK(NumLinked == (Target ? 0 : Blocks.size() * Process::NumExits));
+    CHECK(NumLinked == (First ? Blocks.size() * Process::NumExits : 0));
 
     const auto New = P.Impl->GetLatest();
     auto& Map = *New->LookupCache;
@@ -464,7 +480,7 @@ TEST_CASE("CodeBufferTurnover - a thread gets its old blocks back before the mov
         CHECK(Process::LinkedTo(Record) == 0);
       }
     }
-    CHECK(OldMap.BlockLinks->empty());
+    CHECK(OldMap.BlockLinks->Empty());
     CHECK_FALSE(OldMap.ReuseBlocksLinked);
     CHECK_FALSE(OldMap.LinkedExits);
   }
@@ -550,7 +566,7 @@ TEST_CASE("CodeBufferTurnover - a child that was forked while blocks are copied"
   auto& OldMap = *P.Old->LookupCache;
   // In a hot block, in front of its exits, so that the copy of this block starts it
   const auto Host = OldMap.FindBlock(Process::Guest(0), OldMap.AcquireReadLock())->HostCode - Process::EntryOffset;
-  P.AddTrigger(0, reinterpret_cast<ExitFunctionLinkData*>(Host + 128));
+  P.AddTrigger(reinterpret_cast<ExitFunctionLinkData*>(Host + 128));
   P.FillUp();
 
   bool Listed {};

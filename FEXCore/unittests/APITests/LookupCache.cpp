@@ -109,7 +109,7 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
         auto* LinkPtr = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(0x40000 + (static_cast<uint64_t>(l) << 12) + i * 16);
         Map.AddBlockLink(
           0x1000 + i * 16, LinkPtr,
-          [](FEXCore::Context::ExitFunctionLinkData*, bool) -> void* {
+          [](FEXCore::Context::ExitFunctionLinkData*) -> void* {
             DelinkCount.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
           },
@@ -130,14 +130,15 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
   // Erase first half, Retire second half: every recorded link (64 * 2 = 128) must be delinked once.
   {
     auto WLk = Map.AcquireWriteLock();
+    fextl::vector<void*> DeferredFlushes;
     for (uint64_t i = 0; i < 32; ++i) {
-      CHECK(Map.Erase(0x1000 + i * 16, WLk));
+      CHECK(Map.Erase(0x1000 + i * 16, WLk, DeferredFlushes));
     }
     CHECK(DelinkCount.load() == 64);
     // The links stay until the caller severs them.
     (void)Map.Retire(WLk);
-    std::optional<FEXCore::GuestToHostMap::BlockLinkTag> Last;
-    while (Map.SeverLinks(Last, [](void*) { })) { }
+    size_t Position = 0;
+    while (Map.SeverLinks(Position, [](void*) {})) {}
   }
   CHECK(DelinkCount.load() == 128);
 }
@@ -464,7 +465,7 @@ TEST_CASE("LookupCache - single-block invalidation preserves sibling blocks on t
 
   FEXCore::Context::ExitFunctionLinkData LinkDataU1 {.GuestRIP = 0};
   FEXCore::Context::ExitFunctionLinkData LinkDataSib {.GuestRIP = 0};
-  const auto CountDelinker = +[](FEXCore::Context::ExitFunctionLinkData* Data, bool) -> void* {
+  const auto CountDelinker = +[](FEXCore::Context::ExitFunctionLinkData* Data) -> void* {
     ++Data->GuestRIP;
     return nullptr;
   };
@@ -801,8 +802,9 @@ TEST_CASE("LookupCache - InlineSMC blocks skip SurvivorSearch carry and preserve
     Map.AddBlockRecord(InlineBegin, 0x40, InlineEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
 
     // Even when linked from a carried static block, an InlineSMC target must not be eagerly carried.
-    Map.AddBlockLink(InlineRIP, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(StaticBegin + 0x10),
-                     [](FEXCore::Context::ExitFunctionLinkData*, bool) -> void* { return nullptr; }, WLk);
+    Map.AddBlockLink(
+      InlineRIP, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(StaticBegin + 0x10),
+      [](FEXCore::Context::ExitFunctionLinkData*) -> void* { return nullptr; }, WLk);
   }
 
   FEXCore::GuestToHostMap::SurvivorSearch Search {Map, 0x10000};
@@ -874,9 +876,10 @@ TEST_CASE("GuestToHostMap - SMCVariants enforces bounds, InlineSMC/Used==0, sing
   // 2) Reactivating variant i==2 installs with BlockOrigin::InlineSMC and Used == 0 (excluded from SurvivorSearch).
   uint64_t ActivatedHost = 0;
   uint64_t ActivatedPage = 0;
+  fextl::vector<void*> DeferredFlushes;
   {
     auto WLk = Map.AcquireWriteLock();
-    REQUIRE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0200ULL, WLk, ActivatedHost, ActivatedPage));
+    REQUIRE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0200ULL, WLk, ActivatedHost, ActivatedPage, DeferredFlushes));
     CHECK(ActivatedHost == 0x8000'0200ULL);
     CHECK(ActivatedPage == Page1);
     auto ActiveIt = Map.BlockList.find(RIP1);
@@ -898,21 +901,21 @@ TEST_CASE("GuestToHostMap - SMCVariants enforces bounds, InlineSMC/Used==0, sing
   {
     auto WLk = Map.AcquireWriteLock();
     // Clear active RIP1 first via Erase
-    REQUIRE(Map.Erase(RIP1, WLk));
+    REQUIRE(Map.Erase(RIP1, WLk, DeferredFlushes));
     // Install a BlockOrigin::New block at RIP1
     const std::array<uint64_t, 1> Entries {RIP1};
     const std::array<uint64_t, 1> Pages {Page1};
     Map.AddBlockExecutableRange(Entries, Page1, 0x1000, WLk);
     Map.AddBlockMapping(RIP1, Pages, reinterpret_cast<void*>(0x8100'0000ULL), WLk, 0x8100'0000ULL);
     Map.AddBlockRecord(0x8100'0000ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New);
-    CHECK_FALSE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0300ULL, WLk, ActivatedHost, ActivatedPage));
+    CHECK_FALSE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0300ULL, WLk, ActivatedHost, ActivatedPage, DeferredFlushes));
     // Active block must remain intact with zero orphans.
     REQUIRE(Map.BlockList.contains(RIP1));
     CHECK(Map.BlockList.at(RIP1).HostCode == 0x8100'0000ULL);
     REQUIRE(Map.Blocks.contains(0x8100'0000ULL));
 
     // Replace with a multi-entry InlineSMC block spanning Page1 + Page2: must also refuse swap!
-    REQUIRE(Map.Erase(RIP1, WLk));
+    REQUIRE(Map.Erase(RIP1, WLk, DeferredFlushes));
     const std::array<uint64_t, 2> MultiEntries {RIP1, Page2 + 0x10};
     const std::array<uint64_t, 2> MultiPages {Page1, Page2};
     Map.AddBlockExecutableRange(MultiEntries, Page1, 0x1000, WLk);
@@ -921,7 +924,7 @@ TEST_CASE("GuestToHostMap - SMCVariants enforces bounds, InlineSMC/Used==0, sing
     Map.AddBlockMapping(Page2 + 0x10, MultiPages, reinterpret_cast<void*>(0x8200'0020ULL), WLk, 0x8200'0000ULL);
     Map.AddBlockRecord(0x8200'0000ULL, 0x60, MultiEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIP1,
                        fextl::vector<FEXCore::GuestToHostMap::ValidateSpan> {{0, 4, 0x999}});
-    CHECK_FALSE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0300ULL, WLk, ActivatedHost, ActivatedPage));
+    CHECK_FALSE(Map.TryActivateSpecificSMCVariantLocked(RIP1, 0x8000'0300ULL, WLk, ActivatedHost, ActivatedPage, DeferredFlushes));
     CHECK(Map.BlockList.at(RIP1).HostCode == 0x8200'0000ULL);
     CHECK(Map.BlockList.at(Page2 + 0x10).HostCode == 0x8200'0020ULL);
     CHECK(Map.Blocks.contains(0x8200'0000ULL));
@@ -1088,7 +1091,8 @@ TEST_CASE("GuestToHostMap - concurrent SMCVariants swaps, invalidations, and loc
           if (!Map.BlockList.contains(RIP)) {
             uint64_t ActHost = 0;
             uint64_t ActPage = 0;
-            if (!Map.TryActivateSpecificSMCVariantLocked(RIP, Begin, WLk, ActHost, ActPage)) {
+            fextl::vector<void*> DeferredFlushes;
+            if (!Map.TryActivateSpecificSMCVariantLocked(RIP, Begin, WLk, ActHost, ActPage, DeferredFlushes)) {
               const std::array<uint64_t, 1> Entries {RIP};
               const std::array<uint64_t, 1> Pages {Page};
               Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
@@ -1268,7 +1272,7 @@ TEST_CASE("GuestToHostMap - TryInvalidateSingleInlineSMCLocked enforces guards, 
   fextl::vector<void*> DeferredFlushes;
   {
     auto WLk = Map.AcquireWriteLock();
-    const auto Res = Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPFail, BeginA, WLk, LiveFailing, &DeferredFlushes);
+    const auto Res = Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPFail, BeginA, WLk, LiveFailing, DeferredFlushes);
     CHECK(Res == FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
     CHECK(LiveFailing == BeginFail);
     CHECK_FALSE(Map.BlockList.contains(RIPA));
@@ -1282,7 +1286,7 @@ TEST_CASE("GuestToHostMap - TryInvalidateSingleInlineSMCLocked enforces guards, 
     CHECK(Map.DroppedCodePages.contains(Page1 >> 12));
 
     // 2) Repeating for the already-invalidated BeginA returns AlreadyGone (even after a newer replacement is installed).
-    const auto Res2 = Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, BeginA, WLk, LiveFailing, &DeferredFlushes);
+    const auto Res2 = Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, BeginA, WLk, LiveFailing, DeferredFlushes);
     CHECK(Res2 == FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::AlreadyGone);
   }
 
@@ -1290,9 +1294,9 @@ TEST_CASE("GuestToHostMap - TryInvalidateSingleInlineSMCLocked enforces guards, 
   //    so a subsequent InvalidateRange(Page1) still reports HadEntries == true.
   {
     auto WLk = Map.AcquireWriteLock();
-    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPB, RIPB, BeginB, WLk, LiveFailing) ==
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPB, RIPB, BeginB, WLk, LiveFailing, DeferredFlushes) ==
           FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
-    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPFail, RIPFail, BeginFail, WLk, LiveFailing) ==
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPFail, RIPFail, BeginFail, WLk, LiveFailing, DeferredFlushes) ==
           FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
     CHECK_FALSE(Map.CodePages.contains(Page1 >> 12));
     CHECK(Map.DroppedCodePages.contains(Page1 >> 12));
@@ -1309,10 +1313,10 @@ TEST_CASE("GuestToHostMap - TryInvalidateSingleInlineSMCLocked enforces guards, 
     Map.AddBlockExecutableRange(Entries, Page1, 0x1000, WLk);
     Map.AddBlockMapping(RIPA, Pages, reinterpret_cast<void*>(0x9300'0000ULL), WLk, 0x9300'0000ULL);
     Map.AddBlockRecord(0x9300'0000ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New);
-    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, 0x9300'0000ULL, WLk, LiveFailing) ==
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, 0x9300'0000ULL, WLk, LiveFailing, DeferredFlushes) ==
           FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
     CHECK(Map.BlockList.contains(RIPA));
-    Map.Erase(RIPA, WLk);
+    Map.Erase(RIPA, WLk, DeferredFlushes);
     Map.Blocks.erase(0x9300'0000ULL);
 
     // Multi-page InlineSMC block
@@ -1321,16 +1325,16 @@ TEST_CASE("GuestToHostMap - TryInvalidateSingleInlineSMCLocked enforces guards, 
     Map.AddBlockExecutableRange(Entries, Page2, 0x1000, WLk);
     Map.AddBlockMapping(RIPA, MultiPages, reinterpret_cast<void*>(0x9300'0100ULL), WLk, 0x9300'0100ULL);
     Map.AddBlockRecord(0x9300'0100ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIPA);
-    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, 0x9300'0100ULL, WLk, LiveFailing) ==
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, 0x9300'0100ULL, WLk, LiveFailing, DeferredFlushes) ==
           FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
     CHECK(Map.BlockList.contains(RIPA));
-    Map.Erase(RIPA, WLk);
+    Map.Erase(RIPA, WLk, DeferredFlushes);
     Map.Blocks.erase(0x9300'0100ULL);
 
     // Single-page InlineSMC with FailingRIP on a different page
     Map.AddBlockMapping(RIPA, Pages, reinterpret_cast<void*>(0x9300'0200ULL), WLk, 0x9300'0200ULL);
     Map.AddBlockRecord(0x9300'0200ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIPA);
-    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, Page2 + 0x10, 0x9300'0200ULL, WLk, LiveFailing) ==
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, Page2 + 0x10, 0x9300'0200ULL, WLk, LiveFailing, DeferredFlushes) ==
           FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
     CHECK(Map.BlockList.contains(RIPA));
   }
@@ -1387,9 +1391,10 @@ TEST_CASE("LookupCache - mixed single-entry and multi-entry InlineSMC page prese
   // Step 2: Unit A mutates -> T1 drops A via shared path (cleans only T1; B stays in CodePages[P],
   //         so PageP must still be recorded in DroppedCodePages right away).
   uintptr_t LiveFailing = 0;
+  fextl::vector<void*> DeferredFlushes;
   {
     auto WLk = Map.AcquireWriteLock();
-    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, BeginA, WLk, LiveFailing) ==
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, BeginA, WLk, LiveFailing, DeferredFlushes) ==
           FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
     CHECK(Map.CodePages.contains(PageP >> 12));
     CHECK(Map.DroppedCodePages.contains(PageP >> 12));
@@ -1402,7 +1407,7 @@ TEST_CASE("LookupCache - mixed single-entry and multi-entry InlineSMC page prese
   //         InvalidateBlock, emptying CodePages[P] and cleaning only B's entries on T1 & T2.
   {
     auto WLk = Map.AcquireWriteLock();
-    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPB1, RIPB1, BeginB, WLk, LiveFailing) ==
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPB1, RIPB1, BeginB, WLk, LiveFailing, DeferredFlushes) ==
           FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
   }
   fextl::vector<uint64_t> DroppedEntries;

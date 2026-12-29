@@ -289,7 +289,6 @@ TEST_CASE("IndirectBranchPIC - Disassembly emits 1-slot Mono PIC directly before
     REQUIRE(Record != nullptr);
     CHECK(Record->GuestRIP == 0);
     CHECK(Record->MissCountdown == FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
-    CHECK((Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) == 0);
     CHECK(Record->State == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
     CHECK(Record->InlineL1Offset - Record->GateOffset == 20);
     CHECK(Record->BranchOffset - Record->GateOffset == 16);
@@ -320,7 +319,6 @@ TEST_CASE("IndirectBranchPIC - Disassembly emits 1-slot Mono PIC directly before
     REQUIRE(HostEntry != 0);
     auto* Record = FindPicRecordInBlock(HostEntry);
     REQUIRE(Record != nullptr);
-    CHECK((Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) != 0);
     CHECK(Record->State == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
     CHECK(Record->InlineL1Offset - Record->GateOffset == 32);
     CHECK(Record->BranchOffset - Record->GateOffset == 24);
@@ -435,7 +433,7 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
     {
       auto* Shared = Env.Thread->LookupCache->Shared;
       std::lock_guard LinksLk(Shared->BlockLinksLock);
-      CHECK(Shared->BlockLinks->contains({Env.Addr(0x1000), reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Record)}));
+      CHECK(Shared->BlockLinks->Contains(Env.Addr(0x1000), reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Record)));
     }
 
     // Re-running must make zero additional linker calls.
@@ -670,7 +668,7 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
     {
       auto* Shared = Env.Thread->LookupCache->Shared;
       std::lock_guard LinksLk(Shared->BlockLinksLock);
-      CHECK_FALSE(Shared->BlockLinks->contains({Env.Addr(0x1000), reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Record)}));
+      CHECK_FALSE(Shared->BlockLinks->Contains(Env.Addr(0x1000), reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Record)));
     }
 
     // Re-run: PicRelink runs exactly once, compiles updated Target0, relinks PatchBranch, returns 50*7 = 350.

@@ -141,8 +141,7 @@ GuestToHostMap::GuestToHostMap(fextl::shared_ptr<HotSMCMutationTracker> SharedHo
 void GuestToHostMap::CreateBlockLinks() {
   BlockLinks_mbr = fextl::make_unique<fextl::pmr::named_monotonic_page_buffer_resource>("FEXMem_BlockLinks");
   BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(BlockLinks_mbr.get());
-  // Setup our PMR map.
-  BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  BlockLinks = BlockLinks_pma->new_object<BlockLinkTable>();
   HasBlockLinks.store(false, std::memory_order_release);
 }
 
@@ -223,7 +222,7 @@ LookupCache::~LookupCache() {
   ctx->SyscallHandler->UnmarkOvercommitRange(PagePointer, TotalCacheSize);
   FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
 
-  // No need to free BlockLinks map.
+  // No need to free the BlockLinks table.
   // These will get freed when their memory allocators are deallocated.
 }
 
@@ -541,7 +540,7 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   // Allocate a new pointer from the BlockLinks pma again.
   {
     std::lock_guard LinksLk(BlockLinksLock);
-    BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+    BlockLinks = BlockLinks_pma->new_object<BlockLinkTable>();
     HasBlockLinks.store(false, std::memory_order_release);
   }
   // All code is gone, clear the block list
@@ -806,9 +805,9 @@ void GuestToHostMap::ClearSMCVariantsLocked(const LookupCacheWriteLockToken&) {
   ClearSMCVariantBloom();
 }
 
-bool GuestToHostMap::TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint64_t MatchedBlockBegin,
-                                                         const LookupCacheWriteLockToken& lk, uint64_t& OutHostCode,
-                                                         uint64_t& OutCodePage, fextl::vector<void*>* DeferredICacheFlushes) {
+bool GuestToHostMap::TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint64_t MatchedBlockBegin, const LookupCacheWriteLockToken& lk,
+                                                         uint64_t& OutHostCode, uint64_t& OutCodePage,
+                                                         fextl::vector<void*>& DeferredICacheFlushes) {
   auto VarIt = SMCVariants.find(EntryRIP);
   if (VarIt == SMCVariants.end() || VarIt->second.empty()) {
     return false;
@@ -883,7 +882,7 @@ bool GuestToHostMap::TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint
   }
 
   // Never mutate CarriedStorage here: callers hold CodeInvalidationMutex shared, not exclusive.
-  Erase(EntryRIP, lk, false, DeferredICacheFlushes);
+  Erase(EntryRIP, lk, DeferredICacheFlushes, false);
 
   if (!HasOldSamePage) {
     if (OldBlockBegin != 0) {
@@ -927,7 +926,7 @@ bool GuestToHostMap::TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint
 
 GuestToHostMap::SingleInlineSMCInvalidateResult GuestToHostMap::TryInvalidateSingleInlineSMCLocked(
   uint64_t EntryRIP, uint64_t FailingRIP, uint64_t HostBlockBegin, const LookupCacheWriteLockToken& lk, uintptr_t& OutLiveFailingHostCode,
-  fextl::vector<void*>* DeferredICacheFlushes) {
+  fextl::vector<void*>& DeferredICacheFlushes) {
   OutLiveFailingHostCode = 0;
   if (HostBlockBegin == 0 || ReuseBlocksLinked || !ReuseBlockList.empty() || !ReuseBlocks.empty()) {
     return SingleInlineSMCInvalidateResult::NeedsExclusive;
@@ -990,7 +989,7 @@ GuestToHostMap::SingleInlineSMCInvalidateResult GuestToHostMap::TryInvalidateSin
   RecordSMCMutationLocked(MutatedRIP, lk);
 
   Blocks.erase(OldRecIt);
-  Erase(EntryRIP, lk, false, DeferredICacheFlushes);
+  Erase(EntryRIP, lk, DeferredICacheFlushes, false);
 
   const uint64_t PageIdx = OldCodePage >> 12;
   if (auto PageIt = CodePages.find(PageIdx); PageIt != CodePages.end()) {
@@ -1020,7 +1019,7 @@ GuestToHostMap::SingleInlineSMCInvalidateResult GuestToHostMap::TryInvalidateSin
 GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk) {
   {
     std::lock_guard LinksLk(BlockLinksLock);
-    ReuseBlocksLinked = !BlockLinks->empty();
+    ReuseBlocksLinked = !BlockLinks->Empty();
   }
 
   // No block of this generation may be found through L3 anymore. Its blocks can still be copied elsewhere.
@@ -1047,7 +1046,7 @@ GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockT
 
 GuestToHostMap::LinkStorage GuestToHostMap::LinksSevered(const LookupCacheWriteLockToken&) {
   std::lock_guard LinksLk(BlockLinksLock);
-  // The map and all of its nodes live in this memory. Nothing references them anymore, so it can be handed back to the OS right away
+  // The table and all of its links live in this memory. Nothing references them anymore, so it can be handed back to the OS right away
   // instead of waiting for the final owner.
   LinkStorage Storage {std::move(BlockLinks_mbr), std::move(BlockLinks_pma), std::exchange(LinkedExits, std::nullopt)};
   CreateBlockLinks();
@@ -1056,13 +1055,14 @@ GuestToHostMap::LinkStorage GuestToHostMap::LinksSevered(const LookupCacheWriteL
 }
 
 bool GuestToHostMap::SurvivorSearch::ListExits() {
-  if (!LastExit) {
-    std::lock_guard lk(Map.BlockLinksLock);
-    Exits.reserve(Map.BlockLinks->size());
+  std::lock_guard lk(Map.BlockLinksLock);
+  if (LinkPosition == 0) {
+    Exits.reserve(Map.BlockLinks->Size());
   }
-  return Map.ForNextLinks(LastExit, ExitsPerStep, [this](const BlockLinkTag& Tag, const FEXCore::Context::BlockDelinkerFunc& Delinker) {
-    Exits.push_back({reinterpret_cast<uint64_t>(Tag.HostLink), Tag.GuestDestination, Delinker});
-  });
+  return Map.BlockLinks->VisitNext(
+    LinkPosition, ExitsPerStep, [this](uint64_t GuestDestination, Context::ExitFunctionLinkData* HostLink, Context::BlockDelinkerFunc Delinker) {
+      Exits.push_back({reinterpret_cast<uint64_t>(HostLink), GuestDestination, Delinker});
+    });
 }
 
 void GuestToHostMap::SurvivorSearch::Select(uint64_t Begin) {

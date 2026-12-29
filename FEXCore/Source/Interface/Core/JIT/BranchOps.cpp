@@ -549,8 +549,8 @@ DEF_OP(ExitFunction) {
       }
 
       // Only emit `bl` when a valid `l_CallReturn` follows; truncated/Mono calls without a
-      // return block use `b` (matching ExitFunctionLink) so we never push a bogus address
-      // onto the CPU hardware return address stack.
+      // return block use `b` so we never push a bogus address onto the CPU hardware return
+      // address stack. Linking and unlinking the exit keep the opcode, see RedirectBranch.
       EmitLinkedBranch(NewRIP, KnownCallReturn, Op->PatchSiteAddress, Op->PatchSiteSize);
       if (KnownCallReturn) {
         (void)Bind(&l_CallReturn);

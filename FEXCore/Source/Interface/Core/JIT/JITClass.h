@@ -38,12 +38,15 @@ $end_info$
 #include <utility>
 #include <variant>
 
+namespace FEXCore {
+struct GuestToHostMap;
+}
 namespace FEXCore::Core {
 struct InternalThreadState;
 }
 namespace FEXCore::Context {
 struct ExitFunctionLinkData;
-using BlockDelinkerFunc = void* (*)(ExitFunctionLinkData* Record, bool Flush);
+using BlockDelinkerFunc = void* (*)(ExitFunctionLinkData* Record);
 } // namespace FEXCore::Context
 namespace FEXCore::IR {
 class RegisterAllocationPass;
@@ -70,13 +73,13 @@ public:
 
   [[nodiscard]]
   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
-  // Patches the exit of Record, in a copy of its block that hasn't run yet, to branch to HostCode, as linking it on its first run
-  // would, and returns its delinker. The caller clears the instruction cache of the patched code and records the link.
-  static FEXCore::Context::BlockDelinkerFunc LinkBlockExit(FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode);
   static bool IsIndirectBranchPicDelinker(FEXCore::Context::BlockDelinkerFunc Delinker);
   static uint64_t GetCarriedExitGuestRIP(FEXCore::Context::ExitFunctionLinkData* Record, FEXCore::Context::BlockDelinkerFunc Delinker);
-  static FEXCore::Context::BlockDelinkerFunc
-  LinkCarriedExit(FEXCore::Context::ExitFunctionLinkData* Record, FEXCore::Context::BlockDelinkerFunc Delinker, uintptr_t HostCode);
+  // Links an exit in the copy of a block to HostCode, the code of its target, after Delinker has undone its link. Returns false if it stays
+  // as it is: a thread that has run the copy already has linked it, or it's an indirect branch that isn't bound to a target or can't reach
+  // HostCode. Requires BlockLinksLock to be held.
+  static bool LinkCarriedExit(GuestToHostMap& Map, FEXCore::Context::ExitFunctionLinkData* Record,
+                              FEXCore::Context::BlockDelinkerFunc Delinker, uintptr_t HostCode);
 
   void ClearCache() override;
 

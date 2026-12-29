@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <optional>
 #include <thread>
 #include <vector>
 
@@ -17,7 +16,7 @@ using FEXCore::GuestToHostMap;
 using FEXCore::Context::ExitFunctionLinkData;
 
 namespace {
-void* Delinker(ExitFunctionLinkData*, bool) {
+void* Delinker(ExitFunctionLinkData*) {
   return nullptr;
 }
 
@@ -65,11 +64,11 @@ struct CarryEnv {
   // Severs all links of a retired generation and returns how many there were
   size_t SeverLinks() {
     size_t Count = 0;
-    std::optional<GuestToHostMap::BlockLinkTag> Last;
-    while (Map.SeverLinks(Last, [](void*) { })) { }
+    size_t Position = 0;
+    while (Map.SeverLinks(Position, [](void*) {})) {}
     {
       std::lock_guard lk(Map.BlockLinksLock);
-      Count = Map.BlockLinks->size();
+      Count = Map.BlockLinks->Size();
     }
     (void)Map.LinksSevered(Map.AcquireWriteLock());
     return Count;
@@ -450,7 +449,7 @@ TEST_CASE("CodeBufferCarry - a retired generation can be reused once its links a
   {
     std::lock_guard lk(Env.Map.BlockLinksLock);
     Env.Map.AddBlockLinkLocked(CarryEnv::Guest(0), reinterpret_cast<ExitFunctionLinkData*>(Env.Host(1) + 32),
-                               [](ExitFunctionLinkData* Record, bool) -> void* {
+                               [](ExitFunctionLinkData* Record) -> void* {
                                  Severed.push_back(reinterpret_cast<uint64_t>(Record));
                                  return Record;
                                });
@@ -462,15 +461,15 @@ TEST_CASE("CodeBufferCarry - a retired generation can be reused once its links a
   // A copy of block 1 would still branch to block 0 in the retired generation, and nothing has listed which links to undo.
   CHECK(!Env.Map.TakeReusableBlock(CarryEnv::Guest(1), Env.Map.AcquireWriteLock()));
 
-  std::optional<GuestToHostMap::BlockLinkTag> Last;
-  CHECK_FALSE(Env.Map.SeverLinks(Last, [&](void* Address) { CHECK(reinterpret_cast<uint64_t>(Address) == Env.Host(1) + 32); }));
+  size_t Position = 0;
+  CHECK_FALSE(Env.Map.SeverLinks(Position, [&](void* Address) { CHECK(reinterpret_cast<uint64_t>(Address) == Env.Host(1) + 32); }));
   REQUIRE(Severed.size() == 1);
   CHECK(Severed[0] == Env.Host(1) + 32);
   CHECK(!Env.Map.TakeReusableBlock(CarryEnv::Guest(1), Env.Map.AcquireWriteLock()));
 
   auto lk = Env.Map.AcquireWriteLock();
   (void)Env.Map.LinksSevered(lk);
-  CHECK(Env.Map.BlockLinks->empty());
+  CHECK(Env.Map.BlockLinks->Empty());
   const auto Block = Env.Map.TakeReusableBlock(CarryEnv::Guest(1), lk);
   REQUIRE(Block);
   CHECK(Block->Begin == Env.Host(1));
@@ -525,8 +524,8 @@ TEST_CASE("CodeBufferCarry - a write to code of a retired generation severs the 
   // The write can come before all of the links are severed. Then no thread may get to the old code through one anymore.
   static uint32_t Severed;
   Severed = 0;
-  const auto Count = [](ExitFunctionLinkData*, bool Flush) -> void* {
-    Severed += Flush;
+  const auto Count = [](ExitFunctionLinkData*) -> void* {
+    ++Severed;
     return nullptr;
   };
   constexpr uint64_t OtherPage = CarryEnv::Page + 0x4000;
@@ -549,7 +548,7 @@ TEST_CASE("CodeBufferCarry - a write to code of a retired generation severs the 
   CHECK(Env.Map.InvalidateRange(OtherPage, 1));
   CHECK(Severed == 2);
   CHECK(Env.SeverLinks() == 1);
-  CHECK(Severed == 2);
+  CHECK(Severed == 3);
   auto lk = Env.Map.AcquireWriteLock();
   CHECK(!Env.Map.TakeReusableBlock(OtherGuest, lk));
   CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
@@ -694,7 +693,7 @@ TEST_CASE("CodeBufferCarry - a write to any page of a carried block severs the l
   {
     // What CarrySurvivingBlocks records for a carried exit to Second, which it linked to the copy
     std::lock_guard lk(Map.BlockLinksLock);
-    Map.AddBlockLinkLocked(Second, reinterpret_cast<ExitFunctionLinkData*>(0x7020), [](ExitFunctionLinkData*, bool) -> void* {
+    Map.AddBlockLinkLocked(Second, reinterpret_cast<ExitFunctionLinkData*>(0x7020), [](ExitFunctionLinkData*) -> void* {
       ++Severed;
       return nullptr;
     });
@@ -728,35 +727,49 @@ TEST_CASE("CodeBufferCarry - a carried block replaces code that counts its entri
   CHECK(Snap->Entries.find(Address)->second.HostCode == 0x5020);
 }
 
-TEST_CASE("CodeBufferCarry - a copied direct exit reaches its local thunk when the target moves out of range") {
+TEST_CASE("CodeBufferCarry - an exit in a copied block is linked once, and again after that is undone") {
   using FEXCore::CPU::Arm64JITCore;
-  for (bool Call : {false, true}) {
-    struct alignas(8) {
-      uint32_t Marker;
-      uint32_t Padding;
-      uint32_t Caller;
-      uint32_t Return;
-      uint32_t Thunk[4];
-      ExitFunctionLinkData Record;
-    } Source {};
-    Source.Record.CallerOffset = -8;
-    if (Call) {
-      ARMEmitter::Emitter Emit(reinterpret_cast<uint8_t*>(&Source.Marker), sizeof(Source.Marker));
-      Emit.adr(FEXCore::CPU::TMP1, 0xC);
+  constexpr uint64_t Target = 0x1000;
+  for (const bool Call : {false, true}) {
+    for (const bool Far : {false, true}) {
+      CAPTURE(Call, Far);
+      struct alignas(8) {
+        uint32_t Caller;
+        uint32_t Padding;
+        uint32_t Thunk[4];
+        ExitFunctionLinkData Record;
+      } Code {};
+      // Not linked: the callsite branches to the jump thunk, and that to the linker.
+      const uint32_t Opcode = Call ? 0x94000000U : 0x14000000U;
+      Code.Caller = Opcode | 2;
+      Code.Thunk[0] = 0x14000002U;
+      Code.Record.GuestRIP = Target;
+      Code.Record.CallerOffset = -8;
+      const auto HostCode = reinterpret_cast<uintptr_t>(&Code.Caller) + (Far ? 128ULL << 20 : 64);
+
+      GuestToHostMap Map;
+      for (int Round = 0; Round < 2; ++Round) {
+        std::lock_guard lk(Map.BlockLinksLock);
+        REQUIRE(Arm64JITCore::LinkCarriedExit(Map, &Code.Record, Delinker, HostCode));
+        const auto CheckLinked = [&] {
+          CHECK(Map.BlockLinks->Size() == 1);
+          CHECK(Map.BlockLinks->Contains(Target, &Code.Record));
+          CHECK(Code.Caller == (Opcode | (Far ? 2 : 16)));
+          CHECK((Code.Thunk[0] != 0x14000002U) == Far);
+          CHECK((static_cast<uint64_t>(Code.Record.HostCode) == HostCode) == Far);
+        };
+        CheckLinked();
+        CHECK_FALSE(Arm64JITCore::LinkCarriedExit(Map, &Code.Record, Delinker, HostCode));
+        CheckLinked();
+
+        Map.BlockLinks->Remove(Target, [&](ExitFunctionLinkData* Record, FEXCore::Context::BlockDelinkerFunc Undo) {
+          CHECK(Record == &Code.Record);
+          CHECK(Undo(Record) == (Far ? &Code.Thunk[0] : &Code.Caller));
+        });
+        CHECK(Map.BlockLinks->Empty());
+        CHECK(Code.Caller == (Opcode | 2));
+        CHECK(Code.Thunk[0] == 0x14000002U);
+      }
     }
-
-    // Start with a direct B/BL to an instruction other than the local thunk.
-    const uint32_t Opcode = Call ? 0x94000000U : 0x14000000U;
-    Arm64JITCore::LinkBlockExit(&Source.Record, reinterpret_cast<uintptr_t>(&Source.Caller) + 64);
-    REQUIRE(Source.Caller == (Opcode | 16));
-
-    auto Copy = Source;
-    const auto FarTarget = reinterpret_cast<uintptr_t>(&Copy.Caller) + (128ULL << 20);
-    auto Undo = Arm64JITCore::LinkBlockExit(&Copy.Record, FarTarget);
-    CHECK(Copy.Caller == (Opcode | 2));
-    CHECK(static_cast<uint64_t>(Copy.Record.HostCode) == FarTarget);
-    CHECK(Undo(&Copy.Record, false) == &Copy.Thunk[0]);
-    CHECK(Copy.Thunk[0] == 0x14000002U);
-    CHECK(Copy.Caller == (Opcode | 2));
   }
 }

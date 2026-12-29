@@ -1920,7 +1920,7 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
   // If it had to compile them again, the loop could end up cut into units that are slower for good, so undo the links in the copy.
   if (!Block->Links.empty()) {
     for (const auto& Exit : Block->Links) {
-      Exit.Delinker(reinterpret_cast<ExitFunctionLinkData*>(Begin + (Exit.Address - Block->Begin)), false);
+      Exit.Delinker(reinterpret_cast<ExitFunctionLinkData*>(Begin + (Exit.Address - Block->Begin)));
     }
     ARMEmitter::Emitter::ClearICache(LoadedCode.BlockBegin, LoadedCode.Size);
   }
@@ -2409,8 +2409,8 @@ void ContextImpl::SeverRetiredLinks() {
         ARMEmitter::Emitter::ClearICache(Address, 4);
       }
     };
-    std::optional<GuestToHostMap::BlockLinkTag> Last;
-    while (RunRetireStep([&] { return Map.SeverLinks(Last, Patched); })) { }
+    size_t Position = 0;
+    while (RunRetireStep([&] { return Map.SeverLinks(Position, Patched); })) {}
 
     // Threads only have to leave this code at some point, and what gets invalidated meanwhile clears the cache for its own links. So
     // nothing has to wait for this.
@@ -2533,7 +2533,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
       auto Record =
         reinterpret_cast<ExitFunctionLinkData*>(NewBegins[Block] + (reinterpret_cast<uint64_t>(OldRecord) - Survivors.Blocks[Block].Begin));
       // Flushed once for the whole step below.
-      Delinker(Record, false);
+      Delinker(Record);
       Copy.Exits.push_back({Record, Delinker});
     }
     ARMEmitter::Emitter::ClearICache(Copy.Begin, Copy.Size);
@@ -2565,14 +2565,9 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
         auto ReadLock = Map.AcquireReadLock();
         std::lock_guard LinksLk(Map.BlockLinksLock);
         for (const auto& [Record, Delinker] : Copy.Exits) {
-          const uint64_t GuestRIP = CPU::Arm64JITCore::GetCarriedExitGuestRIP(Record, Delinker);
-          const auto Entry = Map.FindBlock(GuestRIP, ReadLock);
-          // A thread that has run the copy already can have linked it.
-          if (Entry && !Entry->Counted && !Map.BlockLinks->contains({GuestRIP, Record})) {
-            if (auto NewDelinker = CPU::Arm64JITCore::LinkCarriedExit(Record, Delinker, Entry->HostCode)) {
-              Map.AddBlockLinkLocked(GuestRIP, Record, NewDelinker);
-              AnyLinked = true;
-            }
+          const auto Entry = Map.FindBlock(CPU::Arm64JITCore::GetCarriedExitGuestRIP(Record, Delinker), ReadLock);
+          if (Entry && !Entry->Counted) {
+            AnyLinked |= CPU::Arm64JITCore::LinkCarriedExit(Map, Record, Delinker, Entry->HostCode);
           }
         }
       }
@@ -2736,8 +2731,7 @@ bool ContextImpl::TryInvalidateInlineSMCBlockLocal(FEXCore::Core::InternalThread
   GuestToHostMap::SingleInlineSMCInvalidateResult Result;
   {
     auto WriteLk = Thread->LookupCache->AcquireWriteLock(Thread);
-    Result =
-      Shared->TryInvalidateSingleInlineSMCLocked(EntryRIP, FailingRIP, HostBlockBegin, WriteLk, LiveFailingHostCode, &DeferredICacheFlushes);
+    Result = Shared->TryInvalidateSingleInlineSMCLocked(EntryRIP, FailingRIP, HostBlockBegin, WriteLk, LiveFailingHostCode, DeferredICacheFlushes);
   }
 
   if (!DeferredICacheFlushes.empty()) {
@@ -3022,8 +3016,8 @@ ContextImpl::SMCReuseResult ContextImpl::TryReuseLiveOrVariantSMC(FEXCore::Core:
       ActivatedCodePage = Pages.empty() ? (EntryRIP & FEXCore::Utils::FEX_PAGE_MASK) : Pages.front();
       Activated = true;
     } else {
-      Activated = Shared->TryActivateSpecificSMCVariantLocked(EntryRIP, MatchedBlockBegin, WriteLk, ActivatedHostCode,
-                                                              ActivatedCodePage, &DeferredICacheFlushes);
+      Activated = Shared->TryActivateSpecificSMCVariantLocked(EntryRIP, MatchedBlockBegin, WriteLk, ActivatedHostCode, ActivatedCodePage,
+                                                              DeferredICacheFlushes);
     }
   }
 
@@ -3122,8 +3116,8 @@ uintptr_t ContextImpl::TryActivateSMCVariantForCompile(FEXCore::Core::InternalTh
       const auto Pages = ActiveIt->second.CodePages();
       ExistingPages.assign(Pages.begin(), Pages.end());
     } else {
-      Activated = Shared->TryActivateSpecificSMCVariantLocked(GuestRIP, MatchedBlockBegin, WriteLk, ActivatedHostCode,
-                                                              ActivatedCodePage, &DeferredICacheFlushes);
+      Activated = Shared->TryActivateSpecificSMCVariantLocked(GuestRIP, MatchedBlockBegin, WriteLk, ActivatedHostCode, ActivatedCodePage,
+                                                              DeferredICacheFlushes);
     }
   }
 
