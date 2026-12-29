@@ -1004,158 +1004,120 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
   }
 }
 
-static void* DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, bool Call, bool Flush) {
-  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
-  uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
-  auto BranchOffset = JumpThunkStartAddress / 4 - CallerAddress / 4;
-
-  // Replace the patched callsite with a branch to the jump thunk.
-  uint32_t BranchInst = 0;
-  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
-  if (Call) {
-    BranchEmit.bl(BranchOffset);
-  } else {
-    BranchEmit.b(BranchOffset);
-  }
-
-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
-  if (Flush) {
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
-  }
-  return reinterpret_cast<void*>(CallerAddress);
+// The jump thunk of an exit, and its callsite: the B or BL that leads to the thunk, or to the linked block.
+static uintptr_t JumpThunkOf(const FEXCore::Context::ExitFunctionLinkData* Record) {
+  return reinterpret_cast<uintptr_t>(Record) - 0x10;
+}
+static uintptr_t CallerOf(const FEXCore::Context::ExitFunctionLinkData* Record) {
+  return JumpThunkOf(Record) + Record->CallerOffset;
 }
 
-static void* ResetJumpThunk(FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) {
-  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+static constexpr uint32_t BRANCH_OFFSET_MASK = (1U << 26) - 1;
+
+static uint32_t BranchOffsetTo(uintptr_t Address, uintptr_t Target) {
+  return static_cast<uint32_t>(Target / 4 - Address / 4) & BRANCH_OFFSET_MASK;
+}
+
+// Whether the instruction at Address is a B or BL to Target
+static bool BranchesTo(uintptr_t Address, uintptr_t Target) {
+  constexpr uint32_t LinkBit = 1U << 31;
+  const uint32_t Inst = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(Address)).load(std::memory_order::relaxed);
+  return (Inst & ~LinkBit) == (0x1400'0000 | BranchOffsetTo(Address, Target));
+}
+
+// Has the B or BL at Address branch to Target, and returns Address
+static void* RedirectBranch(uintptr_t Address, uintptr_t Target) {
+  std::atomic_ref<uint32_t> Inst(*reinterpret_cast<uint32_t*>(Address));
+  Inst.store((Inst.load(std::memory_order::relaxed) & ~BRANCH_OFFSET_MASK) | BranchOffsetTo(Address, Target), std::memory_order::relaxed);
+  return reinterpret_cast<void*>(Address);
+}
+
+static void* DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
+  return RedirectBranch(CallerOf(Record), JumpThunkOf(Record));
+}
+
+static void* IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
+  const uintptr_t JumpThunkStartAddress = JumpThunkOf(Record);
   uint32_t BranchInst = 0;
   ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
   // Restore branch +2 instructions to jump to the linker block
   BranchEmit.b(0x2);
 
   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
-  if (Flush) {
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
-  }
 
   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
   return reinterpret_cast<void*>(JumpThunkStartAddress);
 }
 
-static void* IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) {
-  return ResetJumpThunk(Record, Flush);
+// Whether the exit of Record is patched. If so, the BlockLinks of the generation that patched it has the link as well. The reverse doesn't
+// hold: SeverLinks undoes links that stay in the table until LinksSevered drops it, and it does that for another generation, too, if both
+// use the same mapped code cache.
+static bool IsBlockLinked(const FEXCore::Context::ExitFunctionLinkData* Record) {
+  // Without a link, the callsite leads to the jump thunk, and that to the linker. See DirectBlockDelinker and IndirectBlockDelinker.
+  const uintptr_t JumpThunkStartAddress = JumpThunkOf(Record);
+  return !BranchesTo(CallerOf(Record), JumpThunkStartAddress) || !BranchesTo(JumpThunkStartAddress, JumpThunkStartAddress + 2 * 4);
 }
 
-namespace {
-  struct PatchedLink {
-    FEXCore::Context::BlockDelinkerFunc Delinker;
-    // The patched instruction, whose instruction cache line the caller clears
-    void* Address;
-  };
-} // namespace
+// Patches the exit of Record to branch to HostCode, the code of its target, and records the link in Map. Returns the address of the patched
+// instruction, for the caller to clear the instruction cache there, or nullptr if the exit is linked already. Requires BlockLinksLock to
+// be held.
+static void* LinkBlockExit(GuestToHostMap& Map, FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode) {
+  if (IsBlockLinked(Record)) {
+    return nullptr;
+  }
 
-// Patches the exit of Record to branch to HostCode and returns how to undo it.
-static PatchedLink PatchBlockLink(FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode, bool Copied = false) {
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
-  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
-  uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
-  auto BranchOffset = HostCode / 4 - CallerAddress / 4;
-
-  uint32_t ExpectedKnownCallMarkerInst = 0;
-  ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
-  ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
-
-  // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
-  // be generated avoiding any false positives.
-  uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
-  uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
-
-  if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
-    // Directly patch the callsite with the appropriate branch instruction.
-    uint32_t BranchInst = 0;
-    ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
-
-    FEXCore::Context::BlockDelinkerFunc Delinker;
-    if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
-      BranchEmit.bl(BranchOffset);
-      Delinker = [](FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) -> void* {
-        return DirectBlockDelinker(Record, true, Flush);
-      };
-    } else {
-      BranchEmit.b(BranchOffset);
-      Delinker = [](FEXCore::Context::ExitFunctionLinkData* Record, bool Flush) -> void* {
-        return DirectBlockDelinker(Record, false, Flush);
-      };
-    }
-
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
-    return {Delinker, reinterpret_cast<void*>(CallerAddress)};
+  const uintptr_t CallerAddress = CallerOf(Record);
+  if (ARMEmitter::Emitter::IsInt26(HostCode / 4 - CallerAddress / 4)) {
+    // The callsite branches to HostCode directly.
+    void* const Patched = RedirectBranch(CallerAddress, HostCode);
+    Map.AddBlockLinkLocked(Record->GuestRIP, Record, DirectBlockDelinker);
+    return Patched;
   }
 
-  // A copied direct B/BL still has its old displacement. Redirect it to the local thunk
-  // before linking the far target. CarrySurvivingBlocks flushes the whole copy.
-  if (Copied) {
-    DirectBlockDelinker(Record, KnownCallMarkerInst == ExpectedKnownCallMarkerInst, false);
-  }
   std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
   // Make memory write visible to other threads reading the same location
   asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) :);
 #endif
 
+  const uintptr_t JumpThunkStartAddress = JumpThunkOf(Record);
   uint32_t LdrInst = 0;
   ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
   LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
-  return {IndirectBlockDelinker, reinterpret_cast<void*>(JumpThunkStartAddress)};
+  Map.AddBlockLinkLocked(Record->GuestRIP, Record, IndirectBlockDelinker);
+  return reinterpret_cast<void*>(JumpThunkStartAddress);
 }
 
-FEXCore::Context::BlockDelinkerFunc Arm64JITCore::LinkBlockExit(FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode) {
-  // A copy may have been linked indirectly where it was copied from, and a direct link leaves the jump thunk as it is: the thunk must
-  // reach the linker once the direct link is undone.
-  ResetJumpThunk(Record, false);
-  return PatchBlockLink(Record, HostCode, true).Delinker;
+// The B or BL of an indirect branch that leads to the linked block, or to the code that links it
+static uintptr_t PicBranchOf(const FEXCore::Context::IndirectBranchPicData* Record) {
+  return reinterpret_cast<uintptr_t>(Record) + Record->BranchOffset;
+}
+static uintptr_t PicRelinkOf(const FEXCore::Context::IndirectBranchPicData* Record) {
+  return reinterpret_cast<uintptr_t>(Record) + Record->RelinkOffset;
 }
 
-static void* PicDelinker(FEXCore::Context::ExitFunctionLinkData* RawRecord, bool Flush) {
+// IsBlockLinked for an indirect branch
+static bool IsPicLinked(const FEXCore::Context::IndirectBranchPicData* Record) {
+  return !BranchesTo(PicBranchOf(Record), PicRelinkOf(Record));
+}
+
+static void* PicDelinker(FEXCore::Context::ExitFunctionLinkData* RawRecord) {
   auto* Record = reinterpret_cast<FEXCore::Context::IndirectBranchPicData*>(RawRecord);
-  const uintptr_t RecordAddr = reinterpret_cast<uintptr_t>(Record);
-  const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->BranchOffset);
-  const uintptr_t RelinkAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->RelinkOffset);
-  const int64_t BranchDelta = static_cast<int64_t>(RelinkAddr / 4) - static_cast<int64_t>(BranchAddr / 4);
-
-  uint32_t BranchInst = 0;
-  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
-  if (Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) {
-    BranchEmit.bl(BranchDelta);
-  } else {
-    BranchEmit.b(BranchDelta);
-  }
-
-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(BranchAddr)).store(BranchInst, std::memory_order::relaxed);
-  if (Flush) {
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(BranchAddr), 4);
-  }
-  return reinterpret_cast<void*>(BranchAddr);
+  return RedirectBranch(PicBranchOf(Record), PicRelinkOf(Record));
 }
 
-static void* PatchPicBranch(FEXCore::Context::IndirectBranchPicData* Record, uintptr_t HostCode) {
-  const uintptr_t RecordAddr = reinterpret_cast<uintptr_t>(Record);
-  const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->BranchOffset);
-  const int64_t BranchDelta = static_cast<int64_t>(HostCode / 4) - static_cast<int64_t>(BranchAddr / 4);
-  if (!ARMEmitter::Emitter::IsInt26(BranchDelta)) {
+// LinkBlockExit for an indirect branch that isn't linked yet. Returns nullptr if HostCode is out of range.
+static void* LinkPicBranch(GuestToHostMap& Map, FEXCore::Context::IndirectBranchPicData* Record, uint64_t GuestRIP, uintptr_t HostCode) {
+  const uintptr_t BranchAddr = PicBranchOf(Record);
+  if (!ARMEmitter::Emitter::IsInt26(HostCode / 4 - BranchAddr / 4)) {
     return nullptr;
   }
 
-  uint32_t BranchInst = 0;
-  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
-  if (Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) {
-    BranchEmit.bl(BranchDelta);
-  } else {
-    BranchEmit.b(BranchDelta);
-  }
-
-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(BranchAddr)).store(BranchInst, std::memory_order::relaxed);
-  return reinterpret_cast<void*>(BranchAddr);
+  void* const Patched = RedirectBranch(BranchAddr, HostCode);
+  Map.AddBlockLinkLocked(GuestRIP, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Record), PicDelinker);
+  return Patched;
 }
 
 static void* PatchPicGateToNop(FEXCore::Context::IndirectBranchPicData* Record) {
@@ -1196,16 +1158,14 @@ uint64_t Arm64JITCore::GetCarriedExitGuestRIP(FEXCore::Context::ExitFunctionLink
   return Record->GuestRIP;
 }
 
-FEXCore::Context::BlockDelinkerFunc Arm64JITCore::LinkCarriedExit(FEXCore::Context::ExitFunctionLinkData* Record,
-                                                                  FEXCore::Context::BlockDelinkerFunc Delinker, uintptr_t HostCode) {
+bool Arm64JITCore::LinkCarriedExit(GuestToHostMap& Map, FEXCore::Context::ExitFunctionLinkData* Record,
+                                   FEXCore::Context::BlockDelinkerFunc Delinker, uintptr_t HostCode) {
   if (IsIndirectBranchPicDelinker(Delinker)) {
     auto* Pic = reinterpret_cast<FEXCore::Context::IndirectBranchPicData*>(Record);
-    if (std::atomic_ref<uint8_t>(Pic->State).load(std::memory_order::acquire) != FEXCore::Context::IndirectBranchPicData::STATE_BOUND) {
-      return nullptr;
-    }
-    return PatchPicBranch(Pic, HostCode) ? &PicDelinker : nullptr;
+    return std::atomic_ref<uint8_t>(Pic->State).load(std::memory_order::acquire) == FEXCore::Context::IndirectBranchPicData::STATE_BOUND &&
+           !IsPicLinked(Pic) && LinkPicBranch(Map, Pic, Pic->GuestRIP, HostCode);
   }
-  return LinkBlockExit(Record, HostCode);
+  return LinkBlockExit(Map, Record, HostCode);
 }
 
 uint64_t Arm64JITCore::IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, uintptr_t RecordWithFlags, uint64_t GuestRip) {
@@ -1225,9 +1185,8 @@ uint64_t Arm64JITCore::IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, u
     (void)RecordBytes[0];
     (void)RecordBytes[sizeof(FEXCore::Context::IndirectBranchPicData) - 1];
     const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddress) + Record->GateOffset);
-    const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddress) + Record->BranchOffset);
     (void)*reinterpret_cast<const volatile uint32_t*>(GateAddr);
-    (void)*reinterpret_cast<const volatile uint32_t*>(BranchAddr);
+    (void)*reinterpret_cast<const volatile uint32_t*>(PicBranchOf(Record));
   }
 
   auto* CTXImpl = static_cast<Context::ContextImpl*>(Thread->CTX);
@@ -1271,8 +1230,7 @@ uint64_t Arm64JITCore::IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, u
       return;
     }
 
-    auto* RawRecord = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Record);
-    bool NeedsGateNop = false;
+    bool Bound = false;
     void* BranchAddrToFlush = nullptr;
     {
       std::lock_guard LinksLk(SharedMap->BlockLinksLock);
@@ -1282,33 +1240,23 @@ uint64_t Arm64JITCore::IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, u
         return;
       }
 
-      if (CurState == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY) {
-        BranchAddrToFlush = PatchPicBranch(Record, HostCode);
-        if (!BranchAddrToFlush) {
-          OutClearGateAddr = LatchRecordToL1Locked();
-          return;
-        }
+      Bound = CurState == FEXCore::Context::IndirectBranchPicData::STATE_BOUND;
+      if (Bound && (std::atomic_ref<uint64_t>(Record->GuestRIP).load(std::memory_order::acquire) != GuestRip || IsPicLinked(Record))) {
+        return;
+      }
+
+      BranchAddrToFlush = LinkPicBranch(*SharedMap, Record, GuestRip, HostCode);
+      if (!BranchAddrToFlush) {
+        OutClearGateAddr = LatchRecordToL1Locked();
+        return;
+      }
+      if (!Bound) {
         std::atomic_ref<uint64_t>(Record->GuestRIP).store(GuestRip, std::memory_order::release);
-        SharedMap->AddBlockLinkLocked(GuestRip, RawRecord, &PicDelinker);
         StateRef.store(FEXCore::Context::IndirectBranchPicData::STATE_BOUND, std::memory_order::release);
-        NeedsGateNop = true;
-      } else if (CurState == FEXCore::Context::IndirectBranchPicData::STATE_BOUND) {
-        const uint64_t BoundRIP = std::atomic_ref<uint64_t>(Record->GuestRIP).load(std::memory_order::acquire);
-        if (BoundRIP != GuestRip) {
-          return;
-        }
-        if (!SharedMap->BlockLinks->contains({GuestRip, RawRecord})) {
-          BranchAddrToFlush = PatchPicBranch(Record, HostCode);
-          if (!BranchAddrToFlush) {
-            OutClearGateAddr = LatchRecordToL1Locked();
-            return;
-          }
-          SharedMap->AddBlockLinkLocked(GuestRip, RawRecord, &PicDelinker);
-        }
       }
     }
 
-    if (NeedsGateNop) {
+    if (!Bound) {
       ARMEmitter::Emitter::ClearICache(BranchAddrToFlush, 4);
       std::lock_guard LinksLk(SharedMap->BlockLinksLock);
       if (std::atomic_ref<uint8_t>(Record->State).load(std::memory_order::acquire) == FEXCore::Context::IndirectBranchPicData::STATE_BOUND) {
@@ -1541,10 +1489,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
           if (!Entry->Counted && !SharedMap->LinksFrozen.load(std::memory_order_relaxed)) {
             // The blocks of this generation are not being copied yet; links can't be frozen while ReadLk is held.
             std::lock_guard LinksLk(SharedMap->BlockLinksLock);
-            // Patched and recorded under one hold of BlockLinksLock, so that whoever severs links knows of every patched exit.
-            const auto Patch = PatchBlockLink(Record, HostCode);
-            SharedMap->AddBlockLinkLocked(GuestRip, Record, Patch.Delinker);
-            ClearICacheAddr = Patch.Address;
+            ClearICacheAddr = LinkBlockExit(*SharedMap, Record, HostCode);
           }
 
           if (Thread->LookupCache->LookupL1(GuestRip) != HostCode) {
@@ -1629,14 +1574,13 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
       return HostCode;
     }
     std::lock_guard LinksLk(SharedMap->BlockLinksLock);
-    // Patched and recorded under one hold of BlockLinksLock, so that whoever severs links knows of every patched exit.
-    const auto Patch = PatchBlockLink(Record, HostCode);
-    SharedMap->AddBlockLinkLocked(GuestRip, Record, Patch.Delinker);
-    ClearICacheAddr = Patch.Address;
+    ClearICacheAddr = LinkBlockExit(*SharedMap, Record, HostCode);
   }
 
-  // Flush icache outside BlockLinksLock and GuestToHostMap::Lock while still protected by CodeInvalidationMutex shared.
-  ARMEmitter::Emitter::ClearICache(ClearICacheAddr, 4);
+  if (ClearICacheAddr) {
+    // Flush icache outside BlockLinksLock and GuestToHostMap::Lock while still protected by CodeInvalidationMutex shared.
+    ARMEmitter::Emitter::ClearICache(ClearICacheAddr, 4);
+  }
 
   return HostCode;
 }
@@ -2649,7 +2593,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       dc32(static_cast<uint32_t>(static_cast<int32_t>(RelinkOffset)));
       dc32(static_cast<uint32_t>(static_cast<int32_t>(InlineL1Offset)));
       dc32(FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
-      dc8(Stub.IsCall ? FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL : 0);
+      dc8(0);
       dc8(FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
       dc16(0);
     }

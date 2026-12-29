@@ -218,7 +218,9 @@ TEST_CASE("TwoSteps - code that only one thread still has when its count is used
   CHECK(T.CompilesCounted(RIP));
   const auto Old = Cache.FindBlock(T.Thread, RIP);
   // What another thread does that finds the code changed, if it leaves the caches of this one alone
-  Cache.Shared->Erase(RIP, Cache.AcquireWriteLock());
+  fextl::vector<void*> Patched;
+  Cache.Shared->Erase(RIP, Cache.AcquireWriteLock(), Patched);
+  FEXCore::GuestToHostMap::FlushDeferredICache(Patched);
   REQUIRE(Cache.FindBlock(T.Thread, RIP) == Old);
 
   // Each entry would get here once more if this returned the old code.

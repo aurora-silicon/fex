@@ -67,7 +67,6 @@ struct FEX_PACKED ExitFunctionLinkData {
 
 struct FEX_PACKED IndirectBranchPicData {
   static constexpr uint32_t DEFAULT_MEGA_MISS_THRESHOLD = 4;
-  static constexpr uint8_t FLAG_IS_CALL = 1U << 0;
 
   static constexpr uint8_t STATE_EMPTY = 0;
   static constexpr uint8_t STATE_BOUND = 1;
@@ -79,9 +78,9 @@ struct FEX_PACKED IndirectBranchPicData {
   int32_t RelinkOffset;
   int32_t InlineL1Offset;
   uint32_t MissCountdown;
-  uint8_t Flags;
+  uint8_t Reserved0;
   uint8_t State;
-  uint16_t Reserved;
+  uint16_t Reserved1;
 };
 static_assert(sizeof(IndirectBranchPicData) == 32);
 static_assert(offsetof(IndirectBranchPicData, GuestRIP) == 0);
@@ -96,7 +95,9 @@ struct CustomIRResult {
     , Data(Data) {}
 };
 
-using BlockDelinkerFunc = void* (*)(FEXCore::Context::ExitFunctionLinkData* Record, bool Flush);
+// Undoes the link of an exit. Returns the address of the changed instruction, for the caller to clear the instruction cache there, or
+// nullptr if there is nothing to clear.
+using BlockDelinkerFunc = void* (*)(FEXCore::Context::ExitFunctionLinkData* Record);
 constexpr uint32_t TSC_SCALE_MAXIMUM = 1'000'000'000; ///< 1Ghz
 
 constexpr static bool BLOCK_DEBUGGING = false;

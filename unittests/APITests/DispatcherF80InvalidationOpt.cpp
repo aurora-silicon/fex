@@ -1207,16 +1207,13 @@ TEST_CASE("DispatcherF80InvalidationOpt - LookupCache ConfirmedSinglePageAddrs a
   struct DummyLinkData {
     uint32_t Word {};
     size_t* Calls {};
-    bool* SawImmediate {};
   };
   size_t DelinkCalls = 0;
-  bool SawImmediateFlush = false;
-  DummyLinkData Link1 {0, &DelinkCalls, &SawImmediateFlush};
-  DummyLinkData Link2 {0, &DelinkCalls, &SawImmediateFlush};
-  const FEXCore::Context::BlockDelinkerFunc Delinker = [](FEXCore::Context::ExitFunctionLinkData* Data, bool FlushICache) -> void* {
+  DummyLinkData Link1 {0, &DelinkCalls};
+  DummyLinkData Link2 {0, &DelinkCalls};
+  const FEXCore::Context::BlockDelinkerFunc Delinker = [](FEXCore::Context::ExitFunctionLinkData* Data) -> void* {
     auto* D = reinterpret_cast<DummyLinkData*>(Data);
     ++(*D->Calls);
-    *D->SawImmediate |= FlushICache;
     return &D->Word;
   };
   {
@@ -1227,7 +1224,6 @@ TEST_CASE("DispatcherF80InvalidationOpt - LookupCache ConfirmedSinglePageAddrs a
 
   CHECK(Map.InvalidateRange(LinkPage, 4096));
   CHECK(DelinkCalls == 2);
-  CHECK(!SawImmediateFlush);
   // Subsequent InvalidateRange on an empty page with HasBlockLinks == false must be a clean no-op.
   CHECK(!Map.InvalidateRange(LinkPage, 4096));
 }
