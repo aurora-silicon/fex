@@ -1350,10 +1350,7 @@ TEST_CASE("CodeCacheSharedBufDiskCacheOpt - BlockStartBitmap, TouchNext, sorted 
     } Cleanup {TmpDir};
 
     struct __attribute__((packed)) MinimalIndexExtra {
-      XXH128_hash_t GuestHash;
-      uint64_t GuestFootprint;
-      uint32_t GuestSize;
-      uint32_t GuestExtentsCount;
+      FEXCore::DiskCache::IndexExtraBlobHeader Header;
       uint32_t Ext0;
       uint32_t Ext1;
     };
@@ -1376,10 +1373,10 @@ TEST_CASE("CodeCacheSharedBufDiskCacheOpt - BlockStartBitmap, TouchNext, sorted 
       auto MakeIndexExtra = [](uint64_t LookupKey) {
         std::vector<uint8_t> Out(sizeof(MinimalIndexExtra));
         MinimalIndexExtra B {};
-        B.GuestHash = {LookupKey, ~LookupKey};
-        B.GuestFootprint = 16;
-        B.GuestSize = 16;
-        B.GuestExtentsCount = 2;
+        B.Header.GuestHash = {LookupKey, ~LookupKey};
+        B.Header.GuestFootprint = 16;
+        B.Header.GuestSize = 16;
+        B.Header.GuestExtentsCount = 2;
         B.Ext0 = 0;
         B.Ext1 = 16;
         std::memcpy(Out.data(), &B, sizeof(B));
@@ -1414,9 +1411,9 @@ TEST_CASE("CodeCacheSharedBufDiskCacheOpt - BlockStartBitmap, TouchNext, sorted 
       Common.hash = 0xDEAD'BEEF'0000'0005ULL;
       Common.size = sizeof(FEXCore::DiskCache::BlobFixedHeader) + 16;
       MinimalIndexExtra Extra {};
-      Extra.GuestFootprint = 16;
-      Extra.GuestSize = 16;
-      Extra.GuestExtentsCount = 2;
+      Extra.Header.GuestFootprint = 16;
+      Extra.Header.GuestSize = 16;
+      Extra.Header.GuestExtentsCount = 2;
       Extra.Ext0 = 0;
       Extra.Ext1 = 16;
       std::vector<uint8_t> Payload(sizeof(Common) + sizeof(Extra));

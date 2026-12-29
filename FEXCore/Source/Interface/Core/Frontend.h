@@ -334,7 +334,8 @@ public:
     bool HasMemoryWrite {};
     bool UsesRSP {};
     bool NeedsReturnAddrCheck {};
-    bool IsDiskCacheWindowed {};
+    // Whether the function and its tail are in the address range of the block, where IsAddressInCurrentBlock finds writes to them
+    bool IsInBlockRange {};
     bool HasLoopOrNestedCall {};
   };
 
@@ -355,6 +356,16 @@ public:
     std::array<uint64_t, MAX_SWITCH_JUMP_TABLE_CASES> CaseTargets {};
   };
 
+  // Guest bytes from elsewhere that decided what a block was translated to: an inlined function or a jump table.
+  // The index file of the disk cache has these too.
+  struct __attribute__((packed)) FoldedRange final {
+    int64_t Offset; // From the entry point of the block
+    uint32_t Size;
+    uint8_t IsCode;
+
+    bool operator==(const FoldedRange&) const = default;
+  };
+
   struct DecodedBlockInformation final {
     uint64_t TotalInstructionCount;
     bool Is64BitMode {};
@@ -368,6 +379,8 @@ public:
     fextl::vector<FEXCore::X86Tables::DecodedInst> InlinedLeafInstructions;
     fextl::vector<InlinedLeafBlock> InlinedLeafBlocks;
     fextl::robin_map<uint64_t, SwitchJumpTable> SwitchTables;
+    // For the disk cache. A range stays in here if the call or jump that needed it is dropped later: that can only cost a hit.
+    fextl::vector<FoldedRange> FoldedRanges;
     // Devirtualized constant-address indirect CALL/JMP targets resolved from read-only IAT/GOT
     // slots (and on ARM64EC, 1-hop collapsed through unmodified read-only `.hexpthk` FFS stubs).
     fextl::robin_map<uint64_t, uint64_t> DevirtualizedBranches;
@@ -493,6 +506,8 @@ private:
   int32_t CheckRangeExecutableSlow(uint64_t Address, uint64_t Size);
 
   void RecordCodePage(uint64_t Page);
+  void AddFoldedRange(uint64_t Address, uint64_t Size, bool IsCode);
+  bool ExtendBlockRange(uint64_t Address, uint64_t Size);
 
   uint8_t ReadByte();
   uint8_t ReadByteSlow();

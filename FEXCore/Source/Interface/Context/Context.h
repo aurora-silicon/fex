@@ -168,6 +168,15 @@ public:
                                   std::span<const DiskCache::BlobThunkRelocation> ThunkRelocs);
 };
 
+enum class ReadOnlyState {
+  // The guest could write to it, or it isn't mapped.
+  NotReadOnly,
+  // Read-only, but not in the same file mapping as the code that uses it. Its distance to that code can change.
+  OtherImage,
+  // Read-only, and always at the same distance to the code that uses it.
+  SameImage,
+};
+
 class ContextImpl final : public FEXCore::Context::Context, public CPU::SharedCodeBufferManager {
 public:
   // Context base class implementation.
@@ -655,6 +664,11 @@ public:
   }
 
   bool RequiresRelocatableConstants() const;
+
+  // Whether these bytes are read-only data, and whether they are in the same image as the code at CodeAddress. If they are read-only, a
+  // change of their protection drops the blocks that have these pages from now on. For shared executable memory, so does a write through
+  // another mapping of it.
+  ReadOnlyState TrackReadOnlyRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size, uint64_t CodeAddress) const;
 
   GuestToHostMap* GetSingleCodeBufferLookupCache() const {
     return SingleCodeBufferLookupCache.load(std::memory_order_acquire);

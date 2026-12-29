@@ -848,10 +848,10 @@ TEST_CASE("FrontendOpt - repeated tiny leaf calls share decoded slice and execut
   CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 10ULL + 4ULL * (5ULL + 1ULL));
 }
 
-TEST_CASE("FrontendOpt - DiskCache WantsDataMasks allows windowed tiny leaf inline and guards large imm64") {
+TEST_CASE("FrontendOpt - DiskCache WantsDataMasks allows tiny leaf inline and guards large imm64") {
   FrontendOptTestEnv Env(/*ForExecution=*/true, /*EnableDiskCacheMasks=*/true);
 
-  // Windowed tiny leaf at +0x080: add rdi, 13; mov rax, rdi; ret
+  // Tiny leaf at +0x080: add rdi, 13; mov rax, rdi; ret
   Env.WriteBytes(0x080, {
                           0x48,
                           0x83,
@@ -871,7 +871,7 @@ TEST_CASE("FrontendOpt - DiskCache WantsDataMasks allows windowed tiny leaf inli
     const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
     const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000);
     REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
-    CHECK(Decoded->InlinedLeaves.at(CallPC).IsDiskCacheWindowed);
+    CHECK(Decoded->InlinedLeaves.at(CallPC).IsInBlockRange);
     CHECK(!Decoded->HasNonDiskCacheableInline);
     // The BRANCH DataMask for CallPC must have been popped so the inlined rel32 is hashed verbatim.
     REQUIRE(!Decoded->Blocks.empty());
@@ -909,7 +909,7 @@ TEST_CASE("FrontendOpt - DiskCache WantsDataMasks allows windowed tiny leaf inli
     const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
     const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x200);
     REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
-    CHECK(!Decoded->InlinedLeaves.at(CallPC).IsDiskCacheWindowed);
+    CHECK(Decoded->InlinedLeaves.at(CallPC).IsInBlockRange);
     CHECK(Decoded->HasNonDiskCacheableInline);
   }
   Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 0x10;
