@@ -956,8 +956,13 @@ TEST_CASE("CodeBufferMove - heavy and light CSR moves with DeferredCacheCleanup 
       Cache.MoveToGuestToHostMap(New, &Cleanup);
     }
 
-    // 4 dead pages + 1 bloated page 0 set deferred to Cleanup.OldSets.
-    CHECK(Cleanup.OldSets.size() >= ThreadPages - 1);
+    // The old map owns the oversized page and all four dead sets until cleanup runs off-lock.
+    REQUIRE(Cleanup.OldMaps.size() == 1);
+    const auto& Deferred = Cleanup.OldMaps.front();
+    CHECK(Deferred.at(Base >> 12).size() == 220);
+    for (size_t p = 100; p < 100 + ThreadPages - 2; ++p) {
+      CHECK(Deferred.at((Base >> 12) + p).size() == 100);
+    }
     CHECK(Cache.LookupL1(Base + (((0 * 43) & 0xFFU) << 4)) == 0x7000'0000ULL);
     CHECK(Cache.LookupL1(Base + (((1 * 43) & 0xFFU) << 4)) == 0x7000'0040ULL);
     CHECK(Cache.LookupL1(Base + (((50 * 43) & 0xFFU) << 4)) == 0);
@@ -1326,6 +1331,170 @@ TEST_CASE("CodeBufferMove - lock-free L2 hits under held writer lock, 4-way MRU 
       CHECK(Cache.TryFindBlockNoFP(Env.Thread, BasePage + (21ULL << 12) + 0x20) == 0);
       // Slow-path FindBlock still re-populates cleanly after ClearThreadLocalCaches.
       CHECK(Cache.FindBlock(Env.Thread, BasePage + (21ULL << 12) + 0x20) == 0xA000'0000ULL + (21ULL << 6));
+    }
+  }
+}
+
+TEST_CASE("CodeBufferMove - hub-page multi-page CSR move, yield invalidation, and CSR scatter dedup") {
+  SECTION("hub-page multi-page move preserves all pages, expands missing pages, and survives yield invalidation") {
+    MoveEnv Env;
+    auto& Cache = *Env.Thread->LookupCache;
+
+    constexpr uint64_t TextBase = 0x5000'0000ULL;
+    constexpr uint64_t HubPage1 = 0x6000'0000ULL;
+    constexpr uint64_t HubPage2 = 0x6001'0000ULL;
+    constexpr uint64_t ExpandedHub = 0x6002'0000ULL;
+    constexpr size_t NumTextPages = 80; // >= 64 to exercise MultiSeen fast path
+    constexpr size_t EntriesPerPage = 4;
+
+    GuestToHostMap New;
+    fextl::vector<GuestToHostMap::CarriedPageBuildItem> Pending;
+    {
+      auto lk = New.AcquireWriteLock();
+      New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+      for (size_t p = 0; p < NumTextPages; ++p) {
+        const uint64_t TextPage = TextBase + (p << 12);
+        for (size_t e = 0; e < EntriesPerPage; ++e) {
+          const uint64_t Guest = TextPage + 0x20 + e * 0x40;
+          const uint64_t Host = 0x7000'0000ULL + (p << 12) + e * 0x40;
+          fextl::vector<uint64_t> Pages;
+          if (e == 0) {
+            Pages = {TextPage};
+          } else if (e == 1) {
+            Pages = {TextPage, HubPage1};
+          } else if (e == 2) {
+            Pages = {TextPage, HubPage1, HubPage2};
+          } else {
+            Pages = {TextPage, HubPage1, ExpandedHub};
+          }
+          New.AddCarriedBlock({Host, 64, {{Guest, Host}}, std::move(Pages)}, Host, lk, New.CarriedStorage.get(), &Pending);
+        }
+      }
+      // Inject duplicate items to verify BuildPageIndexFromItems CSR scatter deduplication.
+      REQUIRE(Pending.size() > 16);
+      Pending.push_back(Pending[0]);
+      Pending.push_back(Pending[7]);
+      Pending.push_back(Pending[15]);
+      auto Built = GuestToHostMap::CarriedSnapshot::BuildPageIndexFromItems(std::move(Pending));
+      CHECK(Built.PageIndex.at(HubPage1 >> 12).Count == NumTextPages * 3);
+      New.PublishCarriedSnapshot(lk, std::move(Built));
+    }
+
+    // Seed thread with all blocks:
+    // - e == 0,1,2: all pages present (typical carried case)
+    // - e == 3 on p == 0: missing ExpandedHub (cross-page expansion)
+    // - e == 2 on p == 1: missing PrimaryPage TextPage (fallback owner)
+    // - plus 1 dead block per text page (exercises selective in-place erase)
+    {
+      auto lk = Env.SharedLock();
+      Cache.ResizeL1(Env.Thread, FEXCore::LookupCache::MAX_L1_SETS);
+      for (size_t p = 0; p < NumTextPages; ++p) {
+        const uint64_t TextPage = TextBase + (p << 12);
+        for (size_t e = 0; e < EntriesPerPage; ++e) {
+          const uint64_t Guest = TextPage + 0x20 + e * 0x40;
+          const uint64_t OldHost = 0x1000'0000ULL + (p << 12) + e * 0x40;
+          if (e == 0) {
+            Cache.CacheBlockMappingNoLock(Guest, std::array {TextPage}, OldHost, false);
+          } else if (e == 1) {
+            Cache.CacheBlockMappingNoLock(Guest, std::array {TextPage, HubPage1}, OldHost, false);
+          } else if (e == 2) {
+            if (p == 1) {
+              Cache.CacheBlockMappingNoLock(Guest, std::array {HubPage1, HubPage2}, OldHost, false);
+            } else {
+              Cache.CacheBlockMappingNoLock(Guest, std::array {TextPage, HubPage1, HubPage2}, OldHost, false);
+            }
+          } else {
+            if (p == 0) {
+              Cache.CacheBlockMappingNoLock(Guest, std::array {TextPage, HubPage1}, OldHost, false);
+            } else {
+              Cache.CacheBlockMappingNoLock(Guest, std::array {TextPage, HubPage1, ExpandedHub}, OldHost, false);
+            }
+          }
+        }
+        Cache.CacheBlockMappingNoLock(TextPage + 0xF00, std::array {TextPage}, 0x2000'0000ULL + (p << 8), false);
+      }
+      Cache.InvalidateAllCachedCode();
+    }
+
+    // First test: no yield, verify all entries migrated, expanded page tracked, dead entries dropped, and Used marked.
+    FEXCore::LookupCache::DeferredCacheCleanup Cleanup;
+    {
+      auto WriterHold = New.AcquireWriteLock();
+      auto lk = Env.SharedLock();
+      Cache.MoveToGuestToHostMap(New, &Cleanup);
+    }
+
+    for (size_t p = 0; p < NumTextPages; ++p) {
+      const uint64_t TextPage = TextBase + (p << 12);
+      for (size_t e = 0; e < EntriesPerPage; ++e) {
+        const uint64_t Guest = TextPage + 0x20 + e * 0x40;
+        const uint64_t ExpectedHost = 0x7000'0000ULL + (p << 12) + e * 0x40;
+        REQUIRE(Cache.LookupL1(Guest) == ExpectedHost);
+      }
+      REQUIRE(Cache.LookupL1(TextPage + 0xF00) == 0);
+    }
+
+    // Invalidating ExpandedHub must drop p == 0, e == 3 (which expanded onto ExpandedHub).
+    {
+      auto lk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      CHECK(Cache.InvalidateCacheRange(ExpandedHub, 0x1000));
+      CHECK(Cache.LookupL1(TextBase + 0x20 + 3 * 0x40) == 0);
+      // Invalidating p == 1's TextPage must drop p == 1, e == 2 (which was missing PrimaryPage before move).
+      CHECK(Cache.InvalidateCacheRange(TextBase + (1ULL << 12), 0x1000));
+      CHECK(Cache.LookupL1(TextBase + (1ULL << 12) + 0x20 + 2 * 0x40) == 0);
+    }
+
+    // SurvivorSearch carries all 320 blocks forward via CarriedPageEntry::Used.
+    GuestToHostMap::SurvivorSearch Search {New, 16 * 1024 * 1024};
+    Search.Run([](auto&& Step) { return Step(); });
+    CHECK(Search.NumFound() == NumTextPages * EntriesPerPage);
+
+    // Second test: cooperative yield mid-migration with concurrent hub-page InvalidateRange (MutationGen change).
+    {
+      auto lk = Env.SharedLock();
+      for (size_t p = 0; p < NumTextPages; ++p) {
+        const uint64_t TextPage = TextBase + (p << 12);
+        for (size_t e = 0; e < EntriesPerPage; ++e) {
+          const uint64_t Guest = TextPage + 0x20 + e * 0x40;
+          const uint64_t OldHost = 0x1000'0000ULL + (p << 12) + e * 0x40;
+          if (e == 0) {
+            Cache.CacheBlockMappingNoLock(Guest, std::array {TextPage}, OldHost, false);
+          } else {
+            Cache.CacheBlockMappingNoLock(Guest, std::array {TextPage, HubPage1}, OldHost, false);
+          }
+        }
+      }
+      Cache.InvalidateAllCachedCode();
+    }
+
+    size_t YieldCount = 0;
+    {
+      std::shared_lock lk(Env.CTX->GetCodeInvalidationMutex());
+      const bool Completed = Cache.MoveToGuestToHostMapWithYield(
+        New, &Cleanup,
+        [&]() { return YieldCount == 0; },
+        [&]() {
+          ++YieldCount;
+          lk.unlock();
+          {
+            auto Excl = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+            REQUIRE(New.InvalidateRange(HubPage1, 0x1000));
+            Cache.InvalidateCacheRange(HubPage1, 0x1000);
+          }
+          lk.lock();
+          return true;
+        });
+      CHECK(Completed);
+    }
+    CHECK(YieldCount == 1);
+
+    // Single-page entries (e == 0) survive; every multi-page entry referencing invalidated HubPage1 must NOT be in L1.
+    for (size_t p = 0; p < NumTextPages; ++p) {
+      const uint64_t TextPage = TextBase + (p << 12);
+      REQUIRE(Cache.LookupL1(TextPage + 0x20) == 0x7000'0000ULL + (p << 12));
+      for (size_t e = 1; e < EntriesPerPage; ++e) {
+        REQUIRE(Cache.LookupL1(TextPage + 0x20 + e * 0x40) == 0);
+      }
     }
   }
 }
