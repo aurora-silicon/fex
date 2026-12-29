@@ -448,8 +448,101 @@ inline DataWriteInvalidationSubrange NextNonInlineInvalidationSubrange(uint64_t 
     return {Address, std::min(RWXEnd, InlineEnd), true};
   }
 
-  const uint64_t SubEnd = InlineQuery.Size ? std::min(RWXEnd, SaturatingRangeEnd(Address, InlineQuery.Size)) : RWXEnd;
+  const auto SubEnd = InlineQuery.Size ? std::min(RWXEnd, SaturatingRangeEnd(Address, InlineQuery.Size)) : RWXEnd;
   return {Address, SubEnd, false};
+}
+
+// Advances [CurPos, SubEnd) past any leading range already covered by TrappedRWXIntervals,
+// returning the next contiguous untrapped subrange {Start, End} (or {SubEnd, SubEnd} if fully trapped).
+inline Interval NextUntrappedSubrange(uint64_t CurPos, uint64_t SubEnd, const FEXCore::IntervalList<uint64_t>& TrappedRWXIntervals) {
+  while (CurPos < SubEnd) {
+    const auto Query = TrappedRWXIntervals.Query(CurPos);
+    if (!Query.Enclosed) {
+      if (!Query.Size) {
+        return {CurPos, SubEnd};
+      }
+      return {CurPos, std::min(SubEnd, SaturatingRangeEnd(CurPos, Query.Size))};
+    }
+    if (!Query.Size || Query.Size >= SubEnd - CurPos) {
+      return {SubEnd, SubEnd};
+    }
+    CurPos += Query.Size;
+  }
+  return {SubEnd, SubEnd};
+}
+
+// Returns true iff every byte in [Address, Address + Size) that ProtectRWXIntervalsInternal(..., ForWriteLocked=false)
+// would write-trap is already covered by TrappedRWXIntervals (so no NtProtectVirtualMemory call is needed).
+inline bool IsRangeAlreadyTrappedForSMC(
+  uint64_t Address, uint64_t Size, uint64_t HostPageSize, const FEXCore::IntervalList<uint64_t>& RWXIntervals,
+  const FEXCore::IntervalList<uint64_t>& InlineSMCIntervals, const FEXCore::IntervalList<uint64_t>& TrappedRWXIntervals) {
+  if (Size == 0) {
+    return true;
+  }
+
+  const uint64_t PageSize = NormalizeHostPageSize(HostPageSize);
+  if (PageSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+    const auto HostRange = AlignPageRange(Address, Size, PageSize);
+    if (HostRange.Offset == HostRange.End || !RWXIntervals.Intersect(HostRange)) {
+      return true;
+    }
+    if (IsRangeFullyCovered(TrappedRWXIntervals, HostRange.Offset, HostRange.End)) {
+      return true;
+    }
+
+    for (uint64_t Cur = HostRange.Offset; Cur < HostRange.End;) {
+      const auto TrapRange = NextTrappableRWXRange(Cur, HostRange.End, PageSize, RWXIntervals);
+      if (TrapRange.Offset >= TrapRange.End) {
+        break;
+      }
+      for (uint64_t ProtAddress = TrapRange.Offset; ProtAddress < TrapRange.End;) {
+        // DEPDisabled == false so DEPPromotedIntervals is unused.
+        const auto Sub = NextRWXProtectSubrange(ProtAddress, TrapRange.End, true, false, InlineSMCIntervals, InlineSMCIntervals, PageSize);
+        if (Sub.End <= Sub.Start) {
+          break;
+        }
+        if (!Sub.Skip && !IsRangeFullyCovered(TrappedRWXIntervals, Sub.Start, Sub.End)) {
+          return false;
+        }
+        ProtAddress = Sub.End;
+      }
+      Cur = TrapRange.End;
+    }
+    return true;
+  }
+
+  const auto Range = AlignPageRange(Address, Size, FEXCore::Utils::FEX_PAGE_SIZE);
+  if (Range.Offset == Range.End || !RWXIntervals.Intersect(Range)) {
+    return true;
+  }
+  if (IsRangeFullyCovered(TrappedRWXIntervals, Range.Offset, Range.End)) {
+    return true;
+  }
+
+  for (uint64_t Cur = Range.Offset; Cur < Range.End;) {
+    const auto Query = RWXIntervals.Query(Cur);
+    if (Query.Enclosed) {
+      const uint64_t IntervalEnd = std::min(Range.End, SaturatingRangeEnd(Cur, Query.Size));
+      for (uint64_t ProtAddress = Cur; ProtAddress < IntervalEnd;) {
+        // DEPDisabled == false so DEPPromotedIntervals is unused.
+        const auto Sub = NextRWXProtectSubrange(ProtAddress, IntervalEnd, true, false, InlineSMCIntervals, InlineSMCIntervals);
+        if (Sub.End <= Sub.Start) {
+          break;
+        }
+        if (!Sub.Skip && !IsRangeFullyCovered(TrappedRWXIntervals, Sub.Start, Sub.End)) {
+          return false;
+        }
+        ProtAddress = Sub.End;
+      }
+    } else if (!Query.Size) {
+      break;
+    }
+    if (!Query.Size || Query.Size >= Range.End - Cur) {
+      break;
+    }
+    Cur += Query.Size;
+  }
+  return true;
 }
 
 // Windows reserves the 64 KiB slot [0x7FFE0000, 0x7FFF0000) for KUSER_SHARED_DATA (0x7FFE0000..0x7FFE0FFF)

@@ -125,6 +125,12 @@ private:
 
   FEXCore::IntervalList<uint64_t> XIntervals;
   FEXCore::IntervalList<uint64_t> RWXIntervals;
+  // Subranges of RWXIntervals currently write-trapped via NtProtectVirtualMemory (PAGE_EXECUTE_READ /
+  // PAGE_READONLY). Shared across threads and across CodeBuffer rotations so already-trapped pages
+  // skip redundant NtProtectVirtualMemory / host mprotect() calls (mmap_lock write=true).
+  // Cleared on any untrap, protection change, promotion, free/unmap, DEP change, or SMC disable.
+  // Protected by IntervalsLock.
+  FEXCore::IntervalList<uint64_t> TrappedRWXIntervals;
   // Writable code ranges that are never trapped, code from them is validated inline instead.
   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
   HotSMCPageTracker SMCFaultTracker;

@@ -170,9 +170,9 @@ ExitFunctionECDirect:
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
+  mov x4, sp // Hoist sp copy across SuspendDoorbell load latency (x4 is scratch on suspend/resume)
   cbnz w17, ExitFunctionSuspendPoint
 
-  mov x4, sp
   tbz x4, #3, direct_sp_misaligned
   ldr lr, [x4], #0x8 // Pop the return address into lr.
   mov sp, x4
@@ -202,34 +202,46 @@ ExitFunctionECReturn:
   cbnz w17, ExitFunctionSuspendPoint
   ret x9
 
-  // Shared fast-return epilogue tail for ExitFunctionECFused_<Kind>.
+  // Pre-epilogue dependent load chain for ExitFunctionECFused_<Kind>.
   // Precondition: fused entry stubs are only installed when RetToEntryFastReturnEnabled != 0,
   // so no global flag load is needed. Reloads STATE from TEB->ChpeV2CpuAreaInfo->EmulatorData[0]
-  // to stay safe across SwitchToFiber, keeps CallRetSP in x17 for CallRetStack::HandleAccessViolation,
-  // and preserves x10 = GuestReturnRIP (= x30) for Dispatcher::l_ExitReturnToEC.
-.balign 16
-ExitFunctionECFusedFastReturn:
+  // AFTER `blr x9` returns to stay safe across SwitchToFiber, and overlaps the 3 serial L1D loads
+  // (TEB -> ChpeV2CpuAreaInfo -> STATE -> callret_sp) with the epilogue's stack restores.
+  // Leaves sp, x29, x30, InSimulation, and CallRetStack untouched until after .seh_endepilogue
+  // so SEH unwinding and CallRetStack::HandleAccessViolation remain exact.
+.macro FUSED_PRE_EPILOGUE_LOADS
   ldr x15, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  cbz x15, fused_ret_slow
+  mov x16, xzr
+  cbz x15, 3f
   ldr x16, [x15, #0x30]   // EmulatorData[0] = CpuStateFrame* (STATE)
   ldr x10, [x15, #0x8]    // ChpeV2CpuAreaInfo->EmulatorStackBase
-  cbz x16, fused_ret_slow
+  cbz x16, 3f
   ldr x17, [x16, #0xb0]   // CpuStateFrame::State.callret_sp
+3:
+.endm
+
+  // Inlined fast-return epilogue tail placed immediately after .seh_endproc so each fused bridge
+  // falls straight through with zero unconditional branch and consumes pre-loaded x15/x16/x10/x17.
+  // Keeps CallRetSP in x17 for CallRetStack::HandleAccessViolation and preserves x10 = GuestReturnRIP
+  // (= x30) for Dispatcher::l_ExitReturnToEC. Non-zero x16 implies non-zero x15.
+.macro FUSED_FAST_RETURN_TAIL
   ldp x11, x12, [x17]     // x11 = CallRetStack[0].GuestRIP, x12 = HostRetPC
+  mov w9, #1              // Overlap immediate setup with CallRetStack load latency
   sub x11, x11, x30
   cbnz x11, fused_ret_slow
   cbz x12, fused_ret_slow
 
   str x16, [x16, #0xb8]   // CpuStateFrame::State.callret_use: in translated code (verified by static_assert)
-  mov w11, #1
-  strb w11, [x15, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 1
+  strb w9, [x15, #0x0]    // ChpeV2CpuAreaInfo->InSimulation = 1
   mov x28, x16            // STATE = CpuStateFrame*
   mov x23, sp             // StaticRegisters[REG_RSP] = guest RSP
   mov sp, x10             // sp = EmulatorStackBase
   mov x10, x30            // TMP1 = GuestReturnRIP (preserved for l_ExitReturnToEC)
   add x17, x17, #0x10     // Pop REG_CALLRET_SP
   ret x12                 // HW-RAS-matched return to l_CallReturn / l_ExitReturnToEC
+.endm
 
+.balign 16
 fused_ret_slow:
   // If returning via CallRetStack miss from a zero-FPCR NoFP fused leaf bridge, clear
   // FPCR.NEP|AH and AFPActive before branching to check_target_ec (which may return to
@@ -360,9 +372,9 @@ ExitFunctionECFused_\Name:
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell
+  mov x4, sp
   cbnz w17, ExitFunctionSuspendPoint
 
-  mov x4, sp
   tbz x4, #3, ExitFunctionSuspendResumePoint
   ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
   mov sp, x4
@@ -390,6 +402,7 @@ ExitFunctionECFused_\Name\()_Body:
   .if \CopyRet
   mov x8, x0
   .endif
+  FUSED_PRE_EPILOGUE_LOADS
   .seh_startepilogue
   ldp x29, x30, [sp, #160]
   .seh_save_fplr 160
@@ -404,8 +417,9 @@ ExitFunctionECFused_\Name\()_Body:
   ldp q6, q7, [sp], #176
   .seh_save_any_reg_px q6, 176
   .seh_endepilogue
-  b ExitFunctionECFusedFastReturn
+  cbz x16, fused_ret_slow
 .seh_endproc
+  FUSED_FAST_RETURN_TAIL
 .endm
 
 DEFINE_EXIT_FUNCTION_EC_FUSED Void4, 4, 0
@@ -452,9 +466,9 @@ ExitFunctionECFused_\Name:
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell
+  mov x4, sp
   cbnz w17, ExitFunctionSuspendPoint
 
-  mov x4, sp
   tbz x4, #3, ExitFunctionSuspendResumePoint
   ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
   mov sp, x4
@@ -482,6 +496,7 @@ ExitFunctionECFused_\Name\()_Body:
   FUSED_SRET_ARGS_\ShiftCount
   blr x9
   mov x8, x19
+  FUSED_PRE_EPILOGUE_LOADS
   .seh_startepilogue
   ldp x29, x30, [sp, #168]
   .seh_save_fplr 168
@@ -498,8 +513,9 @@ ExitFunctionECFused_\Name\()_Body:
   ldp q6, q7, [sp], #192
   .seh_save_any_reg_px q6, 192
   .seh_endepilogue
-  b ExitFunctionECFusedFastReturn
+  cbz x16, fused_ret_slow
 .seh_endproc
+  FUSED_FAST_RETURN_TAIL
 .endm
 
 DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret0, 0
@@ -518,9 +534,9 @@ ExitFunctionECFusedNoFP_\Name:
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x16, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530]  // CpuStateFrame::SuspendDoorbell
+  mov x4, sp
   cbnz w17, ExitFunctionNoFPSuspendPoint
 
-  mov x4, sp
   tbz x4, #3, ExitFunctionNoFPMisaligned
   ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
   mov sp, x4
@@ -538,12 +554,14 @@ ExitFunctionECFusedNoFP_\Name\()_Body:
   .if \CopyRet
   mov x8, x0
   .endif
+  FUSED_PRE_EPILOGUE_LOADS
   .seh_startepilogue
   ldp x29, x30, [sp], #16
   .seh_save_fplr_x 16
   .seh_endepilogue
-  b ExitFunctionECFusedFastReturn
+  cbz x16, fused_ret_slow
 .seh_endproc
+  FUSED_FAST_RETURN_TAIL
 .endm
 
 DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Void4, 4, 0
@@ -566,9 +584,9 @@ ExitFunctionECFusedNoFP_\Name:
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x16, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530]  // CpuStateFrame::SuspendDoorbell
+  mov x4, sp
   cbnz w17, ExitFunctionNoFPSuspendPoint
 
-  mov x4, sp
   tbz x4, #3, ExitFunctionNoFPMisaligned
   ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
   mov sp, x4
@@ -586,14 +604,16 @@ ExitFunctionECFusedNoFP_\Name\()_Body:
   FUSED_SRET_ARGS_\ShiftCount
   blr x9
   mov x8, x19
+  FUSED_PRE_EPILOGUE_LOADS
   .seh_startepilogue
   ldr x19, [sp, #16]
   .seh_save_reg x19, 16
   ldp x29, x30, [sp], #32
   .seh_save_fplr_x 32
   .seh_endepilogue
-  b ExitFunctionECFusedFastReturn
+  cbz x16, fused_ret_slow
 .seh_endproc
+  FUSED_FAST_RETURN_TAIL
 .endm
 
 DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret0, 0

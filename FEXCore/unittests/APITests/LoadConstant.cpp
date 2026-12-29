@@ -399,3 +399,63 @@ TEST_CASE("Arm64Emitter::LoadConstant Tier-2 shifted self-ORR/two-logical-imm an
     CHECK(EvalLoadConstantInsns(Padded, Reg.Idx()) == C.Value);
   }
 }
+
+TEST_CASE("Arm64Emitter::LoadConstant matches VIXL IsImmLogical on all valid 64-bit logical immediates and pointers") {
+  EmitterScope Scope;
+  const auto Reg = ARMEmitter::Reg::r8;
+
+  // Exhaustively enumerate all 5,334 valid 64-bit ARM64 logical immediates and test them
+  // plus single-bit perturbations, 48-bit Windows user-space pointers, and periodic combinations.
+  size_t ValidCount = 0;
+  for (uint32_t E = 2; E <= 64; E <<= 1) {
+    for (uint32_t Ones = 1; Ones < E; ++Ones) {
+      const uint64_t BaseElem = (Ones == 64U) ? ~0ULL : ((1ULL << Ones) - 1ULL);
+      for (uint32_t Rot = 0; Rot < E; ++Rot) {
+        uint64_t Rotated = (Rot == 0) ? BaseElem : ((BaseElem >> Rot) | (BaseElem << (E - Rot)));
+        if (E < 64U) {
+          Rotated &= (1ULL << E) - 1ULL;
+        }
+        uint64_t Val = 0;
+        for (uint32_t Shift = 0; Shift < 64; Shift += E) {
+          Val |= Rotated << Shift;
+        }
+        REQUIRE(ARMEmitter::Emitter::IsImmLogical(Val, 64));
+        ++ValidCount;
+
+        // Every valid 64-bit logical immediate must materialize in 1 instruction.
+        const auto Insns1 = Scope.Emitter->EmitLoadConstant(ARMEmitter::Size::i64Bit, Reg, Val);
+        REQUIRE(Insns1.size() == 1);
+        REQUIRE(EvalLoadConstantInsns(Insns1, Reg.Idx()) == Val);
+
+        // Single-bit flip on a valid logical immediate must materialize in <= 2 instructions (e.g. orr + eor).
+        const uint64_t Flipped = Val ^ (1ULL << ((E + Ones + Rot) & 63U));
+        if (Flipped != 0 && Flipped != ~0ULL) {
+          const auto Insns2 = Scope.Emitter->EmitLoadConstant(ARMEmitter::Size::i64Bit, Reg, Flipped);
+          REQUIRE(Insns2.size() <= 2);
+          REQUIRE(EvalLoadConstantInsns(Insns2, Reg.Idx()) == Flipped);
+        }
+      }
+    }
+  }
+  REQUIRE(ValidCount == 5334);
+
+  // Fuzz 48-bit Windows user-space pointers (0x00000001_4xxxxxxx / 0x00007FFx_xxxxxxxx) and structured masks.
+  std::mt19937_64 Rng(0xA5A5F0F012345678ULL);
+  for (size_t i = 0; i < 10000; ++i) {
+    uint64_t Val = 0;
+    if ((i & 3U) == 0) {
+      Val = 0x0000'0001'4000'0000ULL | (Rng() & 0x0000'0000'3FFF'FFFFULL);
+    } else if ((i & 3U) == 1) {
+      Val = 0x0000'7FF0'0000'0000ULL | (Rng() & 0x0000'000F'FFFF'FFFFULL);
+    } else if ((i & 3U) == 2) {
+      const uint8_t b = static_cast<uint8_t>(Rng());
+      Val = (static_cast<uint64_t>(b) * 0x0101'0101'0101'0101ULL) ^ (Rng() & 0xFFFF'0000'0000'FFFFULL);
+    } else {
+      Val = Rng();
+    }
+    const auto Insns = Scope.Emitter->EmitLoadConstant(ARMEmitter::Size::i64Bit, Reg, Val);
+    REQUIRE(Insns.size() >= 1);
+    REQUIRE(Insns.size() <= 4);
+    REQUIRE(EvalLoadConstantInsns(Insns, Reg.Idx()) == Val);
+  }
+}
