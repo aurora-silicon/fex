@@ -1,0 +1,6 @@
+{
+  "Comment": "Refuses to decode H.264 unless its seccomp sandbox works",
+  "Config": {
+    "NeedsSeccomp": "1"
+  }
+}
