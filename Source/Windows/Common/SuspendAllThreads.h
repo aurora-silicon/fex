@@ -3,6 +3,7 @@
 
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -22,11 +23,19 @@ template<typename MutexType, typename ThreadMap, typename SuspendFn, typename Wa
 void SuspendAllThreads(MutexType& Mutex, const ThreadMap& Threads, typename ThreadMap::key_type Self, SuspendFn Suspend, WaitFn Wait) {
   using HandleType = typename std::invoke_result_t<SuspendFn&, typename ThreadMap::mapped_type>::value_type;
 
+  constexpr auto InitialBackoff = std::chrono::microseconds(500);
+  constexpr auto MaxBackoff = std::chrono::microseconds(50'000);
+  auto Backoff = InitialBackoff;
+
+  fextl::vector<HandleType> Pending;
   while (true) {
     bool AllSuspended = true;
-    fextl::vector<HandleType> Pending;
     {
       std::scoped_lock Lock(Mutex);
+      const size_t TargetCount = Threads.size() > 1 ? Threads.size() - 1 : 0;
+      if (Pending.capacity() < TargetCount) {
+        Pending.reserve(TargetCount);
+      }
       for (const auto& [TID, Thread] : Threads) {
         if (TID == Self) {
           continue;
@@ -43,13 +52,16 @@ void SuspendAllThreads(MutexType& Mutex, const ThreadMap& Threads, typename Thre
     for (const auto& Handle : Pending) {
       Wait(Handle);
     }
+    // Close duplicated handles before sleeping while preserving vector capacity across passes.
+    Pending.clear();
 
     if (AllSuspended) {
       return;
     }
 
-    // Let threads that were running catch up before the next pass.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Let threads that were running catch up before the next pass, backing off exponentially.
+    std::this_thread::sleep_for(Backoff);
+    Backoff = std::min(Backoff * 2, MaxBackoff);
   }
 }
 } // namespace FEX::Windows
