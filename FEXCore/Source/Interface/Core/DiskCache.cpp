@@ -48,6 +48,7 @@ namespace DiskCache {
 
   static FileMapperFunc FileMapper = nullptr;
   static FileUnmapperFunc FileUnmapper = nullptr;
+  static FileRandomAccessFunc FileRandomAccess = nullptr;
 
   IndexedDB::~IndexedDB() {
     if (CacheFileMapping) {
@@ -222,6 +223,11 @@ namespace DiskCache {
         MappingSize = ReadOnly ? static_cast<uint64_t>(Size) : BIG_MAPPING_SIZE;
         Unmap = FileUnmapper;
         CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, MappingSize));
+        // Blobs are read in guest execution order. Readahead there only evicts other pages and, on a
+        // fragmented file, stalls the compiling thread for tens of milliseconds.
+        if (CacheFileMapping && FileRandomAccess) {
+          FileRandomAccess(CacheFileMapping, MappingSize);
+        }
         CacheFileSize = Size;
       }
     }
@@ -361,6 +367,11 @@ namespace DiskCache {
           return A.LookupKey != B.LookupKey ? A.LookupKey < B.LookupKey : A.Offset < B.Offset;
         });
       }
+    }
+
+    // The scan above wants readahead. LoadEntries reads single records from here on.
+    if (IndexFileMapping && FileRandomAccess) {
+      FileRandomAccess(IndexFileMapping, IndexMappingSize);
     }
   }
 
@@ -846,9 +857,10 @@ namespace DiskCache {
     }
   }
 
-  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func, FileUnmapperFunc Release) {
+  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func, FileUnmapperFunc Release, FileRandomAccessFunc RandomAccess) {
     FileMapper = Func;
     FileUnmapper = Release;
+    FileRandomAccess = RandomAccess;
   }
 
   static bool IsHash(std::string_view Name) {

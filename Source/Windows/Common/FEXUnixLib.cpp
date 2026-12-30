@@ -18,6 +18,7 @@
 #define PR_SET_VMA_ANON_NAME 0
 
 #define MADV_NORMAL 0
+#define MADV_RANDOM 1
 #define MADV_DONTNEED 4
 #define MADV_HUGEPAGE 14
 #define MADV_NOHUGEPAGE 15
@@ -257,6 +258,15 @@ void* MapFile(HANDLE FileHandle, uint64_t MapSize) {
 void UnmapFile(void* Address, uint64_t MapSize) {
   FEXUnixLib_UnmapFile Args {Address, MapSize};
   Call(FEXUnixLibFunctions::UnmapFile, &Args);
+}
+
+void AdviseRandomAccess(void* Address, uint64_t MapSize) {
+  FEXUnixLib_Madvise Args {
+    .Addr = Address,
+    .Size = MapSize,
+    .Advise = MADV_RANDOM,
+  };
+  Call(FEXUnixLibFunctions::Madvise, &Args);
 }
 
 uint32_t GetPID() {

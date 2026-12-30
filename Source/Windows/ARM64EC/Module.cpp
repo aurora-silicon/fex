@@ -4244,7 +4244,8 @@ NTSTATUS ProcessInit() {
   FEX::Windows::Allocator::SetupHooks(NtDll);
   FEX::Windows::UnixLib::Init(NtDll);
   if (FEX::Windows::UnixLib::Available()) {
-    FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile, FEX::Windows::UnixLib::UnmapFile);
+    FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile, FEX::Windows::UnixLib::UnmapFile,
+                                      FEX::Windows::UnixLib::AdviseRandomAccess);
   }
 
   bool SupportsAPFLG = false;
