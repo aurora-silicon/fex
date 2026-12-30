@@ -158,6 +158,9 @@ void IREmitterBase::RemoveArgUses(Ref Node) {
 void IREmitterBase::Remove(Ref Node) {
   RemoveArgUses(Node);
 
+  if (CurrentWriteCursor == Node) {
+    CurrentWriteCursor = Node->Header.Previous.GetNode(DualListData.ListBegin());
+  }
   Node->Unlink(DualListData.ListBegin());
 }
 

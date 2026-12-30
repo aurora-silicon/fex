@@ -879,9 +879,6 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
       }
 
       if (StoreNode) {
-        if (GetWriteCursor() == StoreNode) {
-          SetWriteCursor(UnwrapNode(StoreNode->Header.Previous));
-        }
         Remove(StoreNode);
         if (DeadDestConst->GetUses() == 0) {
           bool HeldElsewhere = CachedNZCV == DeadDestConst || PendingAF.Src1 == DeadDestConst || PendingAF.Src2 == DeadDestConst ||
@@ -916,9 +913,6 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
               }
             }
             ClearRegCacheDefReferences(DeadDestConst);
-            if (GetWriteCursor() == DeadDestConst) {
-              SetWriteCursor(UnwrapNode(DeadDestConst->Header.Previous));
-            }
             Remove(DeadDestConst);
           }
         }
@@ -7314,6 +7308,137 @@ void OpDispatchBuilder::NoExecOrPartialOp(OpcodeArgs) {
             .si_code = 2, // SEGV_ACCERR
           },
           RelocatedPC);
+}
+
+uint32_t OpDispatchBuilder::CountDeferredUses(Ref Node) const {
+  uint32_t Count = 0;
+  for (uint64_t Mask = RegCache.Cached & ~StaticRegisterMask(); Mask != 0; Mask &= Mask - 1) {
+    Count += RegCache.Value[std::countr_zero(Mask)] == Node;
+  }
+  return Count;
+}
+
+bool OpDispatchBuilder::IsNonFaultingOp(IROps Op) {
+  switch (Op) {
+  // These have side effects, but only on registers, flags, the context and FEX's own bookkeeping. A caller that moves or removes register
+  // accesses has to look at OP_STOREREGISTER itself.
+  case OP_GUESTOPCODE:
+  case OP_STOREREGISTER:
+  case OP_STORECONTEXT:
+  case OP_INLINECONSTANT:
+  case OP_INVALIDATEFLAGS:
+  case OP_STORENZCV:
+  case OP_STOREAPFLG:
+  case OP_APFLGFROMCOMPARE:
+  case OP_STOREPF:
+  case OP_STOREAF:
+  case OP_ADDWITHFLAGS:
+  case OP_SUBWITHFLAGS:
+  case OP_ADCWITHFLAGS:
+  case OP_ADCZEROWITHFLAGS:
+  case OP_SBBWITHFLAGS:
+  case OP_ANDWITHFLAGS:
+  case OP_ANDNWITHFLAGS:
+  case OP_ADDNZCV:
+  case OP_SUBNZCV:
+  case OP_SUBSHIFTNZCV:
+  case OP_SUBEXTNZCV:
+  case OP_ADCNZCV:
+  case OP_SBBNZCV:
+  case OP_TESTNZ:
+  case OP_TESTZ:
+  case OP_SHIFTFLAGS:
+  case OP_ROTATEFLAGS:
+  case OP_CARRYINVERT:
+  case OP_AXFLAG:
+  case OP_RMIFNZCV:
+  case OP_SETSMALLNZV:
+  case OP_CMPPAIRZ:
+  case OP_CONDADDNZCV:
+  case OP_CONDSUBNZCV: return true;
+  default: return !IR::HasSideEffects(Op) && !IR::CanFault(Op);
+  }
+}
+
+bool OpDispatchBuilder::OnlyNonFaultingOpsSince(Ref Start) {
+  const Ref End = GetWriteCursor();
+  constexpr uint32_t MaxNodes = 256;
+
+  Ref Node = Start;
+  for (uint32_t i = 0; Node != End; ++i) {
+    if (i == MaxNodes || Node->Header.Next.IsInvalid()) {
+      return false;
+    }
+    Node = UnwrapNode(Node->Header.Next);
+    if (!IsNonFaultingOp(GetOpHeader(WrapNode(Node))->Op)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool OpDispatchBuilder::IsXMMUntouchedSince(Ref Start, int XMM, Ref OwnStore, Ref OwnLoad) {
+  if (!OnlyNonFaultingOpsSince(Start)) {
+    return false;
+  }
+
+  const uint8_t PhysRaw = PhysicalRegister(RegClass::FPRFixed, XMM).Raw;
+  for (Ref Node = Start; Node != GetWriteCursor();) {
+    Node = UnwrapNode(Node->Header.Next);
+    if (Node != OwnLoad && IsValueLoadRegister(WrapNode(Node), RegClass::FPR, XMM)) {
+      return false;
+    }
+    if (Node != OwnStore && GetOpHeader(WrapNode(Node))->Op == OP_STOREREGISTER && Node->Reg == PhysRaw) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void OpDispatchBuilder::RemoveIfUnused(Ref Node) {
+  if (!IsUnused(Node)) {
+    return;
+  }
+  if (const uint32_t XMM = GetLoadedXMM(Node); XMM != XMMValue::NoReg && RegCache.Value[FPR0Index + XMM] == Node) {
+    DropCachedValue(FPR0Index + XMM);
+  }
+  ClearRegCacheDefReferences(Node);
+  Remove(Node);
+}
+
+void OpDispatchBuilder::RemoveLoadIfUnused(Ref Node) {
+  if (GetLoadedXMM(Node) != XMMValue::NoReg) {
+    RemoveIfUnused(Node);
+  }
+}
+
+void OpDispatchBuilder::RemoveLoadsIfUnused(Ref Node0, Ref Node1) {
+  RemoveLoadIfUnused(Node0);
+  if (Node1 != Node0) {
+    RemoveLoadIfUnused(Node1);
+  }
+}
+
+void OpDispatchBuilder::ClearRegCacheDefReferences(Ref Node) {
+  uint64_t Mask = RegCache.LastDefValid;
+  while (Mask != 0) {
+    const uint32_t Idx = std::countr_zero(Mask);
+    Mask &= Mask - 1;
+    if (RegCache.LastDef[Idx] == Node) {
+      RegCache.LastDef[Idx] = nullptr;
+    }
+    if (Idx <= GPR15Index) {
+      if (RegCache.PrevDef[Idx] == Node) {
+        RegCache.PrevDef[Idx] = nullptr;
+      }
+    } else if (Idx >= FPR0Index && Idx <= FPR15Index) {
+      for (auto& Write : RegCache.XMMWrites[Idx - FPR0Index]) {
+        if (Write.Def == Node) {
+          Write.Def = nullptr;
+        }
+      }
+    }
+  }
 }
 
 #undef OpcodeArgs

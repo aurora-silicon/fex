@@ -153,9 +153,15 @@ void CheckAllLastDefCleared(FEXCore::IR::OpDispatchBuilder* D) {
   CHECK(RC.LastDefValid == 0);
   for (size_t i = 0; i < 64; ++i) {
     CHECK(RC.LastDef[i] == nullptr);
-    CHECK(RC.PrevDef[i] == nullptr);
+  }
+  for (size_t i = 0; i < 16; ++i) {
     CHECK(RC.LastDefIndex[i] == 0);
+    CHECK(RC.PrevDef[i] == nullptr);
     CHECK(RC.PrevDefIndex[i] == 0);
+    for (const auto& Write : RC.XMMWrites[i]) {
+      CHECK(Write.Def == nullptr);
+      CHECK(Write.Since == 0);
+    }
   }
 }
 
@@ -183,22 +189,24 @@ TEST_CASE("OpDispatchBuilder - RegCache LastDefValid dirty clear across flush, i
   const FEXCore::IR::Ref V1 = D->_Constant(0x22);
   const FEXCore::IR::Ref V2 = D->_Constant(0x33);
 
-  // Write sparse and edge indices (0, 2, 17, 63), including double write and InvalidateReg.
+  // Write sparse and edge indices (0, 2, 17, 33, 63), including double write and InvalidateReg.
   Access::RegCache(D).Index = 3;
   Access::StoreContext(D, 0, V0);
   Access::StoreContext(D, 2, V0);
   Access::RegCache(D).Index = 7;
   Access::StoreContext(D, 2, V1); // populates PrevDef[2] and PrevDefIndex[2]
   Access::StoreContext(D, 17, V1);
+  Access::StoreContext(D, 33, V1); // xmm1, which has XMMWrites
   Access::StoreContext(D, 63, V2);
   Access::InvalidateReg(D, 2); // clears LastDef[2], but PrevDef[2] + indices remain until flush
 
-  const uint64_t ExpectedMask = (1ULL << 0) | (1ULL << 2) | (1ULL << 17) | (1ULL << 63);
+  const uint64_t ExpectedMask = (1ULL << 0) | (1ULL << 2) | (1ULL << 17) | (1ULL << 33) | (1ULL << 63);
   CHECK(Access::RegCache(D).LastDefValid == ExpectedMask);
   CHECK(Access::RegCache(D).LastDef[2] == nullptr);
   CHECK(Access::RegCache(D).PrevDef[2] == V0);
   CHECK(Access::RegCache(D).PrevDefIndex[2] == 3);
   CHECK(Access::RegCache(D).LastDefIndex[2] == 7);
+  CHECK(Access::RegCache(D).XMMWrites[1][0].Def == V1);
 
   // SRAOnly flush must preserve LastDef tracking.
   D->FlushRegisterCache(/*SRAOnly=*/true);

@@ -5019,43 +5019,24 @@ bool OpDispatchBuilder::RemoveOverwrittenStore(Ref Value, int32_t XMM) {
     Node = UnwrapNode(Node->Header.Next);
     const auto* Header = GetOpHeader(WrapNode(Node));
 
-    switch (Header->Op) {
-    // These are marked as having side effects, but they don't emit code.
-    case OP_GUESTOPCODE:
-    case OP_INLINECONSTANT: break;
-    case OP_STOREREGISTER:
-      if (Node->Reg == PhysicalRegister(RegClass::FPRFixed, XMM).Raw) {
-        if (Header->C<IR::IROp_StoreRegister>()->Value != WrapNode(Value)) {
-          return false;
-        }
-        Store = Node;
-      }
-      break;
-    case OP_LOADREGISTER: {
-      // The number of uses doesn't matter. The register cache can hold the load as the upper half of a YMM register or as an MMX register,
-      // and it only stores those at the end of the block.
-      const auto* Load = Header->C<IR::IROp_LoadRegister>();
-      if (Store && Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(XMM)) {
-        return false;
-      }
-      break;
+    if (!IsNonFaultingOp(Header->Op)) {
+      return false;
     }
-    // These read guest memory, so a signal frame could show the register.
-    case OP_VBROADCASTFROMMEM:
-    case OP_LOADMEMX87SVEOPTPREDICATE: return false;
-    default:
-      if (IR::HasSideEffects(Header->Op)) {
+    if (Header->Op == OP_STOREREGISTER && Node->Reg == PhysicalRegister(RegClass::FPRFixed, XMM).Raw) {
+      if (Header->C<IR::IROp_StoreRegister>()->Value != WrapNode(Value)) {
         return false;
       }
-      break;
+      Store = Node;
+    }
+    // The number of uses doesn't matter. The register cache can hold the load as the upper half of a YMM register or as an MMX register,
+    // and it only stores those at the end of the block.
+    if (Store && IsValueLoadRegister(WrapNode(Node), RegClass::FPR, XMM)) {
+      return false;
     }
   }
 
   if (!Store) {
     return false;
-  }
-  if (Store == End) {
-    SetWriteCursor(UnwrapNode(Store->Header.Previous));
   }
   Remove(Store);
   return true;
@@ -6208,15 +6189,7 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
     return nullptr;
   }
 
-  auto IsFPRLoadOf = [this](Ref Node, int32_t Reg) {
-    const auto* Hdr = GetOpHeader(WrapNode(Node));
-    if (Hdr->Op != OP_LOADREGISTER) {
-      return false;
-    }
-    const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
-    return Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(Reg);
-  };
-  if (!IsFPRLoadOf(Src0Load, Src0XMM) || !IsFPRLoadOf(Src1Load, Src1XMM)) {
+  if (!IsValueLoadRegister(WrapNode(Src0Load), RegClass::FPR, Src0XMM) || !IsValueLoadRegister(WrapNode(Src1Load), RegClass::FPR, Src1XMM)) {
     return nullptr;
   }
 
@@ -6227,7 +6200,7 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
 
   Ref KilledDef = RegCache.LastDef[FPR0Index + KilledXMM];
   Ref OtherDef = RegCache.LastDef[FPR0Index + OtherXMM];
-  if (!KilledDef || !OtherDef || KilledDef == OtherDef || KilledDef->GetUses() != 1) {
+  if (!KilledDef || !OtherDef || KilledDef == OtherDef || !HasSingleUse(KilledDef)) {
     return nullptr;
   }
 
@@ -6245,136 +6218,33 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
 
   // Defer to RFCE::FoldVectorBitwise when OtherXMM is also killed before any read/fault,
   // so RFCE can delete both AND and ANDN (3 -> 1/2 insns) rather than only partial-fusing.
-  if (OtherDef->GetUses() == 1 && IsXMMKilledBeforeReadInGuestBlock(Op, OtherXMM)) {
+  if (HasSingleUse(OtherDef) && IsXMMKilledBeforeReadInGuestBlock(Op, OtherXMM)) {
     return nullptr;
   }
 
   const auto* AndHdr = KilledOp == OP_VAND ? KilledHdr : OtherHdr;
   const auto* AndnHdr = KilledOp == OP_VANDN ? KilledHdr : OtherHdr;
 
-  auto IsNonFaultingOp = [](IROps CheckOp) -> bool {
-    switch (CheckOp) {
-    case OP_GUESTOPCODE:
-    case OP_INLINECONSTANT:
-    case OP_LOADREGISTER:
-    case OP_STOREREGISTER: return true;
-    case OP_VBROADCASTFROMMEM:
-    case OP_LOADMEMX87SVEOPTPREDICATE: return false;
-    default: return !IR::HasSideEffects(CheckOp) && !IR::CanFault(CheckOp);
-    }
+  // The load that Node's value was copied from. Unlike TraceXMMValue, its register must still have the value at Node.
+  auto ResolveCopySource = [this](Ref Node) -> Ref {
+    const Ref Def = GetLoadedDef(Node);
+    return Def && GetLoadedXMM(Def) != XMMValue::NoReg && CanReload(Def, Node) ? Def : Node;
   };
 
-  auto IsReadOnlyMemLoad = [](IROps CheckOp) -> bool {
-    switch (CheckOp) {
-    case OP_LOADMEM:
-    case OP_LOADMEMTSO:
-    case OP_LOADMEMSIGNED:
-    case OP_LOADMEMPAIR:
-    case OP_VLOADVECTORELEMENT:
-    case OP_VLOADVECTORMASKED:
-    case OP_VLOADVECTORMASKEDPAIR:
-    case OP_VBROADCASTFROMMEM: return true;
-    default: return false;
-    }
+  auto IsSameMask = [this](Ref A, Ref B) {
+    return A == B || (GetLoadedXMM(A) != XMMValue::NoReg && GetLoadedXMM(A) == GetLoadedXMM(B) && CanReload(A, B));
   };
 
-  auto NoFPRStoreBetween = [this, &IsNonFaultingOp, &IsReadOnlyMemLoad](Ref FromNode, Ref ToNode, uint8_t PhysRaw, Ref IgnoreStore,
-                                                                        bool AllowLoads) -> bool {
-    Ref Cursor = FromNode;
-    constexpr uint32_t MaxWalkNodes = 64;
-    for (uint32_t Steps = 0; Steps < MaxWalkNodes; ++Steps) {
-      if (Cursor == ToNode) {
-        return true;
-      }
-      if (Cursor->Header.Next.IsInvalid()) {
-        return false;
-      }
-      Cursor = UnwrapNode(Cursor->Header.Next);
-      const IROps StepOp = GetOpHeader(WrapNode(Cursor))->Op;
-      if (StepOp == OP_STOREREGISTER && Cursor != IgnoreStore && Cursor->Reg == PhysRaw) {
-        return false;
-      }
-      if (!IsNonFaultingOp(StepOp) && !(AllowLoads && IsReadOnlyMemLoad(StepOp))) {
-        return false;
-      }
-    }
-    return false;
-  };
-
-  // Unlike TraceXMMValue, this only returns a load that can replace Node, so the register still has to have the value.
-  auto ResolveCopySource = [this, &IsNonFaultingOp, &IsReadOnlyMemLoad, &NoFPRStoreBetween](Ref Node) -> Ref {
-    const auto* Hdr = GetOpHeader(WrapNode(Node));
-    if (Hdr->Op != OP_LOADREGISTER) {
-      return Node;
-    }
-    const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
-    if (Load->Class != RegClass::FPR || Load->Reg >= 16) {
-      return Node;
-    }
-    const uint8_t PhysRaw = PhysicalRegister(RegClass::FPRFixed, Load->Reg).Raw;
-    Ref Cursor = Node;
-    for (uint32_t Steps = 0; Steps < 16 && !Cursor->Header.Previous.IsInvalid(); ++Steps) {
-      Cursor = UnwrapNode(Cursor->Header.Previous);
-      const auto* CurHdr = GetOpHeader(WrapNode(Cursor));
-      if (CurHdr->Op == OP_STOREREGISTER && Cursor->Reg == PhysRaw) {
-        Ref Stored = UnwrapNode(CurHdr->C<IR::IROp_StoreRegister>()->Value);
-        const auto* StoredHdr = GetOpHeader(WrapNode(Stored));
-        if (StoredHdr->Op == OP_LOADREGISTER) {
-          const auto* StoredLoad = StoredHdr->C<IR::IROp_LoadRegister>();
-          if (StoredLoad->Class == RegClass::FPR && StoredLoad->Reg < 16 && StoredLoad->Reg != Load->Reg &&
-              NoFPRStoreBetween(Stored, Node, PhysicalRegister(RegClass::FPRFixed, StoredLoad->Reg).Raw, nullptr, true)) {
-            return Stored;
-          }
-        }
-        return Node;
-      }
-      if (!IsNonFaultingOp(CurHdr->Op) && !IsReadOnlyMemLoad(CurHdr->Op)) {
-        return Node;
-      }
-    }
-    return Node;
-  };
-
-  auto DirectSameMask = [this, &NoFPRStoreBetween](Ref A, Ref B, Ref& OutBest) -> bool {
-    if (A == B) {
-      OutBest = A;
-      return true;
-    }
-    const auto* AHdr = GetOpHeader(WrapNode(A));
-    const auto* BHdr = GetOpHeader(WrapNode(B));
-    if (AHdr->Op == OP_LOADREGISTER && BHdr->Op == OP_LOADREGISTER) {
-      const auto* AL = AHdr->C<IR::IROp_LoadRegister>();
-      const auto* BL = BHdr->C<IR::IROp_LoadRegister>();
-      if (AL->Class == RegClass::FPR && BL->Class == RegClass::FPR && AL->Reg < 16 && AL->Reg == BL->Reg) {
-        const uint32_t AID = WrapNode(A).ID().Value;
-        const uint32_t BID = WrapNode(B).ID().Value;
-        Ref Earlier = AID < BID ? A : B;
-        Ref Later = AID < BID ? B : A;
-        if (NoFPRStoreBetween(Earlier, Later, PhysicalRegister(RegClass::FPRFixed, AL->Reg).Raw, nullptr, true)) {
-          OutBest = Later;
-          return true;
+  // The mask if A and B have the same value, or nullptr.
+  auto MatchMask = [&](Ref A, Ref B) -> Ref {
+    for (Ref MaskB : {B, ResolveCopySource(B)}) {
+      for (Ref MaskA : {A, ResolveCopySource(A)}) {
+        if (IsSameMask(MaskA, MaskB)) {
+          return MaskA;
         }
       }
     }
-    return false;
-  };
-
-  auto MatchMask = [&](Ref A, Ref B, Ref& OutBest) -> bool {
-    if (DirectSameMask(A, B, OutBest)) {
-      return true;
-    }
-    Ref ResA = ResolveCopySource(A);
-    Ref ResB = ResolveCopySource(B);
-    if (ResA != A && DirectSameMask(ResA, B, OutBest)) {
-      return true;
-    }
-    if (ResB != B && DirectSameMask(A, ResB, OutBest)) {
-      return true;
-    }
-    if (ResA != A && ResB != B && DirectSameMask(ResA, ResB, OutBest)) {
-      return true;
-    }
-    return false;
+    return nullptr;
   };
 
   // VAndn(Vector1, Vector2) = Vector1 & ~Vector2.
@@ -6382,13 +6252,13 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
   Ref AndnMask = UnwrapNode(AndnHdr->Args[1]);
   Ref AndArg0 = UnwrapNode(AndHdr->Args[0]);
   Ref AndArg1 = UnwrapNode(AndHdr->Args[1]);
-  Ref PullMask = nullptr;
-  Ref PullTrue = nullptr;
-  if (MatchMask(AndArg0, AndnMask, PullMask)) {
-    PullTrue = AndArg1;
-  } else if (MatchMask(AndArg1, AndnMask, PullMask)) {
+  Ref PullTrue = AndArg1;
+  Ref PullMask = MatchMask(AndArg0, AndnMask);
+  if (!PullMask) {
     PullTrue = AndArg0;
-  } else {
+    PullMask = MatchMask(AndArg1, AndnMask);
+  }
+  if (!PullMask) {
     return nullptr;
   }
 
@@ -6413,37 +6283,8 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
     return nullptr;
   }
 
-  // Verify no faulting ops, no other reads of KilledXMM (except KilledLoad), and no other stores
-  // to KilledXMM (except KilledStore) appear between KilledDef and the current write cursor.
-  const Ref End = GetWriteCursor();
-  {
-    Ref Cursor = KilledDef;
-    bool Safe = false;
-    for (uint32_t Steps = 0; Steps < 64; ++Steps) {
-      if (Cursor == End) {
-        Safe = true;
-        break;
-      }
-      if (Cursor->Header.Next.IsInvalid()) {
-        break;
-      }
-      Cursor = UnwrapNode(Cursor->Header.Next);
-      const auto* CurHdr = GetOpHeader(WrapNode(Cursor));
-      if (!IsNonFaultingOp(CurHdr->Op)) {
-        break;
-      }
-      if (CurHdr->Op == OP_LOADREGISTER) {
-        const auto* Load = CurHdr->C<IR::IROp_LoadRegister>();
-        if (Cursor != KilledLoad && Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(KilledXMM)) {
-          break;
-        }
-      } else if (CurHdr->Op == OP_STOREREGISTER && Cursor != KilledStore && Cursor->Reg == KilledPhysRaw) {
-        break;
-      }
-    }
-    if (!Safe) {
-      return nullptr;
-    }
+  if (!IsXMMUntouchedSince(KilledDef, KilledXMM, KilledStore, KilledLoad)) {
+    return nullptr;
   }
 
   // Verify every pulled operand is still live and un-clobbered at the current write cursor.
@@ -6452,43 +6293,20 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
     if (Hdr->Op == OP_LOADCONTEXT || Hdr->Op == OP_LOADCONTEXTINDEXED) {
       return false;
     }
-    if (Hdr->Op != OP_LOADREGISTER) {
-      return true;
-    }
-    const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
-    if (Load->Class != RegClass::FPR || Load->Reg >= 16) {
-      return false;
-    }
-    return NoFPRStoreBetween(Node, End, PhysicalRegister(RegClass::FPRFixed, Load->Reg).Raw, KilledStore, true);
+    // KilledStore goes away, so KilledXMM has its value from before that again.
+    return CanReload(Node, IsValueLoadRegister(WrapNode(Node), RegClass::FPR, KilledXMM) ? KilledDef : nullptr);
   };
   if (!CanPullOperand(PullMask) || !CanPullOperand(PullTrue) || !CanPullOperand(PullFalse)) {
     return nullptr;
   }
 
-  auto RefreshFixedFPRLoad = [this](Ref Node) -> Ref {
-    const auto* Hdr = GetOpHeader(WrapNode(Node));
-    if (Hdr->Op == OP_LOADREGISTER) {
-      const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
-      if (Load->Class == RegClass::FPR) {
-        return LoadXMMRegister(Load->Reg);
-      }
-    }
-    return Node;
-  };
-
   // Invalidate KilledXMM's cached metadata before computing Result so deleting KilledStore
   // can never leak KilledDef's canonical-mask/zero/all-ones flags onto a refreshed load of KilledXMM.
-  {
-    const uint32_t KilledSlotBit = 1U << static_cast<uint32_t>(KilledXMM);
-    RegCache.CanonMaskValid &= ~KilledSlotBit;
-    RegCache.VectorZeroValid &= ~KilledSlotBit;
-    RegCache.VectorAllOnesValid &= ~KilledSlotBit;
-    InvalidateVectorParts(FPR0Index + KilledXMM);
-  }
+  ForgetVectorValue(FPR0Index + KilledXMM);
 
-  Ref FreshMask = RefreshFixedFPRLoad(PullMask);
-  Ref FreshTrue = RefreshFixedFPRLoad(PullTrue);
-  Ref FreshFalse = RefreshFixedFPRLoad(PullFalse);
+  Ref FreshMask = Reload(PullMask);
+  Ref FreshTrue = Reload(PullTrue);
+  Ref FreshFalse = Reload(PullFalse);
 
   Ref Result = nullptr;
   if (FreshTrue == FreshFalse || IsVectorKnownZero(FreshMask)) {
@@ -6505,42 +6323,18 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int3
     Result = _VBSL(OpSize::i128Bit, FreshMask, FreshTrue, FreshFalse);
   }
 
-  auto SafeRemove = [this](Ref N) {
-    if (GetWriteCursor() == N) {
-      SetWriteCursor(UnwrapNode(N->Header.Previous));
-    }
-    Remove(N);
-  };
-
-  if (KilledLoad != Result && KilledLoad->GetUses() == 0) {
-    const uint32_t RegIndex = FPR0Index + KilledXMM;
-    if (RegCache.Value[RegIndex] == KilledLoad) {
-      RegCache.Cached &= ~(1ull << RegIndex);
-      RegCache.Value[RegIndex] = nullptr;
-    }
-    SafeRemove(KilledLoad);
+  if (KilledLoad != Result) {
+    RemoveLoadIfUnused(KilledLoad);
   }
-  if (OtherLoad != Result && OtherLoad->GetUses() == 0) {
-    const uint32_t RegIndex = FPR0Index + OtherXMM;
-    if (RegCache.Value[RegIndex] == OtherLoad) {
-      RegCache.Cached &= ~(1ull << RegIndex);
-      RegCache.Value[RegIndex] = nullptr;
-    }
-    SafeRemove(OtherLoad);
+  if (OtherLoad != Result) {
+    RemoveLoadIfUnused(OtherLoad);
   }
 
   Ref OldArg0 = UnwrapNode(KilledHdr->Args[0]);
   Ref OldArg1 = UnwrapNode(KilledHdr->Args[1]);
-  SafeRemove(KilledStore);
-  ClearRegCacheDefReferences(KilledDef);
-  SafeRemove(KilledDef);
-
-  if (GetOpHeader(WrapNode(OldArg0))->Op == OP_LOADREGISTER && OldArg0 != Result && OldArg0->GetUses() == 0) {
-    SafeRemove(OldArg0);
-  }
-  if (OldArg1 != OldArg0 && GetOpHeader(WrapNode(OldArg1))->Op == OP_LOADREGISTER && OldArg1 != Result && OldArg1->GetUses() == 0) {
-    SafeRemove(OldArg1);
-  }
+  Remove(KilledStore);
+  RemoveIfUnused(KilledDef);
+  RemoveLoadsIfUnused(OldArg0, OldArg1);
 
   return Result;
 }
@@ -6556,14 +6350,8 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectHigh(int32_t DestXMM, int32_t Src0XMM
 
   Ref KilledHigh = DestXMM == Src0XMM ? Src0High : Src1High;
   Ref OtherHigh = DestXMM == Src0XMM ? Src1High : Src0High;
-  if (KilledHigh->GetUses() != 0) {
+  if (KilledHigh->GetUses() != 0 || CountDeferredUses(KilledHigh) > 1) {
     return nullptr;
-  }
-
-  for (int32_t k = 0; k < 16; ++k) {
-    if (k != DestXMM && (RegCache.Cached & (1ull << (AVXHigh0Index + k))) && RegCache.Value[AVXHigh0Index + k] == KilledHigh) {
-      return nullptr;
-    }
   }
 
   const auto* KilledHdr = GetOpHeader(WrapNode(KilledHigh));
@@ -6600,26 +6388,7 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectHigh(int32_t DestXMM, int32_t Src0XMM
     return nullptr;
   }
 
-  // Verify only non-faulting ops lie between KilledHigh and the current write cursor.
-  const Ref End = GetWriteCursor();
-  Ref Cursor = KilledHigh;
-  bool NonFaulting = false;
-  for (uint32_t Steps = 0; Steps < 64; ++Steps) {
-    if (Cursor == End) {
-      NonFaulting = true;
-      break;
-    }
-    if (Cursor->Header.Next.IsInvalid()) {
-      break;
-    }
-    Cursor = UnwrapNode(Cursor->Header.Next);
-    const IROps StepOp = GetOpHeader(WrapNode(Cursor))->Op;
-    if (StepOp != OP_GUESTOPCODE && StepOp != OP_INLINECONSTANT && StepOp != OP_LOADREGISTER && StepOp != OP_STOREREGISTER &&
-        (StepOp == OP_VBROADCASTFROMMEM || StepOp == OP_LOADMEMX87SVEOPTPREDICATE || IR::HasSideEffects(StepOp) || IR::CanFault(StepOp))) {
-      break;
-    }
-  }
-  if (!NonFaulting) {
+  if (!OnlyNonFaultingOpsSince(KilledHigh)) {
     return nullptr;
   }
 
@@ -6638,11 +6407,9 @@ Ref OpDispatchBuilder::TryEmitBitwiseSelectHigh(int32_t DestXMM, int32_t Src0XMM
     Result = _VBSL(OpSize::i128Bit, MaskNode, TrueNode, FalseNode);
   }
 
-  if (GetWriteCursor() == KilledHigh) {
-    SetWriteCursor(UnwrapNode(KilledHigh->Header.Previous));
-  }
-  ClearRegCacheDefReferences(KilledHigh);
-  Remove(KilledHigh);
+  // The caller stores the result in this register, which is the only one that can still have KilledHigh.
+  DropCachedValue(AVXHigh0Index + DestXMM);
+  RemoveIfUnused(KilledHigh);
   return Result;
 }
 
