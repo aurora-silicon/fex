@@ -807,7 +807,7 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
   const bool Counted = Kind == Frontend::Decoder::UnitKind::Counted;
   Thread->OpDispatcher->SetMultiblock(Config.Multiblock && !Counted);
 
-  const bool WantsDiskCachePatching = DiskCache.CanHaveBlock(Thread->FrontendDecoder->IsCurrentBlockFileBacked());
+  const bool WantsDiskCachePatching = !Counted && DiskCache.CanHaveBlock(Thread->FrontendDecoder->IsCurrentBlockFileBacked());
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
@@ -1448,7 +1448,7 @@ ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t Gu
 
   auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, &DebugData, TFSet,
                                                       Kind == Frontend::Decoder::UnitKind::Counted ? Config.HotCount() : 0);
-  if (HasCrossImageROPage) {
+  if (HasCrossImageROPage || Kind == Frontend::Decoder::UnitKind::Counted) {
     CompiledCode.SkipDiskCache = true;
   }
 
@@ -1638,16 +1638,21 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     }
     return *CachedExecRange;
   };
-  // Debug symbols and the code map for the offline compiler describe whole units. The disk cache stores whole units as well: the code that
-  // runs only a few times is most of what a short program runs, and the next start would have to translate it again.
+  // Debug symbols, offline code maps, and DiskCache validation describe whole units.
   // Inline-SMC units skip TwoSteps so BlockRecord / ValidateSpans / SMCVariants / LiteralLiveSMC work from the first compile.
+  // DiskCache misses may take the fast Tier-0 TwoSteps path (skipping DiskCache store for the unoptimized
+  // counted block); once hot, Tier-1 compiles the full multiblock unit and stores it into DiskCache.
   const bool TwoSteps = Reason == CompileReason::Miss && Counting && HasTwoStepMode && MaxInst == 0 && !Config.GDBSymbols() &&
-                        !CodeMapWriter && !DiskCache.CanHaveBlock(IsFileBacked) && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
+                        !CodeMapWriter && !DiskCache.IsValidating() && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
                         !GetExecRange().NeedsInlineSMCChecks;
   const auto Kind = Reason == CompileReason::Hot || WantedRIP != GuestRIP ? Frontend::Decoder::UnitKind::Hot :
                     TwoSteps                                              ? Frontend::Decoder::UnitKind::Counted :
                                                                             Frontend::Decoder::UnitKind::Whole;
-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked, Kind,
+  // Anonymous DiskCache lookup decodes an AnonPrefixGuestBytes prefix to compute GuestCodeKey;
+  // decode that prefix as Whole so keys match Tier-1 stored units, then switch to Counted on miss.
+  const bool NeedsAnonPrefixDecode = Kind == Frontend::Decoder::UnitKind::Counted && !IsFileBacked && DiskCache.CanHaveBlock(false);
+  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked,
+                                                          NeedsAnonPrefixDecode ? Frontend::Decoder::UnitKind::Whole : Kind,
                                                           WantedRIP != GuestRIP ? WantedRIP : 0);
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
@@ -1659,6 +1664,7 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
       if (LoadedCode.BlockBegin) {
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
+        fextl::vector<uint64_t> RecordEntries(Hit->EntryPointRIPs.begin(), Hit->EntryPointRIPs.end());
         uintptr_t CachedHostCode = 0;
         {
           auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
@@ -1674,7 +1680,7 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
               CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
             }
           }
-          Thread->LookupCache->AddBlockRecord(BlockBegin, LoadedCode.Size, Hit->EntryPointRIPs, WriteLock);
+          Thread->LookupCache->AddBlockRecord(BlockBegin, LoadedCode.Size, std::move(RecordEntries), WriteLock);
         }
         // Populate thread-local CachedCodePages and L1 outside the global GuestToHostMap write lock.
         for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
@@ -1695,6 +1701,10 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
       }
     }
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheMissCount, 1);
+    if (NeedsAnonPrefixDecode) {
+      Thread->FrontendDecoder->DelayedDisownBuffer();
+      Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked, Kind, 0);
+    }
   }
 
   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
@@ -1798,6 +1808,9 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   // Insert to lookup cache under a single exclusive GuestToHostMap::Lock acquisition to minimize
   // writer transitions and concurrent reader stalls.
   fextl::vector<uint64_t> EntryRIPs;
+  std::array<uint64_t, 4> InlineCountedPages {};
+  size_t InlineCountedPageCount = 0;
+  fextl::vector<uint64_t> OverflowCountedPages;
   if (!Counted) {
     EntryRIPs.reserve(CompiledCode.EntryPoints.size());
     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
@@ -1818,10 +1831,18 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     if (Counted) {
       // Threads can only get here at the same time while the code buffer changes. A lost count doesn't matter then.
       NumCountedUnits.store(NumCountedUnits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-      // This caches it as well, because it can be the code of another thread, which may be from more pages than this unit.
-      CodePtr = reinterpret_cast<uint8_t*>(Thread->LookupCache->AddBlockMapping(GuestRIP, CodePages, CodePtr, WriteLock, BlockBegin, true));
+      // Copy Entry.CodePages() before releasing WriteLock because it can belong to another thread's unit spanning more pages.
+      const auto& Entry = Shared->AddBlockMapping(GuestRIP, CodePages, CodePtr, WriteLock, BlockBegin, true);
+      CodePtr = reinterpret_cast<uint8_t*>(Entry.HostCode);
+      const auto EntryPages = Entry.CodePages();
+      if (EntryPages.size() <= InlineCountedPages.size()) {
+        InlineCountedPageCount = EntryPages.size();
+        std::copy(EntryPages.begin(), EntryPages.end(), InlineCountedPages.begin());
+      } else {
+        OverflowCountedPages.assign(EntryPages.begin(), EntryPages.end());
+      }
       const auto Start = Shared->FunctionStartOf(GuestRIP);
-      Thread->FrontendDecoder->ForEachSuccessor(Start, [&](uint64_t Next) { Shared->FunctionStarts.try_emplace(Next, Start); });
+      Thread->FrontendDecoder->ForEachSuccessor(Start, [&](uint64_t Next) { Shared->RecordFunctionStart(Next, Start, WriteLock); });
     } else {
       const auto Origin = HasInlineSMC ? GuestToHostMap::BlockOrigin::InlineSMC : GuestToHostMap::BlockOrigin::New;
       const bool CanParkSMCVariant = HasInlineSMC && MaxInst == 0 && !Config.BlockJITNaming() && !Config.LibraryJITNaming() &&
@@ -1847,7 +1868,13 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   }
   BumpStripeEpoch();
   uint8_t* WantedCodePtr = (WantedRIP == GuestRIP) ? CodePtr : nullptr;
-  if (!Counted) {
+  // Populate thread-local CachedCodePages and L1 outside the global GuestToHostMap write lock.
+  if (Counted) {
+    const std::span<const uint64_t> CountedPages = OverflowCountedPages.empty() ?
+      std::span<const uint64_t>(InlineCountedPages.data(), InlineCountedPageCount) :
+      std::span<const uint64_t>(OverflowCountedPages);
+    Thread->LookupCache->CacheBlockMappingNoLock(GuestRIP, CountedPages, reinterpret_cast<uintptr_t>(CodePtr), true);
+  } else {
     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
       if (GuestAddr == WantedRIP) {
         WantedCodePtr = HostAddr;

@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <thread>
@@ -465,4 +466,142 @@ TEST_CASE("LookupCache - TryFindBlockNoFP validates inline and multi-page blocks
   Ctx->DestroyThread(Thread);
   Ctx.reset();
   FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("WritePriorityMutex - queued writers cause readers and writers to sleep instead of WFE spin storm") {
+  FEXCore::Utils::WritePriorityMutex::Mutex Mutex;
+  std::atomic<int> ActiveReaders {0};
+  std::atomic<int> ActiveWriters {0};
+  std::atomic<uint64_t> Violations {0};
+  std::atomic<uint64_t> CompletedReads {0};
+  std::atomic<uint64_t> CompletedWrites {0};
+
+  // Hold the write lock while a queued writer and multiple readers arrive.
+  // With queued writers present, arriving readers and writers must bail out of WFE cleanly to futex
+  // and still wake up with zero missed wakeups or exclusion violations.
+  constexpr unsigned NumRounds = 40;
+  constexpr unsigned NumReaders = 6;
+  constexpr unsigned NumQueuedWriters = 3;
+
+  for (unsigned Round = 0; Round < NumRounds; ++Round) {
+    Mutex.lock();
+    std::atomic<bool> Release {false};
+    std::atomic<unsigned> Entered {0};
+    std::vector<std::thread> Waiters;
+    Waiters.reserve(NumReaders + NumQueuedWriters);
+
+    for (unsigned w = 0; w < NumQueuedWriters; ++w) {
+      Waiters.emplace_back([&] {
+        Entered.fetch_add(1, std::memory_order_release);
+        Mutex.lock();
+        if (ActiveWriters.fetch_add(1, std::memory_order_acq_rel) != 0 || ActiveReaders.load(std::memory_order_acquire) != 0) {
+          Violations.fetch_add(1, std::memory_order_relaxed);
+        }
+        CompletedWrites.fetch_add(1, std::memory_order_relaxed);
+        ActiveWriters.fetch_sub(1, std::memory_order_acq_rel);
+        Mutex.unlock();
+      });
+    }
+
+    for (unsigned r = 0; r < NumReaders; ++r) {
+      Waiters.emplace_back([&] {
+        Entered.fetch_add(1, std::memory_order_release);
+        Mutex.lock_shared();
+        ActiveReaders.fetch_add(1, std::memory_order_acq_rel);
+        if (ActiveWriters.load(std::memory_order_acquire) != 0) {
+          Violations.fetch_add(1, std::memory_order_relaxed);
+        }
+        CompletedReads.fetch_add(1, std::memory_order_relaxed);
+        ActiveReaders.fetch_sub(1, std::memory_order_acq_rel);
+        Mutex.unlock_shared();
+      });
+    }
+
+    while (Entered.load(std::memory_order_acquire) < NumReaders + NumQueuedWriters) {
+      std::this_thread::yield();
+    }
+    // Hold the write lock long enough (~300 us) for queued writers and readers to settle on the futex.
+    std::this_thread::sleep_for(std::chrono::microseconds(300));
+    Release.store(true, std::memory_order_release);
+    Mutex.unlock();
+
+    for (auto& T : Waiters) {
+      T.join();
+    }
+  }
+
+  CHECK(Violations.load() == 0);
+  CHECK(CompletedWrites.load() == NumRounds * NumQueuedWriters);
+  CHECK(CompletedReads.load() == NumRounds * NumReaders);
+  CHECK(ActiveReaders.load() == 0);
+  CHECK(ActiveWriters.load() == 0);
+}
+
+TEST_CASE("WritePriorityMutex - sustained mixed long-write and reader burst stress") {
+  FEXCore::Utils::WritePriorityMutex::Mutex Mutex;
+  std::atomic<int> ActiveReaders {0};
+  std::atomic<int> ActiveWriters {0};
+  std::atomic<uint64_t> Violations {0};
+  std::atomic<uint64_t> SharedData {0};
+  std::atomic<bool> Start {false};
+
+  constexpr unsigned NumReaders = 6;
+  constexpr unsigned NumWriters = 4;
+  constexpr uint64_t ReaderIters = 15000;
+  constexpr uint64_t WriterIters = 400;
+
+  std::vector<std::thread> Threads;
+  Threads.reserve(NumReaders + NumWriters);
+
+  for (unsigned r = 0; r < NumReaders; ++r) {
+    Threads.emplace_back([&] {
+      while (!Start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (uint64_t i = 0; i < ReaderIters; ++i) {
+        Mutex.lock_shared();
+        ActiveReaders.fetch_add(1, std::memory_order_acq_rel);
+        if (ActiveWriters.load(std::memory_order_acquire) != 0) {
+          Violations.fetch_add(1, std::memory_order_relaxed);
+        }
+        (void)SharedData.load(std::memory_order_relaxed);
+        ActiveReaders.fetch_sub(1, std::memory_order_acq_rel);
+        Mutex.unlock_shared();
+      }
+    });
+  }
+
+  for (unsigned w = 0; w < NumWriters; ++w) {
+    Threads.emplace_back([&, w] {
+      while (!Start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (uint64_t i = 0; i < WriterIters; ++i) {
+        Mutex.lock();
+        const int PrevWriters = ActiveWriters.fetch_add(1, std::memory_order_acq_rel);
+        if (PrevWriters != 0 || ActiveReaders.load(std::memory_order_acquire) != 0) {
+          Violations.fetch_add(1, std::memory_order_relaxed);
+        }
+        // Periodically simulate a longer write critical section (e.g. GuestToHostMap table rehash).
+        if ((i & 31U) == 0 && (w & 1U) == 0) {
+          const auto Until = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
+          while (std::chrono::steady_clock::now() < Until) {
+          }
+        }
+        SharedData.fetch_add(1, std::memory_order_relaxed);
+        ActiveWriters.fetch_sub(1, std::memory_order_acq_rel);
+        Mutex.unlock();
+      }
+    });
+  }
+
+  Start.store(true, std::memory_order_release);
+  for (auto& T : Threads) {
+    T.join();
+  }
+
+  CHECK(Violations.load() == 0);
+  CHECK(SharedData.load() == NumWriters * WriterIters);
+  CHECK(ActiveReaders.load() == 0);
+  CHECK(ActiveWriters.load() == 0);
 }
