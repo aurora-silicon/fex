@@ -247,10 +247,6 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   fextl::string FDExecEnv;
   fextl::string FDSeccompEnv;
 
-  if (IsRelativeToFD && fcntl(Args.dirfd, F_GETFD) == -1) {
-    return -EBADF;
-  }
-
   if (!IsFDExec) {
     // For absolute paths, check the rootfs first (if available)
     if (pathname[0] == '/') {
@@ -261,7 +257,9 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
         Filename = pathname;
       }
     } else if (IsRelativeToFD) {
-      Filename = fextl::fmt::format("/proc/self/fd/{}/{}", Args.dirfd, pathname);
+      // Only the name that the kernel gives to the program, or to the interpreter of a script. It can be longer than PATH_MAX, and /dev/fd
+      // may be missing, so the file is opened through the descriptor.
+      Filename = fextl::fmt::format("/dev/fd/{}/{}", Args.dirfd, pathname);
     } else {
       Filename = pathname;
     }
@@ -288,17 +286,43 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
 
   if (Args.flags & AT_EXECVE_CHECK) {
     // The kernel only checks whether the file may be executed. The format doesn't matter and nothing runs.
-    const uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, Filename.c_str(), argv, envp, Args.flags);
+    const char* Path = IsRelativeToFD ? pathname : Filename.c_str();
+    const uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, Path, argv, envp, Args.flags);
     SYSCALL_ERRNO();
   }
 
-  if (const uint64_t Error = IsFDExec ? CheckExecutable(Args.dirfd, "", AT_EMPTY_PATH) : CheckExecutable(AT_FDCWD, Filename.c_str(), 0)) {
+  // Read only once, as another thread can close the descriptor. AT_FDCWD has no flags.
+  const bool UsesFD = IsFDExec || IsRelativeToFD;
+  const int FDFlags = UsesFD && Args.dirfd != AT_FDCWD ? fcntl(Args.dirfd, F_GETFD) : 0;
+  if (FDFlags == -1) {
+    return -EBADF;
+  }
+  const bool IsCloseOnExecFD = FDFlags & FD_CLOEXEC;
+
+  if (const uint64_t Error = IsFDExec       ? CheckExecutable(Args.dirfd, "", AT_EMPTY_PATH) :
+                             IsRelativeToFD ? CheckExecutable(Args.dirfd, pathname, 0) :
+                                              CheckExecutable(AT_FDCWD, Filename.c_str(), 0)) {
     return Error;
   }
 
-  fextl::string ShebangInterpreter = IsFDExec ? GetShebangInterpFD(Args.dirfd) : GetShebangInterpFilename(Filename);
+  // A file relative to a descriptor is opened once, for all that follows.
+  struct OpenedFile {
+    ~OpenedFile() {
+      if (FD != -1) {
+        close(FD);
+      }
+    }
+    const int FD;
+  };
+  const OpenedFile RelativeFile {IsRelativeToFD ? openat(Args.dirfd, pathname, O_RDONLY | O_CLOEXEC) : -1};
+  if (IsRelativeToFD && RelativeFile.FD == -1) {
+    return -errno;
+  }
+  // The program or script if UsesFD is set. Otherwise Filename is its path.
+  const int FileFD = IsFDExec ? Args.dirfd : RelativeFile.FD;
+
+  fextl::string ShebangInterpreter = UsesFD ? GetShebangInterpFD(FileFD) : GetShebangInterpFilename(Filename);
   const bool IsShebang = !ShebangInterpreter.empty();
-  const bool IsCloseOnExecFD = (IsFDExec || IsRelativeToFD) && (fcntl(Args.dirfd, F_GETFD) & FD_CLOEXEC);
 
   // Of the program that runs in the end
   ELFLoader::ELFContainer::ELFType Type;
@@ -312,7 +336,7 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     }
     Type = ELFLoader::ELFContainer::GetELFType(ShebangInterpreter);
   } else {
-    Type = IsFDExec ? ELFLoader::ELFContainer::GetELFType(Args.dirfd) : ELFLoader::ELFContainer::GetELFType(Filename);
+    Type = UsesFD ? ELFLoader::ELFContainer::GetELFType(FileFD) : ELFLoader::ELFContainer::GetELFType(Filename);
   }
 
   if (Type == ELFLoader::ELFContainer::ELFType::TYPE_NONE) {
@@ -380,11 +404,9 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
         // Keep the already resolved host ELF open so a binary outside that RootFS can still be executed.
         // FEX_EXECVEFD_PATH distinguishes this path-backed FD from an anonymous memfd exec.
         EnvpArgs.emplace_back("FEX_EXECVEFD_PATH=1");
-        ProgramFD = open(Filename.c_str(), O_RDONLY);
-      } else {
-        // FEX closes the FD that it gets, but the program keeps the guest's one, unless that is close-on-exec. The copy never is.
-        ProgramFD = dup(Args.dirfd);
       }
+      // FEX closes the FD that it gets, but the program keeps the guest's one, unless that is close-on-exec. The copy never is.
+      ProgramFD = UsesFD ? dup(FileFD) : open(Filename.c_str(), O_RDONLY);
       if (ProgramFD == -1) {
         const int Error = errno;
         CloseSeccompFD();
@@ -434,11 +456,6 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     const uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, Path, argv, EnvpPtr, Args.flags);
     CloseSeccompFD();
     SYSCALL_ERRNO();
-  }
-
-  if (IsRelativeToFD) {
-    // The name that the kernel gives to the program, or to the interpreter of a script
-    Filename = fextl::fmt::format("/dev/fd/{}/{}", Args.dirfd, pathname);
   }
 
   // The loader passes this filename to the interpreter of a script as-is.
