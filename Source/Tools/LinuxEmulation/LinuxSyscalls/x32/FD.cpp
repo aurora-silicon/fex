@@ -805,7 +805,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(
     fadvise64, [](FEXCore::Core::CpuStateFrame* Frame, int32_t fd, uint32_t offset_low, uint32_t offset_high, uint32_t len, int advice) -> uint64_t {
       uint64_t Offset = (uint64_t(offset_high) << 32) | offset_low;
-      uint64_t Result = ::posix_fadvise64(fd, Offset, len, advice);
+      uint64_t Result = ::syscall(SYSCALL_DEF(fadvise64), fd, Offset, static_cast<uint64_t>(len), advice);
       SYSCALL_ERRNO();
     });
 
@@ -814,7 +814,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                uint32_t len_high, int advice) -> uint64_t {
                               uint64_t Offset = (uint64_t(offset_high) << 32) | offset_low;
                               uint64_t Len = (uint64_t(len_high) << 32) | len_low;
-                              uint64_t Result = ::posix_fadvise64(fd, Offset, Len, advice);
+                              uint64_t Result = ::syscall(SYSCALL_DEF(fadvise64), fd, Offset, Len, advice);
                               SYSCALL_ERRNO();
                             });
 
