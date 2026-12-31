@@ -556,7 +556,7 @@ static uint64_t GetMainStackSize(uint64_t MaxSize) {
 }
 
 void SyscallHandler::SetMainStack(FEXCore::Core::InternalThreadState* Thread, uint64_t GrowthLimit, uint64_t Begin, uint64_t End) {
-  auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
+  auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
   const auto Reservation = VMATracking.VMAs.find(GrowthLimit);
   LOGMAN_THROW_A_FMT(Reservation != VMATracking.VMAs.end(), "The range for the stack isn't tracked");
   Reservation->second.Flags.StackReservation = true;
@@ -577,7 +577,7 @@ void SyscallHandler::GrowMainStack(FEXCore::Core::InternalThreadState* Thread) {
   {
     // GuestMmap, GuestMunmap, GuestMremap and GuestMprotect hold this lock over the call to the kernel and the tracking of it. So no other
     // thread can map something between the check and the mprotect. brk takes MMapMutex before this lock, so don't take MMapMutex here.
-    auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
+    auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
     if (Begin >= MainStackBegin) {
       return;
     }
@@ -612,14 +612,16 @@ uint64_t SyscallHandler::FindMainStackMappingBegin(uint64_t Address) const {
   }
 
   const auto Stack = VMATracking.FindVMAEntry(Address);
-  if (Stack == VMATracking.VMAs.end()) {
+  if (Stack == VMATracking.VMAs.end() || !Stack->second.Flags.GrowsDown) {
     return Address;
   }
 
+  // The guest can have mapped something else inside the stack's range. That and everything below it isn't part of this mapping.
   uint64_t Begin = Stack->first;
   while (Begin > MainStackBegin) {
     const auto Lower = VMATracking.FindVMAEntry(Begin - 1);
-    if (Lower == VMATracking.VMAs.end() || Lower->second.Resource || Lower->second.Prot.All != Stack->second.Prot.All) {
+    if (Lower == VMATracking.VMAs.end() || Lower->second.Resource || !Lower->second.Flags.GrowsDown ||
+        Lower->second.Flags.Shared != Stack->second.Flags.Shared || Lower->second.Prot.All != Stack->second.Prot.All) {
       break;
     }
     Begin = Lower->first;

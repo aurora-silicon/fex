@@ -1399,6 +1399,56 @@ static uint64_t FindPartialMprotectChangedEnd(const VMATracking::VMATracking& Tr
   return ClampedEnd;
 }
 
+// Where the kernel's mapping that has Address begins. Linux can tell since 6.11.
+static std::optional<uint64_t> QueryHostMappingBegin(int MapsFD, uint64_t Address) {
+  procmap_query Query {};
+  Query.size = sizeof(Query);
+  Query.query_addr = Address;
+
+  int Ret;
+  do {
+    Ret = ::ioctl(MapsFD, PROCMAP_QUERY, &Query);
+  } while (Ret == -1 && errno == EINTR);
+  return Ret == -1 ? std::nullopt : std::optional<uint64_t> {Query.vma_start};
+}
+
+uint64_t SyscallHandler::ExtendMainStackMprotect(uint64_t Base, int HostProt) {
+  const uint64_t StackBegin = FindMainStackMappingBegin(Base);
+  if (StackBegin >= Base) {
+    return Base;
+  }
+  HostProt &= ~PROT_GROWSDOWN;
+
+  // The kernel has changed everything from the begin of its mapping. The stack can have more than one, because the kernel doesn't merge
+  // what GrowMainStack adds in a forked process. Change one of them at a time, from the top. If one fails, for example because the guest
+  // has sealed it, nothing in it or below it has changed, and everything above it has.
+  if (const int MapsFD = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC); MapsFD >= 0) {
+    const auto HostBegin = QueryHostMappingBegin(MapsFD, Base);
+    uint64_t Begin = std::max(HostBegin.value_or(0), StackBegin);
+    while (HostBegin && Begin > StackBegin) {
+      const auto LowerBegin = QueryHostMappingBegin(MapsFD, Begin - 1);
+      if (!LowerBegin) {
+        break;
+      }
+      const uint64_t Lower = std::max(*LowerBegin, StackBegin);
+      if (::mprotect(reinterpret_cast<void*>(Lower), Begin - Lower, HostProt) != 0) {
+        break;
+      }
+      Begin = Lower;
+    }
+    ::close(MapsFD);
+    if (HostBegin) {
+      return Begin;
+    }
+  }
+
+  // Without an answer from the kernel, its mapping begins where the tracked one does.
+  if (::mprotect(reinterpret_cast<void*>(StackBegin), Base - StackBegin, HostProt) == 0) {
+    return StackBegin;
+  }
+  return VMATracking.FindVMAEntry(Base)->first;
+}
+
 uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot) {
   auto Base = reinterpret_cast<uint64_t>(addr);
   const int HostProt = HostProtection(prot);
@@ -1422,14 +1472,10 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
     if (Result == -1) {
       Err = errno;
     } else if ((prot & PROT_GROWSDOWN) && len != 0) {
-      // The kernel has changed everything from the begin of its mapping. The stack can have more than one, because the kernel doesn't merge
-      // what GrowMainStack adds in a forked process.
-      const uint64_t Begin = FindMainStackMappingBegin(Base);
-      if (Begin < Base && ::mprotect(reinterpret_cast<void*>(Begin), Base - Begin, HostProt & ~PROT_GROWSDOWN) == 0) {
-        len += Base - Begin;
-        Base = Begin;
-        addr = reinterpret_cast<void*>(Begin);
-      }
+      const uint64_t Begin = ExtendMainStackMprotect(Base, HostProt);
+      len += Base - Begin;
+      Base = Begin;
+      addr = reinterpret_cast<void*>(Begin);
     }
 
     const size_t SMCPageSize = GetSMCPageSize();

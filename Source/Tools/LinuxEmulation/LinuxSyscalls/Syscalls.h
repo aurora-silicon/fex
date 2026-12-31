@@ -476,6 +476,11 @@ private:
   // - VMATracking.Mutex must be locked before calling
   uint64_t FindMainStackMappingBegin(uint64_t Address) const;
 
+  // Call after the kernel did an mprotect with PROT_GROWSDOWN at Base. Changes the rest of the main thread's stack below Base too, and
+  // returns where the changed memory begins. That is Base itself if it isn't in that stack.
+  // - VMATracking.Mutex must be locked before calling
+  uint64_t ExtendMainStackMprotect(uint64_t Base, int HostProt);
+
   // The main thread's stack. What is free between the growth limit and the begin has VMAFlags::StackReservation. Below the limit is a guard
   // page. The begin is guarded by VMATracking.Mutex, the others don't change after the start.
   uint64_t MainStackGrowthLimit {};

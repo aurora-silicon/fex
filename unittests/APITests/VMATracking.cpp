@@ -133,6 +133,43 @@ TEST_CASE("VMATracking::ChangeProtectionFlags computes tail split file offset fr
   CHECK(It3->second.Prot.All == RX.All);
 }
 
+TEST_CASE("VMATracking::ChangeProtectionFlags keeps MAP_GROWSDOWN and ends the stack reservation") {
+  using FEX::HLE::VMATracking::VMAFlags;
+  using FEX::HLE::VMATracking::VMAProt;
+  CHECK_FALSE(VMAFlags::fromFlags(MAP_PRIVATE | MAP_ANONYMOUS).GrowsDown);
+  CHECK_FALSE(VMAFlags::fromFlags(MAP_SHARED | MAP_ANONYMOUS).GrowsDown);
+  auto Flags = VMAFlags::fromFlags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN);
+  CHECK(Flags.GrowsDown);
+  CHECK_FALSE(Flags.Shared);
+  CHECK_FALSE(Flags.StackReservation);
+  Flags.StackReservation = true;
+
+  FEX::HLE::VMATracking::VMATracking Tracking;
+  std::unique_lock Lock(Tracking.Mutex);
+  const auto None = VMAProt::fromProt(PROT_NONE);
+  const auto RW = VMAProt::fromProt(PROT_READ | PROT_WRITE);
+  Tracking.TrackVMARange(nullptr, nullptr, 0x10000, 0, 0x8000, Flags, None);
+
+  // First the middle of the mapping, then the begin of what is left
+  Tracking.ChangeProtectionFlags(0x13000, 0x2000, RW);
+  Tracking.ChangeProtectionFlags(0x10000, 0x1000, RW);
+
+  const auto Check = [&](uint64_t Address, bool Changed) {
+    CAPTURE(Address);
+    const auto It = Tracking.FindVMAEntry(Address);
+    REQUIRE(It != Tracking.VMAs.end());
+    CHECK(It->second.Prot.All == (Changed ? RW.All : None.All));
+    CHECK(It->second.Flags.GrowsDown);
+    CHECK_FALSE(It->second.Flags.Shared);
+    CHECK(It->second.Flags.StackReservation == !Changed);
+  };
+  CHECK(Tracking.VMAs.size() == 4);
+  Check(0x10000, true);
+  Check(0x11000, false);
+  Check(0x13000, true);
+  Check(0x15000, false);
+}
+
 TEST_CASE("VMATracking::MappedResource interval tree handles dual-mapped JIT VMAs and splits") {
   FEX::HLE::VMATracking::VMATracking Tracking;
   std::unique_lock Lock(Tracking.Mutex);
