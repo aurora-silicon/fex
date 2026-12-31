@@ -130,7 +130,53 @@ TEST_CASE("LazyAFP - ClassifyLazyAFP covers fallback and AFP-requiring ops") {
     CHECK(ClassifyLazyAFP(Op) == Effect::None);
   }
 
-  for (IROps Op : {OP_PUSHROUNDINGMODE, OP_VBFCVTN, OP_VBFCVTN2, OP_VFABS, OP_VFNEG, OP_VFRECPPRECISION, OP_VFRSQRTPRECISION}) {
+  for (IROps Op : {OP_PUSHROUNDINGMODE, OP_VBFCVTN, OP_VBFCVTN2, OP_VFABS, OP_VFNEG, OP_VFRECPPRECISION, OP_VFRSQRTPRECISION,
+                   OP_FLOAT_FROMGPR_S, OP_VECTOR_STOF, OP_FCMP}) {
     CHECK(ClassifyLazyAFP(Op) == Effect::Needs);
   }
+
+  for (IROps Op : {OP_FLOAT_TOGPR_ZS, OP_VECTOR_FTOZS}) {
+    CHECK(ClassifyLazyAFP(Op) == Effect::None);
+  }
+}
+
+TEST_CASE("LazyAFP - Vector_FToZS only requires AFP for scalar-in-vector and 256-bit forms") {
+  auto RunWithFToZS = [](OpSize VecSize, OpSize ElemSize) -> Result {
+    FEXCore::Utils::PooledAllocatorMalloc Alloc;
+    IREmitter Emit(Alloc, false);
+    Emit.ReownOrClaimBuffer();
+    auto Header = Emit._IRHeader(Emit.Invalid(), 0x10000, 0, 0, 0, 0);
+    auto B0 = Emit.CreateCodeNode(true);
+    auto B1 = Emit.CreateCodeNode(false);
+    auto B2 = Emit.CreateCodeNode(false);
+    Emit.LinkCodeBlocks(B0, B1);
+    Emit.LinkCodeBlocks(B1, B2);
+    Header.first->Blocks = Emit.WrapNode(B0);
+
+    Emit.SetCurrentCodeBlock(B0);
+    Emit._Jump(B1);
+
+    Emit.SetCurrentCodeBlock(B1);
+    Ref Value = Emit._LoadRegister(0, RegClass::FPR, VecSize);
+    Emit._Vector_FToZS(VecSize, ElemSize, Value);
+    Emit._Jump(B2);
+
+    Emit.SetCurrentCodeBlock(B2);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, Emit.Invalid(), Emit.Invalid());
+
+    LazyAFPAnalysis Out;
+    AnalyzeLazyAFP(Emit.ViewIR(), [](uint32_t) { return true; }, Out);
+    return Out.EnsuredAtEntry;
+  };
+
+  // Packed 64/128-bit NEON forms do not require AFP, so B2 does not assume AFP enabled.
+  CHECK(RunWithFToZS(OpSize::i128Bit, OpSize::i32Bit) == Result {0, 0, 0});
+  CHECK(RunWithFToZS(OpSize::i128Bit, OpSize::i64Bit) == Result {0, 0, 0});
+  CHECK(RunWithFToZS(OpSize::i64Bit, OpSize::i32Bit) == Result {0, 0, 0});
+  // Scalar-in-vector (FPCR.NEP=1) and unverified SVE256 forms retain Effect::Needs,
+  // hoisting the check out of B1 into the unconditional predecessor B0.
+  CHECK(RunWithFToZS(OpSize::i128Bit, OpSize::i32Bit) != RunWithFToZS(OpSize::i32Bit, OpSize::i32Bit));
+  CHECK(RunWithFToZS(OpSize::i32Bit, OpSize::i32Bit) == Result {0, 1, 1});
+  CHECK(RunWithFToZS(OpSize::i64Bit, OpSize::i64Bit) == Result {0, 1, 1});
+  CHECK(RunWithFToZS(OpSize::i256Bit, OpSize::i32Bit) == Result {0, 1, 1});
 }
