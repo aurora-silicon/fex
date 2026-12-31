@@ -378,6 +378,11 @@ private:
     LOGMAN_THROW_A_FMT(RegClass == IR::RegClass::GPRFixed || RegClass == IR::RegClass::GPR, "Unexpected Class: {}", Reg.Class);
 
     if (RegClass == IR::RegClass::GPRFixed) {
+      // PF/AF static slots are reclaimed as dynamic registers when PF/AF live in NZCV (APFLG).
+      LOGMAN_THROW_A_FMT(PFAFInRegisters || (StaticRegisters[Reg.Reg] != REG_PF && StaticRegisters[Reg.Reg] != REG_AF), "PF/AF static "
+                                                                                                                        "register used "
+                                                                                                                        "without PF/AF "
+                                                                                                                        "registers");
       return StaticRegisters[Reg.Reg];
     } else if (RegClass == IR::RegClass::GPR) {
       return GeneralRegisters[Reg.Reg];
