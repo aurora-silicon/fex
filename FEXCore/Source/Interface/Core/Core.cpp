@@ -864,7 +864,7 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
       const bool HasInlinedLeaves = !BlockInfo->InlinedLeaves.empty();
       const uint64_t LastFoldedBranch = BlockInfo->LastFoldedBranch;
       const bool HardwareTSO = SupportsHardwareTSO;
-      const bool HasForceTSOInsts = !HardwareTSO && !ForceTSOInstructions.empty();
+      const bool HasForceTSOValidRanges = !HardwareTSO && !ForceTSOValidRanges.Empty();
       IR::ForceTSOMode CurrentForceTSO = IR::ForceTSOMode::NoOverride;
       OpDisp->SetForceTSO(IR::ForceTSOMode::NoOverride);
 
@@ -895,10 +895,10 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
 
         bool BlockInForceTSOValidRange = false;
         auto InstForceTSOIt = ForceTSOInstructions.end();
-        if (HasForceTSOInsts && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) [[unlikely]] {
+        if (HasForceTSOValidRanges && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) [[unlikely]] {
+          BlockInForceTSOValidRange = true;
           if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
             InstForceTSOIt = It;
-            BlockInForceTSOValidRange = true;
           }
         }
 
@@ -1072,7 +1072,7 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
 
                     if (!HardwareTSO) {
                       IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
-                      if (HasForceTSOInsts && ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                      if (HasForceTSOValidRanges && ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
                         LeafForceTSO =
                           ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
                       } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
