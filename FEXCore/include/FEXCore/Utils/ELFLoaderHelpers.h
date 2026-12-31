@@ -122,13 +122,18 @@ struct ProcStatMemFields {
 }
 
 // The load bias of an ET_DYN image: what is added to each address of the file so that its first page is at the start of the reservation.
-// Wraps if that page has a higher address in the file than in memory. The headers have passed CalculateDynElfSpan.
+// Wraps if that page has a higher address in the file than in memory. Without a PT_LOAD header it is the start of the reservation.
 [[nodiscard]] constexpr uintptr_t CalculateDynElfBias(uintptr_t Reservation, std::span<const Elf64_Phdr> Headers, size_t PageSize) noexcept {
+  bool HadPtLoad = false;
   uint64_t MinMapAddress = std::numeric_limits<uint64_t>::max();
   for (const auto& Header : Headers) {
     if (Header.p_type == PT_LOAD) {
+      HadPtLoad = true;
       MinMapAddress = std::min(MinMapAddress, FEXCore::AlignDownPowerOf2(Header.p_vaddr, PageSize));
     }
+  }
+  if (!HadPtLoad) {
+    return Reservation;
   }
   return static_cast<uintptr_t>(static_cast<uint64_t>(Reservation) - MinMapAddress);
 }

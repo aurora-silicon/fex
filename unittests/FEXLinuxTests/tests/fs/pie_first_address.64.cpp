@@ -7,6 +7,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <sys/wait.h>
 #include <system_error>
@@ -22,15 +23,92 @@
 //   3: started as an interpreter, and AT_BASE isn't its load address minus 0x400000
 //   4: brk doesn't give a page
 //   42: everything is right, and the page can be written to
-constexpr static uint8_t Code[] = {
-  0x48, 0x8d, 0x1d, 0xf9, 0xff, 0xff, 0xff, 0x49, 0x89, 0xdc, 0x48, 0x81, 0xe3, 0x00, 0xf0, 0xff, 0xff, 0x48, 0x8b, 0x0c, 0x24, 0x48,
-  0x8d, 0x74, 0xcc, 0x10, 0x48, 0xad, 0x48, 0x85, 0xc0, 0x75, 0xf9, 0x45, 0x31, 0xd2, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x48, 0xad, 0x48,
-  0x89, 0xc2, 0x48, 0xad, 0x83, 0xfa, 0x03, 0x4c, 0x0f, 0x44, 0xc0, 0x83, 0xfa, 0x09, 0x4c, 0x0f, 0x44, 0xc8, 0x83, 0xfa, 0x07, 0x4c,
-  0x0f, 0x44, 0xd0, 0x85, 0xd2, 0x75, 0xe0, 0x4d, 0x85, 0xd2, 0x75, 0x12, 0x48, 0x8d, 0x43, 0x40, 0x4c, 0x39, 0xc0, 0x75, 0x4d, 0xff,
-  0xc7, 0x4d, 0x39, 0xcc, 0x75, 0x46, 0xeb, 0x11, 0xbf, 0x03, 0x00, 0x00, 0x00, 0x49, 0x81, 0xc2, 0x00, 0x00, 0x40, 0x00, 0x49, 0x39,
-  0xda, 0x75, 0x33, 0x31, 0xff, 0xb8, 0x0c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x49, 0x89, 0xc4, 0x48, 0x8d, 0xb8, 0x00, 0x10, 0x00, 0x00,
-  0xb8, 0x0c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x4c, 0x29, 0xe0, 0xbf, 0x04, 0x00, 0x00, 0x00, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00, 0x75,
-  0x09, 0x41, 0x89, 0x04, 0x24, 0xbf, 0x2a, 0x00, 0x00, 0x00, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x0f, 0x05};
+// It is only copied to the files that the test makes, so it has to run at any address and can't use anything outside of it.
+extern "C" const uint8_t PieProgram[];
+extern "C" const uint8_t PieProgramEnd[];
+__asm__(R"(
+.pushsection .rodata
+PieProgram:
+  # r12 = the first instruction, rbx = the start of the file in memory
+  lea rbx, [rip + PieProgram]
+  mov r12, rbx
+  and rbx, -4096
+
+  # The stack has argc, argv, 0, envp, 0 and then the auxiliary vector. rsi = envp
+  mov rcx, [rsp]
+  lea rsi, [rsp + rcx * 8 + 16]
+.Lpie_skip_envp:
+  lodsq
+  test rax, rax
+  jnz .Lpie_skip_envp
+
+  # r8 = AT_PHDR, r9 = AT_ENTRY, r10 = AT_BASE
+  xor r10d, r10d
+  mov edi, 1
+.Lpie_next_auxv:
+  lodsq
+  mov rdx, rax
+  lodsq
+  cmp edx, 3 # AT_PHDR
+  cmove r8, rax
+  cmp edx, 9 # AT_ENTRY
+  cmove r9, rax
+  cmp edx, 7 # AT_BASE
+  cmove r10, rax
+  test edx, edx # AT_NULL
+  jnz .Lpie_next_auxv
+
+  # Without AT_BASE this is the program itself. edi has the exit code in case the next check fails.
+  test r10, r10
+  jnz .Lpie_interpreter
+  lea rax, [rbx + 64] # The program headers follow the ELF header
+  cmp rax, r8
+  jne .Lpie_exit
+  inc edi
+  cmp r12, r9
+  jne .Lpie_exit
+  jmp .Lpie_heap
+
+.Lpie_interpreter:
+  mov edi, 3
+  add r10, 0x400000
+  cmp r10, rbx
+  jne .Lpie_exit
+
+.Lpie_heap:
+  # r12 = brk(0), rax = brk(r12 + 4096) - r12
+  xor edi, edi
+  mov eax, 12 # brk
+  syscall
+  mov r12, rax
+  lea rdi, [rax + 4096]
+  mov eax, 12 # brk
+  syscall
+  sub rax, r12
+  mov edi, 4
+  cmp rax, 4096
+  jne .Lpie_exit
+  mov [r12], eax
+  mov edi, 42
+
+.Lpie_exit:
+  mov eax, 231 # exit_group
+  syscall
+PieProgramEnd:
+.popsection
+)");
+
+struct TemporaryDirectory {
+  std::string Path = (std::filesystem::temp_directory_path() / "fex_pie.XXXXXX").string();
+
+  TemporaryDirectory() {
+    REQUIRE(mkdtemp(Path.data()) != nullptr);
+  }
+  ~TemporaryDirectory() {
+    std::error_code Error;
+    std::filesystem::remove_all(Path, Error);
+  }
+};
 
 static std::string ReadLink(const char* Path) {
   char Data[PATH_MAX];
@@ -66,9 +144,9 @@ static int Run(std::string Program) {
 }
 
 TEST_CASE("PIEs that don't start at address 0") {
-  namespace fs = std::filesystem;
-  std::string Dir = (fs::temp_directory_path() / "fex_pie.XXXXXX").string();
-  REQUIRE(mkdtemp(Dir.data()) != nullptr);
+  const std::span Code {PieProgram, PieProgramEnd};
+  const TemporaryDirectory Directory;
+  const std::string& Dir = Directory.Path;
 
   // The last one is further away than the image and its heap are long.
   for (const uint64_t Address : {0x0, 0x10000, 0x400000, 0x10000000}) {
@@ -86,7 +164,4 @@ TEST_CASE("PIEs that don't start at address 0") {
     MakeFile(Program, MakeX86Program(Code, ET_DYN, Address, Interpreter));
     CHECK(Run(Program) == 42);
   }
-
-  std::error_code Error;
-  fs::remove_all(Dir, Error);
 }

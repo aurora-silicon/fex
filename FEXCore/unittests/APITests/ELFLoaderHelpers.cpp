@@ -181,6 +181,10 @@ TEST_CASE("ELFLoader - CalculateDynElfBias puts the first segment at the start o
   const std::array<Elf64_Phdr, 1> AtZero {Elf64_Phdr {.p_type = PT_LOAD, .p_vaddr = 0x200, .p_filesz = 0x100, .p_memsz = 0x100}};
   CHECK(CalculateDynElfBias(0x555555554000, AtZero, 4096) == 0x555555554000);
 
+  // Without a PT_LOAD header there is no first segment to subtract.
+  CHECK(CalculateDynElfBias(0x555555554000, {}, 4096) == 0x555555554000);
+  CHECK(CalculateDynElfBias(0x555555554000, std::span {Headers}.first(1), 4096) == 0x555555554000);
+
   // A segment that would go over the end of the address space is still rejected.
   const Elf64_Phdr Wraps {.p_type = PT_LOAD, .p_vaddr = 0x1000, .p_filesz = 0x2000, .p_memsz = 0x3000};
   CHECK_FALSE(PlanSegmentFileMap(static_cast<uintptr_t>(-0x2000), Wraps, 4096).has_value());
