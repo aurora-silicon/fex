@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <unistd.h>
 
 namespace {
@@ -319,4 +320,40 @@ TEST_CASE("ProcMaps: stale FD identity eviction, O_PATH/O_CREAT, dup2 overwrite,
   REQUIRE(ReadLen == static_cast<ssize_t>(Sentinel.size()));
   CHECK(std::string_view(Tmp, static_cast<size_t>(ReadLen)) == Sentinel);
   ::close(StaleFD);
+}
+
+TEST_CASE("ProcMaps: filtered text without a read through FEX") {
+  ProcMapsTestEnv Env;
+  auto& FM = Env.Handler->FM;
+
+  // The rest of this process can be above the guest's address space, and then the filtered text would be empty.
+  constexpr size_t MapLen = 0x20000;
+  void* Mapped = MapLowAnonymous(MapLen);
+  REQUIRE(Mapped != MAP_FAILED);
+
+  for (const auto& [Path, IsSmaps] : {std::pair {"/proc/self/maps", false}, std::pair {"/proc/self/smaps", true}}) {
+    const int FD = static_cast<int>(FM.Open(Path, O_RDONLY | O_CLOEXEC, 0));
+    REQUIRE(FD >= 0);
+
+    // sendfile goes straight to the host.
+    const int Out = ::memfd_create("out", MFD_CLOEXEC);
+    REQUIRE(Out >= 0);
+    size_t Size = 0;
+    ssize_t Sent;
+    while ((Sent = ::sendfile(Out, FD, nullptr, 1 << 20)) > 0) {
+      Size += static_cast<size_t>(Sent);
+    }
+    REQUIRE(Sent == 0);
+    REQUIRE(Size > 0);
+    std::string Copy(Size, '\0');
+    REQUIRE(::pread64(Out, Copy.data(), Size, 0) == static_cast<ssize_t>(Size));
+    ::close(Out);
+
+    const auto Scan = ScanMapsOutput(Copy, IsSmaps, reinterpret_cast<uint64_t>(Mapped));
+    CHECK(Scan.FoundNeedle);
+    CHECK(!Scan.FoundHostAddr);
+    CHECK(!Scan.OrphanedDetail);
+    REQUIRE(FM.Close(FD) == 0);
+  }
+  REQUIRE(::munmap(Mapped, MapLen) == 0);
 }

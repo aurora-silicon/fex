@@ -715,7 +715,15 @@ bool EmulatedFDManager::ReplaceProcMapsFD(int fd, const char* pathname, int flag
   State->TargetPid = MapsInfo.TargetPid;
   State->IsSelfPath = MapsInfo.IsSelfPath;
   State->IsSmaps = MapsInfo.IsSmaps;
-  State->NeedsRefresh = true;
+
+  {
+    // Fill the file now. Only the read calls of this process refresh it. sendfile, splice, a program after execve and a process that receives
+    // the descriptor use the memfd directly, and an empty one is the end of the file for them. If this fails, the first read tries again.
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(State->Mutex);
+    RefreshProcMapsLocked(fd, *State);
+    // The kernel makes the text when it's read, so the first read still has to refresh it.
+    State->NeedsRefresh = true;
+  }
 
   auto lk = FEXCore::MaskSignalsAndLockMutex<std::unique_lock>(ProcMapsMutex);
   auto [It, Inserted] = ProcMapsFDs.insert_or_assign(fd, std::move(State));
