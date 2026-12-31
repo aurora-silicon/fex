@@ -133,6 +133,9 @@ class ELFCodeLoader final : public FEX::CodeLoader {
       if (BrkBase) {
         BrkLoadBase = LoadBase + (TotalSize - BRK_SIZE);
       }
+
+      // The first segment isn't always at address 0. Go links its PIEs to 0x400000.
+      LoadBase = FEXCore::Utils::ELFLoader::CalculateDynElfBias(LoadBase, Elf.phdrs, Layout.PageSize);
     }
 
     for (const auto& Header : Elf.phdrs) {
@@ -559,7 +562,7 @@ public:
         return false;
       }
 
-      InterpeterElfBase = InterpLoadBase + InterpElf.phdrs.front().p_vaddr - InterpElf.phdrs.front().p_offset;
+      InterpeterElfBase = InterpLoadBase;
       Entrypoint = InterpLoadBase + InterpElf.ehdr.e_entry;
 
       // If the ELF has an interpreter and is dynamic then we should provide a address hint for loading.

@@ -558,6 +558,8 @@ static size_t CheckMemMapping(uint64_t Address, size_t Size, bool RequireWrite =
 
 GdbServer::HandledPacketType GdbServer::handleProgramOffsets() {
   auto CodeLoader = SyscallHandler->GetCodeLoader();
+  // Negative as a 64-bit number if a PIE was loaded below its first address, also for a 32-bit program.
+  // GDB's addition wraps too, so it still gets the right addresses.
   uint64_t BaseOffset = CodeLoader->GetBaseOffset();
   fextl::string str = fextl::fmt::format("Text={:x};Data={:x};Bss={:x}", BaseOffset, BaseOffset, BaseOffset);
   return {std::move(str), HandledPacketType::TYPE_ACK};
