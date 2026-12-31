@@ -178,12 +178,12 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(epoll_wait, Elements32(2, 3, 12));
   SET(epoll_pwait, Elements32(2, 3, 12));
   SET(epoll_pwait2, Elements32(2, 3, 12));
-  SET(io_setup, Bytes(2, HOST_WORD));
-  SET(io_submit, {Special});
-  SET(io_getevents, Elements(4, 3, 32));
-  SET(io_pgetevents, Elements(4, 3, 32));
-  SET(io_pgetevents_time64, Elements(4, 3, 32));
-  SET(io_cancel, Bytes(3, 32));
+  // 32-bit programs get ENOSYS for all aio calls
+  SET_X64(io_setup, Bytes(2, 8));
+  SET_X64(io_submit, {Special});
+  SET_X64(io_getevents, Elements(4, 3, 32));
+  SET_X64(io_pgetevents, Elements(4, 3, 32));
+  SET_X64(io_cancel, Bytes(3, 32));
   SET(io_uring_setup, Bytes(2, 120));
   SET(io_uring_register, {Special});
 
@@ -447,8 +447,7 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
       // One structure or an array. The addresses can also be those of buffers, and to register them the kernel has to be able to write them.
       VisitUnknownStructure(Args[3], std::max<uint64_t>(static_cast<uint32_t>(Args[4]) * 16ULL, 128));
     } else if (IS(io_submit)) {
-      // The kernel stores a key in each request, and many reads are done before the call returns. This is the host's call in both modes, so
-      // the array has 64-bit addresses.
+      // The kernel stores a key in each request, and many reads are done before the call returns.
       constexpr uint64_t MAX_REQUESTS = 64 * 1024;
       constexpr uint16_t COMMAND_PREAD = 0;
       constexpr uint16_t COMMAND_PREADV = 7;

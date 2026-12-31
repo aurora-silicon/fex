@@ -15,37 +15,12 @@ namespace FEXCore::Utils::X32FDIOFS {
 constexpr size_t MaxIovCount = 1024; // Linux UIO_MAXIOV / IOV_MAX
 constexpr int64_t MaxNonLFSOffset = std::numeric_limits<int32_t>::max();
 
-// Linux struct __compat_aio_sigset (8 bytes on x86-32 vs 16 bytes on 64-bit hosts).
-struct CompatAioSigSet32 {
-  uint32_t sigmask;
-  uint32_t sigsetsize;
-};
-static_assert(sizeof(CompatAioSigSet32) == 8);
-
-// Linux struct __aio_sigset (16 bytes on 64-bit hosts).
-struct HostAioSigSet {
-  const void* sigmask;
-  size_t sigsetsize;
-};
-static_assert(sizeof(HostAioSigSet) == sizeof(void*) + sizeof(size_t));
-
 // Raw copy-safe layout matching FEX::HLE::x32::iovec32.
 struct RawIovec32 {
   uint32_t iov_base;
   uint32_t iov_len;
 };
 static_assert(sizeof(RawIovec32) == 8);
-
-inline HostAioSigSet TranslateAioSigSet32(CompatAioSigSet32 Guest) {
-  return HostAioSigSet {
-    .sigmask = reinterpret_cast<const void*>(static_cast<uintptr_t>(Guest.sigmask)),
-    .sigsetsize = static_cast<size_t>(Guest.sigsetsize),
-  };
-}
-
-constexpr long SignExtendCompatLong(int32_t Value) {
-  return static_cast<long>(Value);
-}
 
 // Validates x86-32 legacy sigprocmask(2) `how` parameter.
 constexpr bool IsValidSigProcMaskHow(int How) {

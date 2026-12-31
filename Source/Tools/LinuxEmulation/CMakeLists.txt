@@ -28,7 +28,6 @@ add_library(LinuxEmulation STATIC
   LinuxSyscalls/x32/FD.cpp
   LinuxSyscalls/x32/FS.cpp
   LinuxSyscalls/x32/Info.cpp
-  LinuxSyscalls/x32/IO.cpp
   LinuxSyscalls/x32/Memory.cpp
   LinuxSyscalls/x32/Msg.cpp
   LinuxSyscalls/x32/NotImplemented.cpp
