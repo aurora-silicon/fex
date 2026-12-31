@@ -805,12 +805,16 @@ public:
     return true;
   }
 
-  // Point the OS to our new stack's argument data
-  void RemapArgumentData(uintptr_t NewArgStart, uint64_t ArgSize) {
+  // Point the OS to our new stack, its arguments and its environment. A program can write a title that is longer than its arguments, but
+  // the kernel only shows the rest if the environment comes right after them.
+  void RemapStackData(uintptr_t NewStackStart, uintptr_t NewArgStart, uint64_t ArgSize, uint64_t EnvSize) {
     struct prctl_mm_map map {};
     if (GetCurrentMap(map)) {
       map.arg_start = NewArgStart;
       map.arg_end = NewArgStart + ArgSize;
+      map.env_start = map.arg_end;
+      map.env_end = map.env_start + EnvSize;
+      map.start_stack = NewStackStart;
 
       int r = prctl(PR_SET_MM, PR_SET_MM_MAP, &map, sizeof(map), 0L);
       if (r != 0) {
@@ -942,7 +946,7 @@ public:
                                            AuxVariables, &AuxTabBase, &AuxTabSize);
     }
 
-    RemapArgumentData(StackPointer + ArgumentOffset, ArgumentBackingSize);
+    RemapStackData(StackPointer, StackPointer + ArgumentOffset, ArgumentBackingSize, EnvironmentBackingSize);
 #if defined(HAS_PROGRAM_INVOCATION_NAME) && HAS_PROGRAM_INVOCATION_NAME
     // Set the glibc invocation names to the process name.
     // Mesa uses this to determine application profiles.
