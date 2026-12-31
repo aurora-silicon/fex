@@ -55,12 +55,12 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     SYSCALL_ERRNO();
   });
 
-  REGISTER_SYSCALL_IMPL(chown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
+  REGISTER_SYSCALL_IMPL_X64(chown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
     uint64_t Result = ::chown(pathname, owner, group);
     SYSCALL_ERRNO();
   });
 
-  REGISTER_SYSCALL_IMPL(lchown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
+  REGISTER_SYSCALL_IMPL_X64(lchown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
     uint64_t Result = ::lchown(pathname, owner, group);
     SYSCALL_ERRNO();
   });

@@ -847,6 +847,11 @@ static const StoringCall StoringCalls[] = {
   {"futex_wait and futex_wake", SharedFutex2},
 #ifdef __i386__
   {"futex", SharedFutex},
+  {"getresuid with 16-bit IDs",
+   [](uint8_t* Memory, const RunCode& Run) {
+     Run();
+     return syscall(SYS_getresuid, Memory, Memory + 2, Memory + 4) == 0 && Load<uint16_t>(Memory) == syscall(SYS_getuid);
+   }},
 #else
   {"io_submit",
    [](uint8_t* Memory, const RunCode& Run) {

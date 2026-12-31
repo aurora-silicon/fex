@@ -56,6 +56,17 @@ using old_time32_t = int32_t;
 using compat_clock_t = int32_t;
 using fd_set32 = uint32_t;
 
+// The first UID and GID calls of i386 have 16-bit IDs. The kernel gives 65534 for a larger one (the default of kernel.overflowuid).
+constexpr compat_uid_t ToID16(uint32_t ID) {
+  return ID > 0xFFFF ? 65534 : ID;
+}
+
+// -1 stands for no ID in both sizes. Ignores the upper half of the register, like the kernel.
+constexpr uint32_t FromID16(uint32_t ID) {
+  const compat_uid_t ID16 = ID;
+  return ID16 == 0xFFFF ? ~0U : ID16;
+}
+
 // Can't use using with aligned attributes, clang doesn't honour it
 typedef FEX_ALIGNED(4) uint64_t compat_uint64_t;
 typedef FEX_ALIGNED(4) int64_t compat_int64_t;
