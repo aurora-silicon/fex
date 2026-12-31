@@ -713,14 +713,19 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // Linux does this first, so also if there is no frame.
   const auto GuestHandler = GuestAction->sigaction_handler.sigaction;
   if (GuestAction->sa_flags & SA_RESETHAND) {
-    // If SA_RESETHAND is set, then the signal handler is immediately reset to SIG_DFL.
-    std::lock_guard lk(GuestDelegatorMutex);
-    GuestAction->sigaction_handler.handler = SIG_DFL;
+    // SIGNAL_FOR_PAUSE is open in SignalHandlerThunk. Mask it, so that it can't stop this thread while it holds the lock.
+    auto lk = FEXCore::MaskSignalsAndLockMutex(GuestDelegatorMutex);
 
-    // If this signal is not required by FEX then the host gets SIG_DFL as well. Not the action from before the guest's first one: that is
-    // SIG_IGN if the program was started with the signal ignored.
-    if (HostHandlers[Signal].Required.load(std::memory_order_relaxed) != true) {
-      UpdateHostThunk(Signal);
+    // Another thread can have installed an action without SA_RESETHAND before this one got the lock. That one stays.
+    if (GuestAction->sa_flags & SA_RESETHAND) {
+      // If SA_RESETHAND is set, then the signal handler is immediately reset to SIG_DFL.
+      GuestAction->sigaction_handler.handler = SIG_DFL;
+
+      // If this signal is not required by FEX then the host gets SIG_DFL as well. Not the action from before the guest's first one: that is
+      // SIG_IGN if the program was started with the signal ignored.
+      if (HostHandlers[Signal].Required.load(std::memory_order_relaxed) != true) {
+        UpdateHostThunk(Signal);
+      }
     }
   }
 

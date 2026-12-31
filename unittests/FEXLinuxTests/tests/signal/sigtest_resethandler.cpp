@@ -188,13 +188,18 @@ TEST_CASE("Signals: Check flags reset handler thread.") {
 // Only runs when it's named, by the test below. Node.js ends itself in this way.
 TEST_CASE("child: One-shot handler that raises its signal", "[.child]") {
   static volatile sig_atomic_t Count;
-  const int Signal = atoi(getenv("RESETHAND_SIGNAL"));
+  const char* SignalText = getenv("RESETHAND_SIGNAL");
+  REQUIRE(SignalText != nullptr);
+  const int Signal = atoi(SignalText);
 
   struct sigaction act = {};
   act.sa_flags = SA_RESETHAND;
   act.sa_handler = [](int signum) {
     Count = Count + 1;
-    raise(signum);
+    // Only once, so that this ends if the handler stays installed.
+    if (Count == 1) {
+      raise(signum);
+    }
   };
   if (sigaction(Signal, &act, nullptr) != 0) {
     _exit(1);
@@ -211,6 +216,7 @@ TEST_CASE("Signals: One-shot handler of a program that starts with the signal ig
   CAPTURE(Signal, Ignored);
 
   int pid = ::fork();
+  REQUIRE(pid >= 0);
   if (pid == 0) {
     signal(Signal, Ignored ? SIG_IGN : SIG_DFL);
     setenv("RESETHAND_SIGNAL", std::to_string(Signal).c_str(), 1);
