@@ -14,6 +14,7 @@
 #endif
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -90,6 +91,7 @@ public:
   }
 
   uint64_t SimulatedCNTVCT {0};
+  uint64_t SimulatedFPCR {0};
   bool UsedCNTVCTSS {false};
   bool UsedCNTVCT {false};
   std::function<bool(FastLeafSimulator&, uint64_t Pc, uint32_t Bits)> OnBeforeInsn;
@@ -99,6 +101,12 @@ public:
     const uint32_t Bits = instr->GetInstructionBits();
 
     if (OnBeforeInsn && OnBeforeInsn(*this, Pc, Bits)) {
+      return;
+    }
+
+    // mrs xRt, FPCR (s3_3_c4_c4_0 -> 0xD53B4400 | Rt)
+    if ((Bits & 0xFFFFFFE0U) == 0xD53B4400U) {
+      WriteXRegister(Bits & 0x1FU, SimulatedFPCR);
       return;
     }
 
@@ -306,6 +314,116 @@ struct FastLeafSimHarness {
     bool UsedCNTVCTSS {};
     bool UsedCNTVCT {};
   };
+
+  struct MathRunResult {
+    Outcome Kind {Outcome::None};
+    uint32_t ResultBits {};
+    bool V0UpperZeroed {};
+    bool V0Unmodified {};
+    bool PreservedV1ToV15 {};
+    bool PreservedGPRs {};
+    uint64_t X9 {};
+    uint64_t X17 {};
+    uint64_t X23 {};
+    uint64_t InitialX17 {};
+    uint64_t InitialX23 {};
+  };
+
+  MathRunResult RunMath(uint64_t EntryPC, uint32_t Arg0Bits, uint32_t Arg1Bits, uint64_t TargetEC, uint64_t SimFPCR = 6ULL,
+                        bool CallRetMatch = true) {
+    Frame.ExitFunctionEC = ExitFunctionECSentinelPC;
+    Frame.DispatcherLoopTop = DispatcherLoopTopSentinelPC;
+    Frame.StateRIP = 0;
+
+    GuestStack.fill(0);
+    CallRetStack.fill(0);
+    const uint64_t InitialX23 = reinterpret_cast<uint64_t>(&GuestStack[16]);
+    GuestStack[16] = GuestReturnRIP;
+
+    const uint64_t InitialX17 = reinterpret_cast<uint64_t>(&CallRetStack[16]);
+    CallRetStack[16] = CallRetMatch ? GuestReturnRIP : (GuestReturnRIP + 0x100);
+    CallRetStack[17] = HostReturnSentinelPC;
+    Frame.CallRetSP = InitialX17;
+
+    vixl::aarch64::Decoder Decoder;
+    FastLeafSimulator Sim(&Decoder);
+    Sim.SimulatedFPCR = SimFPCR;
+
+    for (unsigned i = 0; i <= 8; ++i) {
+      Sim.WriteXRegister(i, 0xCAFE0000'00000000ULL | (uint64_t(i) << 16) | 0xBEEFU);
+    }
+    Sim.WriteXRegister(9, TargetEC);
+    Sim.WriteXRegister(17, InitialX17);
+    Sim.WriteXRegister(18, reinterpret_cast<uint64_t>(&TEB));
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(23, InitialX23);
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+
+    const uint64_t InitV0[2] = {0xDEAD'BEEF'0000'0000ULL | Arg0Bits, 0xFACE'FEED'1234'5678ULL};
+    const uint64_t InitV1[2] = {0xBAAD'F00D'0000'0000ULL | Arg1Bits, 0xABCD'EF01'9876'5432ULL};
+    {
+      vixl::aarch64::Simulator::qreg_t Q0 {}, Q1 {};
+      std::memcpy(Q0.val, InitV0, sizeof(Q0.val));
+      std::memcpy(Q1.val, InitV1, sizeof(Q1.val));
+      Sim.WriteQRegister(0, Q0);
+      Sim.WriteQRegister(1, Q1);
+    }
+    for (unsigned i = 2; i < 16; ++i) {
+      const uint64_t Words[2] = {
+        0x1111'0000'0000'0000ULL | (uint64_t(i) << 32) | 0xA5A5U,
+        0x2222'0000'0000'0000ULL | (uint64_t(i) << 32) | 0x5A5AU,
+      };
+      vixl::aarch64::Simulator::qreg_t Q {};
+      std::memcpy(Q.val, Words, sizeof(Q.val));
+      Sim.WriteQRegister(i, Q);
+    }
+
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPC));
+
+    uint64_t OutV0[2] {};
+    const auto Q0Out = Sim.ReadQRegister(0);
+    std::memcpy(OutV0, Q0Out.val, sizeof(OutV0));
+
+    bool PreservedV1ToV15 = true;
+    {
+      const auto Q1Out = Sim.ReadQRegister(1);
+      if (std::memcmp(Q1Out.val, InitV1, sizeof(InitV1)) != 0) {
+        PreservedV1ToV15 = false;
+      }
+      for (unsigned i = 2; i < 16; ++i) {
+        const uint64_t Words[2] = {
+          0x1111'0000'0000'0000ULL | (uint64_t(i) << 32) | 0xA5A5U,
+          0x2222'0000'0000'0000ULL | (uint64_t(i) << 32) | 0x5A5AU,
+        };
+        const auto Q = Sim.ReadQRegister(i);
+        if (std::memcmp(Q.val, Words, sizeof(Q.val)) != 0) {
+          PreservedV1ToV15 = false;
+        }
+      }
+    }
+
+    bool PreservedGPRs = true;
+    for (unsigned i = 0; i <= 8; ++i) {
+      if (static_cast<uint64_t>(Sim.ReadXRegister(i)) != (0xCAFE0000'00000000ULL | (uint64_t(i) << 16) | 0xBEEFU)) {
+        PreservedGPRs = false;
+      }
+    }
+
+    return {
+      .Kind = static_cast<Outcome>(Sim.ReadXRegister(20)),
+      .ResultBits = static_cast<uint32_t>(OutV0[0] & 0xFFFFFFFFULL),
+      .V0UpperZeroed = (OutV0[0] >> 32) == 0 && OutV0[1] == 0,
+      .V0Unmodified = OutV0[0] == InitV0[0] && OutV0[1] == InitV0[1],
+      .PreservedV1ToV15 = PreservedV1ToV15,
+      .PreservedGPRs = PreservedGPRs,
+      .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
+      .X17 = static_cast<uint64_t>(Sim.ReadXRegister(17)),
+      .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
+      .InitialX17 = InitialX17,
+      .InitialX23 = InitialX23,
+    };
+  }
 
   RunResult Run3Args(uint64_t EntryPC, uint64_t Arg0, uint64_t Arg1, uint64_t Arg2, uint64_t TargetEC, bool CallRetMatch = true,
                      bool* PreservedXMM = nullptr) {
@@ -1599,6 +1717,13 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     uint64_t FastLeafGetProcessHeap {};
     uint64_t FastLeafMemMove {};
     uint64_t FastLeafMemSet {};
+    uint64_t FastLeafFmodF {};
+    uint64_t FastLeafExp2F {};
+    uint64_t FastLeafExpF {};
+    uint64_t FastLeafSinF {};
+    uint64_t FastLeafCosF {};
+    uint64_t FastLeafLog2F {};
+    uint64_t FastLeafAtan2F {};
   };
 
   uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -1631,10 +1756,17 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     .FastLeafGetProcessHeap = offsetof(TrampMockFrame, FastLeafGetProcessHeap),
     .FastLeafMemMove = offsetof(TrampMockFrame, FastLeafMemMove),
     .FastLeafMemSet = offsetof(TrampMockFrame, FastLeafMemSet),
+    .FastLeafFmodF = offsetof(TrampMockFrame, FastLeafFmodF),
+    .FastLeafExp2F = offsetof(TrampMockFrame, FastLeafExp2F),
+    .FastLeafExpF = offsetof(TrampMockFrame, FastLeafExpF),
+    .FastLeafSinF = offsetof(TrampMockFrame, FastLeafSinF),
+    .FastLeafCosF = offsetof(TrampMockFrame, FastLeafCosF),
+    .FastLeafLog2F = offsetof(TrampMockFrame, FastLeafLog2F),
+    .FastLeafAtan2F = offsetof(TrampMockFrame, FastLeafAtan2F),
   };
   const size_t IslandSize = FEXCore::CPU::EmitArm64ECTrampolineIsland(Emit, Offsets);
   REQUIRE(IslandSize == FEXCore::CPU::Arm64ECTrampolineLayout::TotalAlignedSize);
-  REQUIRE(IslandSize == 304);
+  REQUIRE(IslandSize == 384);
   REQUIRE((IslandSize & 15U) == 0);
 
   auto EmitSentinel = [&](uint32_t Tag) -> uint64_t {
@@ -1669,6 +1801,13 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
   Frame.FastLeafGetProcessHeap = EmitSentinel(22);
   Frame.FastLeafMemMove = EmitSentinel(23);
   Frame.FastLeafMemSet = EmitSentinel(24);
+  Frame.FastLeafFmodF = EmitSentinel(25);
+  Frame.FastLeafExp2F = EmitSentinel(26);
+  Frame.FastLeafExpF = EmitSentinel(27);
+  Frame.FastLeafSinF = EmitSentinel(28);
+  Frame.FastLeafCosF = EmitSentinel(29);
+  Frame.FastLeafLog2F = EmitSentinel(30);
+  Frame.FastLeafAtan2F = EmitSentinel(31);
 
   using Kind = FEXCore::HLE::Arm64ECFastLeafKind;
   struct Case {
@@ -1702,6 +1841,13 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     {Kind::FastGetProcessHeap, 22, false},
     {Kind::FastMemMove, 23, false},
     {Kind::FastMemSet, 24, false},
+    {Kind::FastFmodF, 25, false},
+    {Kind::FastExp2F, 26, false},
+    {Kind::FastExpF, 27, false},
+    {Kind::FastSinF, 28, false},
+    {Kind::FastCosF, 29, false},
+    {Kind::FastLog2F, 30, false},
+    {Kind::FastAtan2F, 31, false},
   };
 
   const uint64_t GuestSP = 0x0000'0000'5555'1000ULL;
@@ -3741,6 +3887,239 @@ TEST_CASE("Arm64ECFastLeaves - FastLeafMemMove and FastLeafMemSet sizes, overlap
   }
 
   munmap(Pages, 3 * 4096);
+}
+
+TEST_CASE("Arm64ECFastLeaves - CRT scalar FP math fast leaves accuracy, FPCR guards, and fallback") {
+  FastLeafSimHarness Env(/*SupportsAtomics=*/false);
+
+  const auto F2U = [](float v) -> uint32_t {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+  };
+  const auto U2F = [](uint32_t u) -> float {
+    float v;
+    std::memcpy(&v, &u, sizeof(v));
+    return v;
+  };
+  const auto UlpDiff = [](uint32_t a, uint32_t b) -> uint32_t {
+    if (a == b) {
+      return 0;
+    }
+    if ((a >> 31) != (b >> 31)) {
+      return 0xFFFFFFFFU;
+    }
+    return a > b ? (a - b) : (b - a);
+  };
+
+  SECTION("FastLeafFmodF is bit-exact IEEE-754 across normal pairs and falls back on specials/subnormals") {
+    const std::pair<float, float> Pairs[] = {
+      {0.0f, 1.0f}, {-0.0f, 1.0f}, {0.0f, -3.5f}, {-0.0f, -3.5f},
+      {1.5f, 3.0f}, {-1.5f, 3.0f}, {3.0f, 3.0f}, {-3.0f, 3.0f}, {3.0f, -3.0f},
+      {5.75f, 2.0f}, {-5.75f, 2.0f}, {6.2831853f, 3.1415927f}, {1000.1234f, 0.37f},
+      {1e20f, 3.14159265f}, {-1e30f, 1e-10f}, {1e38f, 1e-30f}, {3.4028234e38f, 1.1754944e-38f},
+      {7.0f, 0.25f}, {-7.0f, -0.25f},
+    };
+    for (auto [x, y] : Pairs) {
+      const uint32_t ExpBits = F2U(std::fmod(x, y));
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafFmodF, F2U(x), F2U(y), Env.TargetECAddr, /*SimFPCR=*/0x03C00007ULL);
+      REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.ResultBits == ExpBits);
+      CHECK(Res.V0UpperZeroed);
+      CHECK(Res.PreservedV1ToV15);
+      CHECK(Res.PreservedGPRs);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+    }
+
+    const std::pair<uint32_t, uint32_t> Fallbacks[] = {
+      {F2U(1.0f), F2U(0.0f)},
+      {F2U(1.0f), F2U(-0.0f)},
+      {0x7F800000U, F2U(1.0f)},
+      {0x7FC00000U, F2U(1.0f)},
+      {F2U(1.0f), 0x7F800000U},
+      {F2U(1.0f), 0x7FC00000U},
+      {0x00000001U, F2U(1.0f)},
+      {F2U(1.0f), 0x00000001U},
+      {0x00800003U, 0x00800002U},
+    };
+    for (auto [ux, uy] : Fallbacks) {
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafFmodF, ux, uy, Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.V0Unmodified);
+      CHECK(Res.PreservedV1ToV15);
+      CHECK(Res.PreservedGPRs);
+      CHECK(Res.X9 == Env.TargetECAddr);
+    }
+  }
+
+  SECTION("FastLeafExp2F and FastLeafExpF accuracy <= 1 ULP and domain guards") {
+    const float Exp2Inputs[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.5f, 3.1415926f, -12.75f, 100.25f, -100.25f, 125.99f, -125.99f};
+    for (float x : Exp2Inputs) {
+      const uint32_t RefBits = F2U(static_cast<float>(std::exp2(static_cast<double>(x))));
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafExp2F, F2U(x), 0, Env.TargetECAddr, /*SimFPCR=*/6ULL);
+      REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(UlpDiff(Res.ResultBits, RefBits) <= 1U);
+      CHECK(Res.V0UpperZeroed);
+      CHECK(Res.PreservedV1ToV15);
+      CHECK(Res.PreservedGPRs);
+    }
+    for (uint32_t ux : {F2U(126.0f), F2U(-126.0f), 0x7F800000U, 0xFF800000U, 0x7FC00000U}) {
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafExp2F, ux, 0, Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.V0Unmodified);
+    }
+
+    const float ExpInputs[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.333f, -2.718f, 40.5f, -40.5f, 86.99f, -86.99f};
+    for (float x : ExpInputs) {
+      const uint32_t RefBits = F2U(static_cast<float>(std::exp(static_cast<double>(x))));
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafExpF, F2U(x), 0, Env.TargetECAddr, /*SimFPCR=*/6ULL);
+      REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(UlpDiff(Res.ResultBits, RefBits) <= 1U);
+      CHECK(Res.V0UpperZeroed);
+      CHECK(Res.PreservedV1ToV15);
+      CHECK(Res.PreservedGPRs);
+    }
+    for (uint32_t ux : {F2U(87.0f), F2U(-87.0f), 0x7F800000U, 0x7FC00000U}) {
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafExpF, ux, 0, Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.V0Unmodified);
+    }
+  }
+
+  SECTION("FastLeafSinF and FastLeafCosF accuracy <= 1 ULP, signed zero, and range guards") {
+    {
+      const auto PosZero = Env.RunMath(Env.Addrs.FastLeafSinF, 0x00000000U, 0, Env.TargetECAddr);
+      REQUIRE(PosZero.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(PosZero.ResultBits == 0x00000000U);
+      CHECK(PosZero.V0UpperZeroed);
+
+      const auto NegZero = Env.RunMath(Env.Addrs.FastLeafSinF, 0x80000000U, 0, Env.TargetECAddr);
+      REQUIRE(NegZero.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(NegZero.ResultBits == 0x80000000U);
+      CHECK(NegZero.V0UpperZeroed);
+    }
+
+    const float TrigInputs[] = {
+      0.0f, -0.0f, 1e-7f, -1e-7f, 0.5f, -0.5f, 1.5707963f, -1.5707963f,
+      3.1415926f, -3.1415926f, 4.712389f, 6.2831853f, 100.0f, -12345.678f, 524287.5f, -524287.5f,
+    };
+    for (float x : TrigInputs) {
+      const uint32_t SinRef = F2U(static_cast<float>(std::sin(static_cast<double>(x))));
+      const auto SinRes = Env.RunMath(Env.Addrs.FastLeafSinF, F2U(x), 0, Env.TargetECAddr);
+      REQUIRE(SinRes.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(UlpDiff(SinRes.ResultBits, SinRef) <= 1U);
+      CHECK(SinRes.V0UpperZeroed);
+      CHECK(SinRes.PreservedV1ToV15);
+      CHECK(SinRes.PreservedGPRs);
+
+      const uint32_t CosRef = F2U(static_cast<float>(std::cos(static_cast<double>(x))));
+      const auto CosRes = Env.RunMath(Env.Addrs.FastLeafCosF, F2U(x), 0, Env.TargetECAddr);
+      REQUIRE(CosRes.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(UlpDiff(CosRes.ResultBits, CosRef) <= 1U);
+      CHECK(CosRes.V0UpperZeroed);
+      CHECK(CosRes.PreservedV1ToV15);
+      CHECK(CosRes.PreservedGPRs);
+    }
+    for (uint32_t ux : {F2U(524288.0f), F2U(-524288.0f), 0x7F800000U, 0x7FC00000U}) {
+      CHECK(Env.RunMath(Env.Addrs.FastLeafSinF, ux, 0, Env.TargetECAddr).Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Env.RunMath(Env.Addrs.FastLeafCosF, ux, 0, Env.TargetECAddr).Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    }
+  }
+
+  SECTION("FastLeafLog2F and FastLeafAtan2F accuracy <= 1 ULP and domain guards") {
+    const float LogInputs[] = {1.1754944e-38f, 1e-10f, 0.25f, 0.5f, 0.70710678f, 0.999999f, 1.0f, 1.000001f, 1.4142135f, 2.0f, 10.0f, 1e20f, 3.4028234e38f};
+    for (float x : LogInputs) {
+      const uint32_t RefBits = F2U(static_cast<float>(std::log2(static_cast<double>(x))));
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafLog2F, F2U(x), 0, Env.TargetECAddr);
+      REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(UlpDiff(Res.ResultBits, RefBits) <= 1U);
+      CHECK(Res.V0UpperZeroed);
+      CHECK(Res.PreservedV1ToV15);
+      CHECK(Res.PreservedGPRs);
+    }
+    for (uint32_t ux : {0x00000000U, 0x80000000U, 0x007FFFFFU, F2U(-1.0f), 0x7F800000U, 0x7FC00000U}) {
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafLog2F, ux, 0, Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.V0Unmodified);
+    }
+
+    const std::pair<float, float> AtanPairs[] = {
+      {1.0f, 1.0f}, {-1.0f, 1.0f}, {1.0f, -1.0f}, {-1.0f, -1.0f},
+      {0.1f, 1.0f}, {0.414f, 1.0f}, {0.415f, 1.0f}, {0.9f, 1.0f},
+      {2.5f, 1.0f}, {-2.5f, 1.0f}, {2.5f, -1.0f}, {-2.5f, -1.0f},
+      {1e-20f, 1.0f}, {1e20f, 1.0f}, {-3.7f, 0.01f}, {0.01f, -3.7f},
+      {U2F(0x00800001U), 1.0f},
+      {U2F(0x00800000U), -2.0f},
+      {1e-25f, -1e25f},
+    };
+    for (auto [y, x] : AtanPairs) {
+      const uint32_t RefBits = F2U(static_cast<float>(std::atan2(static_cast<double>(y), static_cast<double>(x))));
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafAtan2F, F2U(y), F2U(x), Env.TargetECAddr);
+      REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(UlpDiff(Res.ResultBits, RefBits) <= 1U);
+      CHECK(Res.V0UpperZeroed);
+      CHECK(Res.PreservedV1ToV15);
+      CHECK(Res.PreservedGPRs);
+    }
+    const std::pair<uint32_t, uint32_t> AtanFallbacks[] = {
+      {0x00000000U, F2U(1.0f)}, {F2U(1.0f), 0x00000000U}, {0x00000001U, F2U(1.0f)},
+      {F2U(1.0f), 0x00000001U}, {0x7F800000U, F2U(1.0f)}, {F2U(1.0f), 0x7FC00000U},
+      // Underflow / subnormal-result pairs (x > 0, |y|/|x| <= 2^-126) must fall back to CRT.
+      {F2U(1e-25f), F2U(1e25f)}, {F2U(-1e-25f), F2U(1e25f)},
+      {0x00800000U, F2U(2.0f)}, {0x80800000U, F2U(2.0f)},
+      {0x00800000U, F2U(1.5f)}, {0x00800000U, F2U(1.0f)},
+    };
+    for (auto [uy, ux] : AtanFallbacks) {
+      const auto Res = Env.RunMath(Env.Addrs.FastLeafAtan2F, uy, ux, Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.V0Unmodified);
+      CHECK(Res.PreservedV1ToV15);
+      CHECK(Res.PreservedGPRs);
+    }
+  }
+
+  SECTION("Non-default FPCR, SuspendDoorbell, and CallRetStack miss behave cleanly") {
+    const uint64_t FpEntries[] = {
+      Env.Addrs.FastLeafExp2F, Env.Addrs.FastLeafExpF, Env.Addrs.FastLeafSinF,
+      Env.Addrs.FastLeafCosF, Env.Addrs.FastLeafLog2F, Env.Addrs.FastLeafAtan2F,
+    };
+    for (uint64_t Entry : FpEntries) {
+      for (uint64_t BadFPCR : {1ULL << 22, 1ULL << 23, 1ULL << 19, 1ULL << 25, 1ULL << 8}) {
+        const auto Res = Env.RunMath(Entry, F2U(1.0f), F2U(1.0f), Env.TargetECAddr, BadFPCR);
+        CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+        CHECK(Res.V0Unmodified);
+        CHECK(Res.PreservedV1ToV15);
+        CHECK(Res.PreservedGPRs);
+      }
+      for (uint64_t GoodFPCR : {0ULL, 1ULL, 6ULL, 0x01000000ULL, 0x01000007ULL}) {
+        CHECK(Env.RunMath(Entry, F2U(1.0f), F2U(1.0f), Env.TargetECAddr, GoodFPCR).Kind == FastLeafSimHarness::Outcome::HostReturn);
+      }
+    }
+    CHECK(Env.RunMath(Env.Addrs.FastLeafSinF, 0x00000001U, 0, Env.TargetECAddr, 0x01000007ULL).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.RunMath(Env.Addrs.FastLeafSinF, 0x807FFFFFU, 0, Env.TargetECAddr, 0x01000007ULL).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.RunMath(Env.Addrs.FastLeafAtan2F, F2U(1e-25f), F2U(1e25f), Env.TargetECAddr, 0x01000007ULL).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.RunMath(Env.Addrs.FastLeafAtan2F, 0x00800000U, F2U(2.0f), Env.TargetECAddr, 0x01000007ULL).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+
+    Env.Frame.SuspendDoorbell = 1;
+    for (uint64_t Entry : {Env.Addrs.FastLeafFmodF, Env.Addrs.FastLeafExp2F, Env.Addrs.FastLeafExpF, Env.Addrs.FastLeafSinF,
+                           Env.Addrs.FastLeafCosF, Env.Addrs.FastLeafLog2F, Env.Addrs.FastLeafAtan2F}) {
+      const auto Res = Env.RunMath(Entry, F2U(1.0f), F2U(1.0f), Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.V0Unmodified);
+    }
+    Env.Frame.SuspendDoorbell = 0;
+
+    const auto Miss = Env.RunMath(Env.Addrs.FastLeafExp2F, F2U(3.0f), 0, Env.TargetECAddr, 6ULL, /*CallRetMatch=*/false);
+    CHECK(Miss.Kind == FastLeafSimHarness::Outcome::DispatcherLoopTop);
+    CHECK(Env.Frame.StateRIP == FastLeafSimHarness::GuestReturnRIP);
+    CHECK(Miss.ResultBits == F2U(8.0f));
+    CHECK(Miss.V0UpperZeroed);
+  }
 }
 #endif
 

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/mman.h>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -2290,37 +2291,52 @@ TEST_CASE("Arm64ECFusedEntry - Expanded zero-FPCR leaves & Mixed-FP / Sret fused
 TEST_CASE("Arm64EC NoFP fused leaf kind helpers & page collection") {
   using FEXCore::Arm64ECStandardEntryThunkKind;
   using FEXCore::BaseFusedEntryKind;
+  using FEXCore::IsNoFPCRFusedEntryKind;
   using FEXCore::IsNoFPFusedEntryKind;
+  using FEXCore::IsZeroFPCRFusedEntryKind;
+  using FEXCore::ToNoFPCRFusedEntryKind;
   using FEXCore::ToNoFPFusedEntryKind;
 
-  static_assert(FEXCore::ARM64EC_FUSED_ENTRY_COUNT == 44);
+  static_assert(FEXCore::ARM64EC_FUSED_ENTRY_COUNT == 58);
 
-  const std::pair<Arm64ECStandardEntryThunkKind, Arm64ECStandardEntryThunkKind> Pairs[] = {
-    {Arm64ECStandardEntryThunkKind::Void4, Arm64ECStandardEntryThunkKind::NoFPVoid4},
-    {Arm64ECStandardEntryThunkKind::Int4, Arm64ECStandardEntryThunkKind::NoFPInt4},
-    {Arm64ECStandardEntryThunkKind::Void5, Arm64ECStandardEntryThunkKind::NoFPVoid5},
-    {Arm64ECStandardEntryThunkKind::Int5, Arm64ECStandardEntryThunkKind::NoFPInt5},
-    {Arm64ECStandardEntryThunkKind::Void6, Arm64ECStandardEntryThunkKind::NoFPVoid6},
-    {Arm64ECStandardEntryThunkKind::Int6, Arm64ECStandardEntryThunkKind::NoFPInt6},
-    {Arm64ECStandardEntryThunkKind::Void7, Arm64ECStandardEntryThunkKind::NoFPVoid7},
-    {Arm64ECStandardEntryThunkKind::Int7, Arm64ECStandardEntryThunkKind::NoFPInt7},
-    {Arm64ECStandardEntryThunkKind::Void8, Arm64ECStandardEntryThunkKind::NoFPVoid8},
-    {Arm64ECStandardEntryThunkKind::Int8, Arm64ECStandardEntryThunkKind::NoFPInt8},
-    {Arm64ECStandardEntryThunkKind::Sret0, Arm64ECStandardEntryThunkKind::NoFPSret0},
-    {Arm64ECStandardEntryThunkKind::Sret1, Arm64ECStandardEntryThunkKind::NoFPSret1},
-    {Arm64ECStandardEntryThunkKind::Sret2, Arm64ECStandardEntryThunkKind::NoFPSret2},
-    {Arm64ECStandardEntryThunkKind::Sret3, Arm64ECStandardEntryThunkKind::NoFPSret3},
+  const std::tuple<Arm64ECStandardEntryThunkKind, Arm64ECStandardEntryThunkKind, Arm64ECStandardEntryThunkKind> Triples[] = {
+    {Arm64ECStandardEntryThunkKind::Void4, Arm64ECStandardEntryThunkKind::NoFPVoid4, Arm64ECStandardEntryThunkKind::NoFPCRVoid4},
+    {Arm64ECStandardEntryThunkKind::Int4, Arm64ECStandardEntryThunkKind::NoFPInt4, Arm64ECStandardEntryThunkKind::NoFPCRInt4},
+    {Arm64ECStandardEntryThunkKind::Void5, Arm64ECStandardEntryThunkKind::NoFPVoid5, Arm64ECStandardEntryThunkKind::NoFPCRVoid5},
+    {Arm64ECStandardEntryThunkKind::Int5, Arm64ECStandardEntryThunkKind::NoFPInt5, Arm64ECStandardEntryThunkKind::NoFPCRInt5},
+    {Arm64ECStandardEntryThunkKind::Void6, Arm64ECStandardEntryThunkKind::NoFPVoid6, Arm64ECStandardEntryThunkKind::NoFPCRVoid6},
+    {Arm64ECStandardEntryThunkKind::Int6, Arm64ECStandardEntryThunkKind::NoFPInt6, Arm64ECStandardEntryThunkKind::NoFPCRInt6},
+    {Arm64ECStandardEntryThunkKind::Void7, Arm64ECStandardEntryThunkKind::NoFPVoid7, Arm64ECStandardEntryThunkKind::NoFPCRVoid7},
+    {Arm64ECStandardEntryThunkKind::Int7, Arm64ECStandardEntryThunkKind::NoFPInt7, Arm64ECStandardEntryThunkKind::NoFPCRInt7},
+    {Arm64ECStandardEntryThunkKind::Void8, Arm64ECStandardEntryThunkKind::NoFPVoid8, Arm64ECStandardEntryThunkKind::NoFPCRVoid8},
+    {Arm64ECStandardEntryThunkKind::Int8, Arm64ECStandardEntryThunkKind::NoFPInt8, Arm64ECStandardEntryThunkKind::NoFPCRInt8},
+    {Arm64ECStandardEntryThunkKind::Sret0, Arm64ECStandardEntryThunkKind::NoFPSret0, Arm64ECStandardEntryThunkKind::NoFPCRSret0},
+    {Arm64ECStandardEntryThunkKind::Sret1, Arm64ECStandardEntryThunkKind::NoFPSret1, Arm64ECStandardEntryThunkKind::NoFPCRSret1},
+    {Arm64ECStandardEntryThunkKind::Sret2, Arm64ECStandardEntryThunkKind::NoFPSret2, Arm64ECStandardEntryThunkKind::NoFPCRSret2},
+    {Arm64ECStandardEntryThunkKind::Sret3, Arm64ECStandardEntryThunkKind::NoFPSret3, Arm64ECStandardEntryThunkKind::NoFPCRSret3},
   };
-  for (const auto [Base, NoFP] : Pairs) {
+  for (const auto [Base, NoFP, NoFPCR] : Triples) {
     CHECK_FALSE(IsNoFPFusedEntryKind(Base));
+    CHECK_FALSE(IsNoFPCRFusedEntryKind(Base));
+    CHECK_FALSE(IsZeroFPCRFusedEntryKind(Base));
     CHECK(IsNoFPFusedEntryKind(NoFP));
+    CHECK_FALSE(IsNoFPCRFusedEntryKind(NoFP));
+    CHECK(IsZeroFPCRFusedEntryKind(NoFP));
+    CHECK_FALSE(IsNoFPFusedEntryKind(NoFPCR));
+    CHECK(IsNoFPCRFusedEntryKind(NoFPCR));
+    CHECK(IsZeroFPCRFusedEntryKind(NoFPCR));
     CHECK(ToNoFPFusedEntryKind(Base) == NoFP);
     CHECK(ToNoFPFusedEntryKind(NoFP) == Arm64ECStandardEntryThunkKind::None);
+    CHECK(ToNoFPFusedEntryKind(NoFPCR) == Arm64ECStandardEntryThunkKind::None);
+    CHECK(ToNoFPCRFusedEntryKind(Base) == NoFPCR);
+    CHECK(ToNoFPCRFusedEntryKind(NoFP) == Arm64ECStandardEntryThunkKind::None);
+    CHECK(ToNoFPCRFusedEntryKind(NoFPCR) == Arm64ECStandardEntryThunkKind::None);
     CHECK(BaseFusedEntryKind(NoFP) == Base);
+    CHECK(BaseFusedEntryKind(NoFPCR) == Base);
     CHECK(BaseFusedEntryKind(Base) == Base);
   }
 
-  // Mixed Int+FP thunks and None must never promote to NoFP.
+  // Mixed Int+FP thunks and None must never promote to NoFP or NoFPCR.
   for (const auto FpKind : {
          Arm64ECStandardEntryThunkKind::None,
          Arm64ECStandardEntryThunkKind::VoidFmovS0S1,
@@ -2331,7 +2347,10 @@ TEST_CASE("Arm64EC NoFP fused leaf kind helpers & page collection") {
          Arm64ECStandardEntryThunkKind::VoidFmovD0D2,
        }) {
     CHECK_FALSE(IsNoFPFusedEntryKind(FpKind));
+    CHECK_FALSE(IsNoFPCRFusedEntryKind(FpKind));
+    CHECK_FALSE(IsZeroFPCRFusedEntryKind(FpKind));
     CHECK(ToNoFPFusedEntryKind(FpKind) == Arm64ECStandardEntryThunkKind::None);
+    CHECK(ToNoFPCRFusedEntryKind(FpKind) == Arm64ECStandardEntryThunkKind::None);
     CHECK(BaseFusedEntryKind(FpKind) == FpKind);
   }
 
@@ -2572,6 +2591,146 @@ TEST_CASE("Arm64EC VerifyArm64ECNoFPLeaf - positive & adversarial negative cases
     // Conditional branch out of range must fail.
     const uint32_t BadCond[2] {0xB4000200U, kRet}; // cbz x0, +64 (past end)
     CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(BadCond, 2, BasePc).Verified);
+  }
+}
+
+TEST_CASE("Arm64EC VerifyArm64ECNoFPCRBody - separates NoFPCR from NoQSave and widens limits") {
+  constexpr uint64_t BasePc = 0x0000'7FF8'1000'4000ULL;
+  constexpr uint32_t kRet = 0xD65F03C0U;
+
+  SECTION("Volatile-only v0..v5 SIMD reports Verified=true, NeedsQSave=false") {
+    const uint32_t Seq[] {
+      0x3DC00000U, // ldr q0, [x0]
+      0x4E218400U, // add v0.16b, v0.16b, v1.16b
+      0x3D800000U, // str q0, [x0]
+      kRet,
+    };
+    const auto Res = FEXCore::VerifyArm64ECNoFPCRBody(Seq, std::size(Seq), BasePc);
+    CHECK(Res.Verified);
+    CHECK_FALSE(Res.NeedsQSave);
+    CHECK(Res.VerifiedBytes == sizeof(Seq));
+  }
+
+  SECTION("Non-volatile v6..v31 integer/memory SIMD reports Verified=true, NeedsQSave=true") {
+    struct QSaveCase {
+      const char* Name;
+      uint32_t Insn;
+    };
+    const QSaveCase Cases[] = {
+      {"ldr q6,[x0]", 0x3DC00006U},
+      {"str q6,[x0]", 0x3D800006U},
+      {"stp q5,q6,[x0]", 0xAD001805U},
+      {"ldp q0,q6,[sp]", 0xAD401BE0U},
+      {"ld1 {v4..v6},[x0]", 0x4C406004U},
+      {"ld1r {v6},[x0]", 0x4D40C006U},
+      {"dup v6.16b,w0", 0x4E010C06U},
+      {"add v6,v0,v1", 0x4E218406U},
+      {"add v0,v6,v1", 0x4E2184C0U},
+      {"add v0,v0,v6", 0x4E268400U},
+      {"movi v6.16b,#0", 0x4F00E406U},
+      {"tbl v0,{v5,v6},v1", 0x4E0120A0U},
+      {"fmov d6,x0", 0x9E670006U},
+      {"fmov x0,d6", 0x9E6600C0U},
+      {"ldr q16,[x0]", 0x3DC00010U},
+    };
+    for (const auto& Case : Cases) {
+      INFO("Must classify as NoFPCR + NeedsQSave: " << Case.Name);
+      const uint32_t Seq[2] {Case.Insn, kRet};
+      const auto Res = FEXCore::VerifyArm64ECNoFPCRBody(Seq, 2, BasePc);
+      CHECK(Res.Verified);
+      CHECK(Res.NeedsQSave);
+      // Strict NoFPLeaf must still reject it.
+      CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(Seq, 2, BasePc).Verified);
+    }
+  }
+
+  SECTION("Rejects EVERY FP / FPCR-sensitive / system / trap / indirect / SVE instruction even in NoFPCR mode") {
+    struct BadFPCRCase {
+      const char* Name;
+      uint32_t Insn;
+    };
+    const BadFPCRCase Cases[] = {
+      {"fadd s0,s1,s2", 0x1E222820U},
+      {"fsub d6,d7,d8", 0x1E6838E6U},
+      {"fmul s0,s1,s2", 0x1E220820U},
+      {"fdiv d0,d1,d2", 0x1E621820U},
+      {"fmadd s0,s1,s2,s3", 0x1F020C20U},
+      {"fmax s0,s1,s2", 0x1E224820U},
+      {"fmin s0,s1,s2", 0x1E225820U},
+      {"fcmp s0,s1", 0x1E212000U},
+      {"scvtf s0,w0", 0x1E220000U},
+      {"ucvtf d0,x0", 0x9E630000U},
+      {"fcvtzs w0,s0", 0x1E380000U},
+      {"fcvt d0,s0", 0x1E22C000U},
+      {"frintn s0,s1", 0x1E244020U},
+      {"fsqrt s0,s1", 0x1E21C020U},
+      {"fabs s0,s1", 0x1E20C020U},
+      {"fneg d0,d1", 0x1E614020U},
+      {"fmov s0,s1", 0x1E204020U},
+      {"fmov d6,d7", 0x1E6040E6U},
+      {"fmov s0,#1.0", 0x1E2E1000U},
+      {"fadd v6.4s,v7.4s,v8.4s", 0x4E28D4E6U},
+      {"fmla v0.4s,v1.4s,v2.4s", 0x4E22CC20U},
+      {"fmulx v0.4s,v1.4s,v2.4s", 0x4E22DC20U},
+      {"fcmeq v0.4s,v1.4s,v2.4s", 0x4E22E420U},
+      {"fmaxv s0,v1.4s", 0x6E30F820U},
+      {"fmov v0.4s,#1.0", 0x4F03F600U},
+      {"scvtf v0.4s,#4", 0x4F3CE420U},
+      {"fcvtzs v0.4s,#4", 0x4F3CFC20U},
+      {"fcvtns v0.4s,v1.4s", 0x4E21A820U},
+      {"sqadd v0.16b,v1.16b,v2.16b", 0x4E220C20U},
+      {"mrs x0,fpcr", 0xD53B4400U},
+      {"msr fpcr,x0", 0xD51B4400U},
+      {"mrs x0,fpsr", 0xD53B4420U},
+      {"msr fpsr,x0", 0xD51B4420U},
+      {"svc #0", 0xD4000001U},
+      {"brk #0", 0xD4200000U},
+      {"blr x16", 0xD63F0200U},
+      {"br x16", 0xD61F0200U},
+      {"ret x1", 0xD65F0020U},
+      {"sve add z0,z1,z2", 0x04A20020U},
+      {"add x18,x0,#1", 0x91000412U},
+    };
+    for (const auto& Case : Cases) {
+      INFO("Must reject in NoFPCR: " << Case.Name);
+      const uint32_t Seq[2] {Case.Insn, kRet};
+      CHECK_FALSE(FEXCore::VerifyArm64ECNoFPCRBody(Seq, 2, BasePc).Verified);
+    }
+  }
+
+  SECTION("Supports widened body length (up to 1024 insns) and up to 16 deduplicated sub-targets + self-recursion") {
+    std::vector<uint32_t> Medium(512, 0xD503201FU);
+    Medium.back() = kRet;
+    const auto MedRes = FEXCore::VerifyArm64ECNoFPCRBody(Medium.data(), Medium.size(), BasePc);
+    CHECK(MedRes.Verified);
+    CHECK_FALSE(MedRes.NeedsQSave);
+    CHECK(MedRes.VerifiedBytes == 512U * 4U);
+
+    // >1024 instructions without ret must fail.
+    std::vector<uint32_t> TooLong(1025, 0xD503201FU);
+    TooLong.back() = kRet;
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPCRBody(TooLong.data(), TooLong.size(), BasePc).Verified);
+
+    // 16 distinct bl sub-targets + duplicate + self-recursion bl BasePc must succeed.
+    std::vector<uint32_t> ManyCalls;
+    for (int32_t i = 0; i < 16; ++i) {
+      const int32_t OffsetInsns = 2048 + i * 64 - static_cast<int32_t>(ManyCalls.size());
+      ManyCalls.push_back(0x94000000U | (static_cast<uint32_t>(OffsetInsns) & 0x03FFFFFFU));
+    }
+    // Duplicate of sub-target 0
+    ManyCalls.push_back(0x94000000U | (static_cast<uint32_t>(2048 - static_cast<int32_t>(ManyCalls.size())) & 0x03FFFFFFU));
+    // Direct self-recursion: bl BasePc
+    ManyCalls.push_back(0x94000000U | (static_cast<uint32_t>(-static_cast<int32_t>(ManyCalls.size())) & 0x03FFFFFFU));
+    ManyCalls.push_back(kRet);
+    const auto ManyRes = FEXCore::VerifyArm64ECNoFPCRBody(ManyCalls.data(), ManyCalls.size(), BasePc, /*AllowSubTargets=*/true);
+    CHECK(ManyRes.Verified);
+    CHECK(ManyRes.SubTargetCount == 16);
+
+    // 17th distinct sub-target must fail.
+    ManyCalls.pop_back();
+    ManyCalls.push_back(0x94000000U | (static_cast<uint32_t>(4096 - static_cast<int32_t>(ManyCalls.size())) & 0x03FFFFFFU));
+    ManyCalls.push_back(kRet);
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPCRBody(ManyCalls.data(), ManyCalls.size(), BasePc, /*AllowSubTargets=*/true).Verified);
   }
 }
 

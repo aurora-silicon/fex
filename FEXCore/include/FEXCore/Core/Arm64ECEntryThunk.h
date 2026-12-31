@@ -57,8 +57,8 @@ enum class Arm64ECStandardEntryThunkKind : uint8_t {
   Sret3,
   // Zero-FPCR, zero-QSave variants of Void4..Int8 and Sret0..Sret3 for verified native
   // leaves that execute zero FP instructions and never touch v6..v31 (pure GPR + optional
-  // volatile integer AdvSIMD v0..v5, loops, stack frames, multi-writes, and up to 2
-  // verified depth-1 same-image direct sub-targets).
+  // volatile integer AdvSIMD v0..v5, loops, stack frames, multi-writes, and verified
+  // same-image direct sub-targets).
   NoFPVoid4,
   NoFPInt4,
   NoFPVoid5,
@@ -73,14 +73,39 @@ enum class Arm64ECStandardEntryThunkKind : uint8_t {
   NoFPSret1,
   NoFPSret2,
   NoFPSret3,
+  // Zero-FPCR variants (with full q6..q15 save/restore) of Void4..Int8 and Sret0..Sret3
+  // for verified native functions that execute zero FPCR-dependent instructions but may
+  // use non-volatile SIMD registers (v6..v31) for integer/bitwise/load/store/memcpy ops.
+  NoFPCRVoid4,
+  NoFPCRInt4,
+  NoFPCRVoid5,
+  NoFPCRInt5,
+  NoFPCRVoid6,
+  NoFPCRInt6,
+  NoFPCRVoid7,
+  NoFPCRInt7,
+  NoFPCRVoid8,
+  NoFPCRInt8,
+  NoFPCRSret0,
+  NoFPCRSret1,
+  NoFPCRSret2,
+  NoFPCRSret3,
   Count,
 };
 
 constexpr size_t ARM64EC_FUSED_ENTRY_COUNT = static_cast<size_t>(Arm64ECStandardEntryThunkKind::Count) - 1;
-static_assert(ARM64EC_FUSED_ENTRY_COUNT == 44);
+static_assert(ARM64EC_FUSED_ENTRY_COUNT == 58);
 
 constexpr bool IsNoFPFusedEntryKind(Arm64ECStandardEntryThunkKind Kind) {
   return Kind >= Arm64ECStandardEntryThunkKind::NoFPVoid4 && Kind <= Arm64ECStandardEntryThunkKind::NoFPSret3;
+}
+
+constexpr bool IsNoFPCRFusedEntryKind(Arm64ECStandardEntryThunkKind Kind) {
+  return Kind >= Arm64ECStandardEntryThunkKind::NoFPCRVoid4 && Kind <= Arm64ECStandardEntryThunkKind::NoFPCRSret3;
+}
+
+constexpr bool IsZeroFPCRFusedEntryKind(Arm64ECStandardEntryThunkKind Kind) {
+  return IsNoFPFusedEntryKind(Kind) || IsNoFPCRFusedEntryKind(Kind);
 }
 
 constexpr Arm64ECStandardEntryThunkKind ToNoFPFusedEntryKind(Arm64ECStandardEntryThunkKind Kind) {
@@ -103,22 +128,56 @@ constexpr Arm64ECStandardEntryThunkKind ToNoFPFusedEntryKind(Arm64ECStandardEntr
   }
 }
 
+constexpr Arm64ECStandardEntryThunkKind ToNoFPCRFusedEntryKind(Arm64ECStandardEntryThunkKind Kind) {
+  switch (Kind) {
+  case Arm64ECStandardEntryThunkKind::Void4: return Arm64ECStandardEntryThunkKind::NoFPCRVoid4;
+  case Arm64ECStandardEntryThunkKind::Int4: return Arm64ECStandardEntryThunkKind::NoFPCRInt4;
+  case Arm64ECStandardEntryThunkKind::Void5: return Arm64ECStandardEntryThunkKind::NoFPCRVoid5;
+  case Arm64ECStandardEntryThunkKind::Int5: return Arm64ECStandardEntryThunkKind::NoFPCRInt5;
+  case Arm64ECStandardEntryThunkKind::Void6: return Arm64ECStandardEntryThunkKind::NoFPCRVoid6;
+  case Arm64ECStandardEntryThunkKind::Int6: return Arm64ECStandardEntryThunkKind::NoFPCRInt6;
+  case Arm64ECStandardEntryThunkKind::Void7: return Arm64ECStandardEntryThunkKind::NoFPCRVoid7;
+  case Arm64ECStandardEntryThunkKind::Int7: return Arm64ECStandardEntryThunkKind::NoFPCRInt7;
+  case Arm64ECStandardEntryThunkKind::Void8: return Arm64ECStandardEntryThunkKind::NoFPCRVoid8;
+  case Arm64ECStandardEntryThunkKind::Int8: return Arm64ECStandardEntryThunkKind::NoFPCRInt8;
+  case Arm64ECStandardEntryThunkKind::Sret0: return Arm64ECStandardEntryThunkKind::NoFPCRSret0;
+  case Arm64ECStandardEntryThunkKind::Sret1: return Arm64ECStandardEntryThunkKind::NoFPCRSret1;
+  case Arm64ECStandardEntryThunkKind::Sret2: return Arm64ECStandardEntryThunkKind::NoFPCRSret2;
+  case Arm64ECStandardEntryThunkKind::Sret3: return Arm64ECStandardEntryThunkKind::NoFPCRSret3;
+  default: return Arm64ECStandardEntryThunkKind::None;
+  }
+}
+
 constexpr Arm64ECStandardEntryThunkKind BaseFusedEntryKind(Arm64ECStandardEntryThunkKind Kind) {
   switch (Kind) {
-  case Arm64ECStandardEntryThunkKind::NoFPVoid4: return Arm64ECStandardEntryThunkKind::Void4;
-  case Arm64ECStandardEntryThunkKind::NoFPInt4: return Arm64ECStandardEntryThunkKind::Int4;
-  case Arm64ECStandardEntryThunkKind::NoFPVoid5: return Arm64ECStandardEntryThunkKind::Void5;
-  case Arm64ECStandardEntryThunkKind::NoFPInt5: return Arm64ECStandardEntryThunkKind::Int5;
-  case Arm64ECStandardEntryThunkKind::NoFPVoid6: return Arm64ECStandardEntryThunkKind::Void6;
-  case Arm64ECStandardEntryThunkKind::NoFPInt6: return Arm64ECStandardEntryThunkKind::Int6;
-  case Arm64ECStandardEntryThunkKind::NoFPVoid7: return Arm64ECStandardEntryThunkKind::Void7;
-  case Arm64ECStandardEntryThunkKind::NoFPInt7: return Arm64ECStandardEntryThunkKind::Int7;
-  case Arm64ECStandardEntryThunkKind::NoFPVoid8: return Arm64ECStandardEntryThunkKind::Void8;
-  case Arm64ECStandardEntryThunkKind::NoFPInt8: return Arm64ECStandardEntryThunkKind::Int8;
-  case Arm64ECStandardEntryThunkKind::NoFPSret0: return Arm64ECStandardEntryThunkKind::Sret0;
-  case Arm64ECStandardEntryThunkKind::NoFPSret1: return Arm64ECStandardEntryThunkKind::Sret1;
-  case Arm64ECStandardEntryThunkKind::NoFPSret2: return Arm64ECStandardEntryThunkKind::Sret2;
-  case Arm64ECStandardEntryThunkKind::NoFPSret3: return Arm64ECStandardEntryThunkKind::Sret3;
+  case Arm64ECStandardEntryThunkKind::NoFPVoid4:
+  case Arm64ECStandardEntryThunkKind::NoFPCRVoid4: return Arm64ECStandardEntryThunkKind::Void4;
+  case Arm64ECStandardEntryThunkKind::NoFPInt4:
+  case Arm64ECStandardEntryThunkKind::NoFPCRInt4: return Arm64ECStandardEntryThunkKind::Int4;
+  case Arm64ECStandardEntryThunkKind::NoFPVoid5:
+  case Arm64ECStandardEntryThunkKind::NoFPCRVoid5: return Arm64ECStandardEntryThunkKind::Void5;
+  case Arm64ECStandardEntryThunkKind::NoFPInt5:
+  case Arm64ECStandardEntryThunkKind::NoFPCRInt5: return Arm64ECStandardEntryThunkKind::Int5;
+  case Arm64ECStandardEntryThunkKind::NoFPVoid6:
+  case Arm64ECStandardEntryThunkKind::NoFPCRVoid6: return Arm64ECStandardEntryThunkKind::Void6;
+  case Arm64ECStandardEntryThunkKind::NoFPInt6:
+  case Arm64ECStandardEntryThunkKind::NoFPCRInt6: return Arm64ECStandardEntryThunkKind::Int6;
+  case Arm64ECStandardEntryThunkKind::NoFPVoid7:
+  case Arm64ECStandardEntryThunkKind::NoFPCRVoid7: return Arm64ECStandardEntryThunkKind::Void7;
+  case Arm64ECStandardEntryThunkKind::NoFPInt7:
+  case Arm64ECStandardEntryThunkKind::NoFPCRInt7: return Arm64ECStandardEntryThunkKind::Int7;
+  case Arm64ECStandardEntryThunkKind::NoFPVoid8:
+  case Arm64ECStandardEntryThunkKind::NoFPCRVoid8: return Arm64ECStandardEntryThunkKind::Void8;
+  case Arm64ECStandardEntryThunkKind::NoFPInt8:
+  case Arm64ECStandardEntryThunkKind::NoFPCRInt8: return Arm64ECStandardEntryThunkKind::Int8;
+  case Arm64ECStandardEntryThunkKind::NoFPSret0:
+  case Arm64ECStandardEntryThunkKind::NoFPCRSret0: return Arm64ECStandardEntryThunkKind::Sret0;
+  case Arm64ECStandardEntryThunkKind::NoFPSret1:
+  case Arm64ECStandardEntryThunkKind::NoFPCRSret1: return Arm64ECStandardEntryThunkKind::Sret1;
+  case Arm64ECStandardEntryThunkKind::NoFPSret2:
+  case Arm64ECStandardEntryThunkKind::NoFPCRSret2: return Arm64ECStandardEntryThunkKind::Sret2;
+  case Arm64ECStandardEntryThunkKind::NoFPSret3:
+  case Arm64ECStandardEntryThunkKind::NoFPCRSret3: return Arm64ECStandardEntryThunkKind::Sret3;
   default: return Kind;
   }
 }
@@ -2270,6 +2329,18 @@ struct Arm64ECNoFPLeafResult {
   std::array<uint64_t, MAX_SUBTARGETS> SubTargets {};
 };
 
+struct Arm64ECNoFPCRBodyResult {
+  static constexpr size_t MAX_SUBTARGETS = 16;
+
+  bool Verified {false};
+  // True if any verified instruction accesses v6..v31 (requires q6..q15 save/restore via
+  // `ExitFunctionECFusedNoFPCR_*`); false allows `ExitFunctionECFusedNoFP_*` (zero QSave).
+  bool NeedsQSave {false};
+  uint32_t VerifiedBytes {};
+  uint8_t SubTargetCount {};
+  std::array<uint64_t, MAX_SUBTARGETS> SubTargets {};
+};
+
 namespace Detail {
 
   // Allows general GPR writes permitted by the ARM64EC ABI inside a native function executed via
@@ -2290,16 +2361,21 @@ namespace Detail {
     return Reg != 13U && Reg != 14U && Reg != 18U && Reg != 23U && Reg != 24U && Reg != 28U;
   }
 
-  // Strict default-deny verifier for non-branch ARM64 instructions permitted inside an
-  // `ExitFunctionECFusedNoFP_*` target.
+  // Strict default-deny verifier for non-branch ARM64 instructions permitted inside a
+  // zero-FPCR fused bridge (`ExitFunctionECFusedNoFPCR_*` or `ExitFunctionECFusedNoFP_*`).
   //
-  // Guarantees TWO hardware invariants:
-  //  1. Zero instructions whose semantics depend on `FPCR.NEP` or `FPCR.AH` (or touch FP state):
-  //     only pure GPR integer/memory ops, `DC ZVA`, GPR<->FPR `FMOV`, SIMD memory ops, and
-  //     pure integer non-saturating AdvSIMD ops are accepted.
-  //  2. Zero reads or writes of `v6..v31`: every SIMD register operand is strictly `<= 5`
-  //     (`v0..v5` volatile XMM0..XMM5), making `q6..q15` save/restore elision 100% exact.
-  constexpr bool VerifyArm64ECNoFPLeafNonBranchInsn(uint32_t Insn) {
+  // Guarantees hardware invariant 1 (NoFPCR):
+  //   Zero instructions whose semantics depend on `FPCR.NEP` or `FPCR.AH` (or touch FP state
+  //   / `FPCR` / `FPSR`): only pure GPR integer/memory ops, `DC ZVA`, GPR<->FPR `FMOV`,
+  //   SIMD memory ops, and pure integer non-saturating AdvSIMD ops are accepted.
+  //
+  // Reports hardware invariant 2 (NoQSave) via `OutTouchesNonVolatileSIMD`:
+  //   Set to true whenever any SIMD register operand is `>= 6` (`v6..v31`). When false across
+  //   the entire verified call graph, `q6..q15` save/restore elision (`ExitFunctionECFusedNoFP_*`)
+  //   is 100% exact; when true, `ExitFunctionECFusedNoFPCR_*` preserves `q6..q15` while still
+  //   eliding `mrs`/`msr fpcr`.
+  constexpr bool VerifyArm64ECNoFPCRNonBranchInsn(uint32_t Insn, bool& OutTouchesNonVolatileSIMD) {
+    OutTouchesNonVolatileSIMD = false;
     // Safe hints, memory barriers, and DC ZVA (used by optimized memset).
     // Rejects MRS/MSR, traps (SVC/BRK/HLT/UDF), and wait hints (WFE/WFI).
     if (Insn == 0xD503201FU ||                    // NOP
@@ -2504,16 +2580,20 @@ namespace Detail {
       return Opc == 3U || IsAllowedNoFPLeafGPRWrite(Insn & 0x1FU, false, true);
     }
 
-    // SIMD Load/Store register (unsigned immediate), V==1: strictly v0..v5.
+    // SIMD Load/Store register (unsigned immediate), V==1.
     if ((Insn & 0x3F000000U) == 0x3D000000U) {
       const uint32_t Size = (Insn >> 30U) & 3U;
       const uint32_t Opc = (Insn >> 22U) & 3U;
       const uint32_t Rt = Insn & 0x1FU;
       const bool ValidWidth = (Opc <= 1U) || (Size == 0U && (Opc == 2U || Opc == 3U));
-      return ValidWidth && Rt <= 5U;
+      if (!ValidWidth) {
+        return false;
+      }
+      OutTouchesNonVolatileSIMD = Rt > 5U;
+      return true;
     }
 
-    // SIMD Load/Store register (unscaled / pre / post / reg-offset), V==1: strictly v0..v5.
+    // SIMD Load/Store register (unscaled / pre / post / reg-offset), V==1.
     if ((Insn & 0x3F000000U) == 0x3C000000U) {
       const uint32_t Size = (Insn >> 30U) & 3U;
       const uint32_t Opc = (Insn >> 22U) & 3U;
@@ -2521,11 +2601,15 @@ namespace Detail {
       const uint32_t Rt = Insn & 0x1FU;
       const uint32_t Sub = (Insn >> 10U) & 3U;
       const bool ValidWidth = (Opc <= 1U) || (Size == 0U && (Opc == 2U || Opc == 3U));
-      if (!ValidWidth || Rt > 5U) {
+      if (!ValidWidth) {
         return false;
       }
       if (((Insn >> 21U) & 1U) != 0) {
-        return Sub == 2U; // register offset
+        if (Sub != 2U) {
+          return false;
+        }
+        OutTouchesNonVolatileSIMD = Rt > 5U;
+        return true; // register offset
       }
       if (Sub == 2U) {
         return false;
@@ -2533,33 +2617,39 @@ namespace Detail {
       if ((Sub == 1U || Sub == 3U) && !IsAllowedNoFPLeafGPRWrite(Rn, true, false)) {
         return false;
       }
+      OutTouchesNonVolatileSIMD = Rt > 5U;
       return true;
     }
 
-    // SIMD Load/Store pair (LDP/STP/LDNP/STNP S/D/Q), V==1: strictly v0..v5.
+    // SIMD Load/Store pair (LDP/STP/LDNP/STNP S/D/Q), V==1.
     if ((Insn & 0x3E000000U) == 0x2C000000U) {
       const uint32_t Opc = (Insn >> 30U) & 3U;
       const uint32_t Mode = (Insn >> 23U) & 3U;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rt = Insn & 0x1FU;
       const uint32_t Rt2 = (Insn >> 10U) & 0x1FU;
-      if (Opc == 3U || Rt > 5U || Rt2 > 5U) {
+      if (Opc == 3U) {
         return false;
       }
       if ((Mode == 1U || Mode == 3U) && !IsAllowedNoFPLeafGPRWrite(Rn, true, false)) {
         return false;
       }
+      OutTouchesNonVolatileSIMD = Rt > 5U || Rt2 > 5U;
       return true;
     }
 
-    // SIMD Load register (literal S/D/Q), V==1: strictly v0..v5.
+    // SIMD Load register (literal S/D/Q), V==1.
     if ((Insn & 0x3F000000U) == 0x1C000000U) {
       const uint32_t Opc = (Insn >> 30U) & 3U;
       const uint32_t Rt = Insn & 0x1FU;
-      return Opc != 3U && Rt <= 5U;
+      if (Opc == 3U) {
+        return false;
+      }
+      OutTouchesNonVolatileSIMD = Rt > 5U;
+      return true;
     }
 
-    // AdvSIMD load/store multiple structures (LD1..4 / ST1..4): strictly v0..v5 (Rt + NumRegs <= 6).
+    // AdvSIMD load/store multiple structures (LD1..4 / ST1..4).
     if ((Insn & 0xBFBF0000U) == 0x0C000000U || (Insn & 0xBFA00000U) == 0x0C800000U) {
       const uint32_t Opc = (Insn >> 12U) & 0xFU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
@@ -2575,86 +2665,97 @@ namespace Detail {
       case 0x0U: NumRegs = 4U; break;
       default: return false;
       }
-      if (Rt + NumRegs > 6U) {
-        return false;
-      }
       if (((Insn >> 23U) & 1U) != 0 && !IsAllowedNoFPLeafGPRWrite(Rn, true, false)) {
         return false;
       }
+      OutTouchesNonVolatileSIMD = (Rt + NumRegs) > 6U;
       return true;
     }
 
-    // AdvSIMD load single structure and replicate (LD1R, S==0): strictly v0..v5.
+    // AdvSIMD load single structure and replicate (LD1R, S==0).
     if ((Insn & 0xBFFFF000U) == 0x0D40C000U || (Insn & 0xBFE0F000U) == 0x0DC0C000U) {
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rt = Insn & 0x1FU;
-      if (Rt > 5U) {
-        return false;
-      }
       if (((Insn >> 23U) & 1U) != 0 && !IsAllowedNoFPLeafGPRWrite(Rn, true, false)) {
         return false;
       }
+      OutTouchesNonVolatileSIMD = Rt > 5U;
       return true;
     }
 
-    // FMOV (general-purpose <-> SIMD register ONLY; never FP-reg or FP-imm FMOV): strictly v0..v5.
+    // FMOV (general-purpose <-> SIMD register ONLY; never FP-reg or FP-imm FMOV).
     {
       const uint32_t Top = Insn & 0xFFFFFC00U;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
       if (Top == 0x1E260000U || Top == 0x9E660000U || Top == 0x9EAE0000U) {
-        return Rn <= 5U && IsAllowedNoFPLeafGPRWrite(Rd, false, true);
+        if (!IsAllowedNoFPLeafGPRWrite(Rd, false, true)) {
+          return false;
+        }
+        OutTouchesNonVolatileSIMD = Rn > 5U;
+        return true;
       }
       if (Top == 0x1E270000U || Top == 0x9E670000U || Top == 0x9EAF0000U) {
-        return Rd <= 5U;
+        OutTouchesNonVolatileSIMD = Rd > 5U;
+        return true;
       }
     }
 
-    // AdvSIMD modified immediate (MOVI/MVNI/ORR-imm/BIC-imm; reject cmode == 0xF FMOV): strictly v0..v5.
+    // AdvSIMD modified immediate (MOVI/MVNI/ORR-imm/BIC-imm; reject cmode == 0xF FMOV).
     if ((Insn & 0x9FF80C00U) == 0x0F000400U) {
       const uint32_t Cmode = (Insn >> 12U) & 0xFU;
       const uint32_t Rd = Insn & 0x1FU;
-      return Cmode != 0xFU && Rd <= 5U;
+      if (Cmode == 0xFU) {
+        return false;
+      }
+      OutTouchesNonVolatileSIMD = Rd > 5U;
+      return true;
     }
 
-    // AdvSIMD vector shift by immediate (pure integer non-saturating only; rejects SCVTF/UCVTF/FCVTZ*): strictly v0..v5.
+    // AdvSIMD vector shift by immediate (pure integer non-saturating only; rejects SCVTF/UCVTF/FCVTZ*).
     if ((Insn & 0x9F800400U) == 0x0F000400U && (((Insn >> 19U) & 0xFU) != 0U)) {
       const uint32_t U = (Insn >> 29U) & 1U;
       const uint32_t Opcode = (Insn >> 11U) & 0x1FU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      if (Rn > 5U || Rd > 5U) {
+      const bool ValidOp = Opcode == 0x00U || Opcode == 0x02U || Opcode == 0x04U || Opcode == 0x06U || (Opcode == 0x08U && U == 1U) ||
+                           Opcode == 0x0AU || (Opcode == 0x10U && U == 0U) || Opcode == 0x14U;
+      if (!ValidOp) {
         return false;
       }
-      return Opcode == 0x00U || Opcode == 0x02U || Opcode == 0x04U || Opcode == 0x06U || (Opcode == 0x08U && U == 1U) ||
-             Opcode == 0x0AU || (Opcode == 0x10U && U == 0U) || Opcode == 0x14U;
+      OutTouchesNonVolatileSIMD = Rn > 5U || Rd > 5U;
+      return true;
     }
 
-    // AdvSIMD copy (DUP/INS/SMOV/UMOV): strictly v0..v5 for SIMD operands.
+    // AdvSIMD copy (DUP/INS/SMOV/UMOV).
     if ((Insn & 0xBFE0FC00U) == 0x0E000400U || (Insn & 0xFFE0FC00U) == 0x5E000400U || (Insn & 0xFFE08400U) == 0x6E000400U) {
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      return Rn <= 5U && Rd <= 5U; // DUP (element/scalar), INS (element)
+      OutTouchesNonVolatileSIMD = Rn > 5U || Rd > 5U;
+      return true; // DUP (element/scalar), INS (element)
     }
     if ((Insn & 0xBFE0FC00U) == 0x0E000C00U || (Insn & 0xFFE0FC00U) == 0x4E001C00U) {
-      return (Insn & 0x1FU) <= 5U; // DUP (general), INS (general): Rn is GPR
+      OutTouchesNonVolatileSIMD = (Insn & 0x1FU) > 5U;
+      return true; // DUP (general), INS (general): Rn is GPR
     }
     if ((Insn & 0xBFE0FC00U) == 0x0E002C00U || (Insn & 0xBFE0FC00U) == 0x0E003C00U) {
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      return Rn <= 5U && IsAllowedNoFPLeafGPRWrite(Rd, false, true); // SMOV / UMOV
+      if (!IsAllowedNoFPLeafGPRWrite(Rd, false, true)) {
+        return false;
+      }
+      OutTouchesNonVolatileSIMD = Rn > 5U;
+      return true; // SMOV / UMOV
     }
 
-    // AdvSIMD three-same (pure integer non-saturating only; rejects all FADD/FMUL/FMULX/FCM*/FMAX*/FMIN*): strictly v0..v5.
+    // AdvSIMD three-same (pure integer non-saturating only; rejects all FADD/FMUL/FMULX/FCM*/FMAX*/FMIN*).
     if ((Insn & 0x9F200400U) == 0x0E200400U) {
       const uint32_t U = (Insn >> 29U) & 1U;
       const uint32_t Rm = (Insn >> 16U) & 0x1FU;
       const uint32_t Opcode = (Insn >> 11U) & 0x1FU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      if (Rd > 5U || Rn > 5U || Rm > 5U) {
-        return false;
-      }
+      bool ValidOp = false;
       switch (Opcode) {
       case 0x03U: // AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF
       case 0x06U: // CMGT/CMHI
@@ -2668,35 +2769,41 @@ namespace Detail {
       case 0x13U: // MUL/PMUL
       case 0x14U: // SMAXP/UMAXP
       case 0x15U: // SMINP/UMINP
-        return true;
+        ValidOp = true;
+        break;
       case 0x17U: // ADDP (U==0 only)
-        return U == 0U;
-      default: return false;
+        ValidOp = (U == 0U);
+        break;
+      default: break;
       }
+      if (!ValidOp) {
+        return false;
+      }
+      OutTouchesNonVolatileSIMD = Rd > 5U || Rn > 5U || Rm > 5U;
+      return true;
     }
 
-    // AdvSIMD across-lanes (pure integer SADDLV/UADDLV/SMAXV/UMAXV/SMINV/UMINV/ADDV; rejects FMAXV/FMINV): strictly v0..v5.
+    // AdvSIMD across-lanes (pure integer SADDLV/UADDLV/SMAXV/UMAXV/SMINV/UMINV/ADDV; rejects FMAXV/FMINV).
     if ((Insn & 0x9F3E0C00U) == 0x0E300800U) {
       const uint32_t U = (Insn >> 29U) & 1U;
       const uint32_t Opcode = (Insn >> 12U) & 0x1FU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      if (Rd > 5U || Rn > 5U) {
+      if (!(Opcode == 0x03U || Opcode == 0x0AU || Opcode == 0x1AU || (Opcode == 0x1BU && U == 0U))) {
         return false;
       }
-      return Opcode == 0x03U || Opcode == 0x0AU || Opcode == 0x1AU || (Opcode == 0x1BU && U == 0U);
+      OutTouchesNonVolatileSIMD = Rd > 5U || Rn > 5U;
+      return true;
     }
 
     // AdvSIMD two-reg misc (pure integer REV64/REV32/REV16/SADDLP/UADDLP/CLS/CLZ/CNT/NOT/SADALP/UADALP/CM* #0/ABS/NEG/XTN;
-    // rejects all FP two-reg ops 0x0C..0x1F): strictly v0..v5.
+    // rejects all FP two-reg ops 0x0C..0x1F).
     if ((Insn & 0x9F3E0C00U) == 0x0E200800U) {
       const uint32_t U = (Insn >> 29U) & 1U;
       const uint32_t Opcode = (Insn >> 12U) & 0x1FU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      if (Rd > 5U || Rn > 5U) {
-        return false;
-      }
+      bool ValidOp = false;
       switch (Opcode) {
       case 0x00U: // REV64 / REV32
       case 0x02U: // SADDLP / UADDLP
@@ -2706,46 +2813,201 @@ namespace Detail {
       case 0x08U: // CMGT #0 / CMGE #0
       case 0x09U: // CMEQ #0 / CMLE #0
       case 0x0BU: // ABS / NEG
-        return true;
+        ValidOp = true;
+        break;
       case 0x01U: // REV16 (U==0)
       case 0x0AU: // CMLT #0 (U==0)
       case 0x12U: // XTN (U==0)
-        return U == 0U;
-      default: return false;
+        ValidOp = (U == 0U);
+        break;
+      default: break;
       }
+      if (!ValidOp) {
+        return false;
+      }
+      OutTouchesNonVolatileSIMD = Rd > 5U || Rn > 5U;
+      return true;
     }
 
-    // AdvSIMD permute (UZP1/UZP2/TRN1/TRN2/ZIP1/ZIP2): strictly v0..v5.
+    // AdvSIMD permute (UZP1/UZP2/TRN1/TRN2/ZIP1/ZIP2).
     if ((Insn & 0xBF208C00U) == 0x0E000800U) {
       const uint32_t Opcode = (Insn >> 12U) & 0x7U;
       const uint32_t Rm = (Insn >> 16U) & 0x1FU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      return (Opcode == 1U || Opcode == 2U || Opcode == 3U || Opcode == 5U || Opcode == 6U || Opcode == 7U) && Rd <= 5U && Rn <= 5U &&
-             Rm <= 5U;
+      if (!(Opcode == 1U || Opcode == 2U || Opcode == 3U || Opcode == 5U || Opcode == 6U || Opcode == 7U)) {
+        return false;
+      }
+      OutTouchesNonVolatileSIMD = Rd > 5U || Rn > 5U || Rm > 5U;
+      return true;
     }
 
-    // AdvSIMD EXT: strictly v0..v5.
+    // AdvSIMD EXT.
     if ((Insn & 0xBFE08400U) == 0x2E000000U) {
       const uint32_t Rm = (Insn >> 16U) & 0x1FU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      return Rd <= 5U && Rn <= 5U && Rm <= 5U;
+      OutTouchesNonVolatileSIMD = Rd > 5U || Rn > 5U || Rm > 5U;
+      return true;
     }
 
-    // AdvSIMD TBL / TBX: strictly v0..v5 (Rn + Len <= 6).
+    // AdvSIMD TBL / TBX.
     if ((Insn & 0xBFE08C00U) == 0x0E000000U) {
       const uint32_t Len = ((Insn >> 13U) & 3U) + 1U;
       const uint32_t Rm = (Insn >> 16U) & 0x1FU;
       const uint32_t Rn = (Insn >> 5U) & 0x1FU;
       const uint32_t Rd = Insn & 0x1FU;
-      return Rd <= 5U && Rm <= 5U && Rn + Len <= 6U;
+      OutTouchesNonVolatileSIMD = Rd > 5U || Rm > 5U || (Rn + Len) > 6U;
+      return true;
     }
 
     return false;
   }
 
+  constexpr bool VerifyArm64ECNoFPLeafNonBranchInsn(uint32_t Insn) {
+    bool TouchesNonVolatileSIMD = false;
+    return VerifyArm64ECNoFPCRNonBranchInsn(Insn, TouchesNonVolatileSIMD) && !TouchesNonVolatileSIMD;
+  }
+
 } // namespace Detail
+
+// Bounded runtime ARM64 verifier for zero-FPCR fused native bridges (`ExitFunctionECFusedNoFP_*`
+// and `ExitFunctionECFusedNoFPCR_*`).
+//
+// Accepts up to `MaxInsns` (clamped to 1024 = 4096 bytes) of pure integer + non-saturating
+// integer AdvSIMD ARM64 code including loops, stack frames, multi-writes, `DC ZVA`, and
+// (when `AllowSubTargets` is true) up to 16 deduplicated direct `bl rel26` / out-of-range
+// tail `b rel26` sub-targets for bounded same-image BFS verification by the caller.
+// Sets `Result.NeedsQSave = true` if any instruction accesses `v6..v31`; when false across
+// the entire verified call graph, the caller may use `ExitFunctionECFusedNoFP_*` (zero QSave),
+// otherwise `ExitFunctionECFusedNoFPCR_*` (preserves `q6..q15`, skips `msr fpcr`).
+// Rejects all FP / FPCR-dependent instructions, all `MRS`/`MSR`/traps/SVE, all indirect
+// branches (`br`/`blr`/`ret xN`), and any write to `x18` or ARM64EC-disallowed GPRs.
+inline Arm64ECNoFPCRBodyResult VerifyArm64ECNoFPCRBody(const uint32_t* Insns, size_t MaxInsns, uint64_t BodyPc = 0,
+                                                       bool AllowSubTargets = true) {
+  Arm64ECNoFPCRBodyResult Fail {};
+  if (!Insns || MaxInsns == 0 || (BodyPc & 3ULL) != 0) {
+    return Fail;
+  }
+  constexpr size_t MaxAllowedInsns = 1024;
+  constexpr uint64_t MaxUserAddr = 1ULL << 47;
+  const size_t Limit = MaxInsns > MaxAllowedInsns ? MaxAllowedInsns : MaxInsns;
+
+  Arm64ECNoFPCRBodyResult Result {};
+  size_t MaxReachableIdx = 0;
+  bool SawExit = false;
+
+  auto RecordSubTarget = [&](size_t Idx, int64_t OffsetInsns) -> bool {
+    if (!AllowSubTargets || BodyPc == 0) {
+      return false;
+    }
+    const int64_t ByteDelta = (static_cast<int64_t>(Idx) + OffsetInsns) * 4;
+    if (ByteDelta < 0 && static_cast<uint64_t>(-ByteDelta) > BodyPc) {
+      return false;
+    }
+    const uint64_t TargetAddr = static_cast<uint64_t>(static_cast<int64_t>(BodyPc) + ByteDelta);
+    if (TargetAddr == 0 || (TargetAddr & 3ULL) != 0 || TargetAddr >= MaxUserAddr) {
+      return false;
+    }
+    if (TargetAddr == BodyPc) {
+      return true; // Direct self-recursion: already being verified.
+    }
+    for (uint8_t i = 0; i < Result.SubTargetCount; ++i) {
+      if (Result.SubTargets[i] == TargetAddr) {
+        return true;
+      }
+    }
+    if (Result.SubTargetCount >= Arm64ECNoFPCRBodyResult::MAX_SUBTARGETS) {
+      return false;
+    }
+    Result.SubTargets[Result.SubTargetCount++] = TargetAddr;
+    return true;
+  };
+
+  for (size_t Idx = 0; Idx < Limit; ++Idx) {
+    const uint32_t Insn = Insns[Idx];
+
+    // RET (x30 only).
+    if (Insn == 0xD65F03C0U) {
+      SawExit = true;
+      if (Idx >= MaxReachableIdx) {
+        Result.Verified = true;
+        Result.VerifiedBytes = static_cast<uint32_t>((Idx + 1U) * sizeof(uint32_t));
+        return Result;
+      }
+      continue;
+    }
+
+    // Unconditional branch: B rel26 (internal loop/block branch or out-of-range tail call).
+    if ((Insn & 0xFC000000U) == 0x14000000U) {
+      const int64_t OffsetInsns = Detail::SignExtendEntryBits(Insn & 0x03FFFFFFU, 26);
+      const int64_t TargetIdx = static_cast<int64_t>(Idx) + OffsetInsns;
+      if (TargetIdx >= 0 && TargetIdx < static_cast<int64_t>(Limit)) {
+        if (static_cast<size_t>(TargetIdx) > MaxReachableIdx) {
+          MaxReachableIdx = static_cast<size_t>(TargetIdx);
+        }
+        if (Idx >= MaxReachableIdx) {
+          if (!SawExit) {
+            return Fail; // Reject closed loop with zero exits.
+          }
+          Result.Verified = true;
+          Result.VerifiedBytes = static_cast<uint32_t>((Idx + 1U) * sizeof(uint32_t));
+          return Result;
+        }
+        continue;
+      }
+      if (!RecordSubTarget(Idx, OffsetInsns)) {
+        return Fail;
+      }
+      SawExit = true;
+      if (Idx >= MaxReachableIdx) {
+        Result.Verified = true;
+        Result.VerifiedBytes = static_cast<uint32_t>((Idx + 1U) * sizeof(uint32_t));
+        return Result;
+      }
+      continue;
+    }
+
+    // Direct call: BL rel26 (same-image verified sub-target only; never counts as exit).
+    if ((Insn & 0xFC000000U) == 0x94000000U) {
+      const int64_t OffsetInsns = Detail::SignExtendEntryBits(Insn & 0x03FFFFFFU, 26);
+      if (!RecordSubTarget(Idx, OffsetInsns)) {
+        return Fail;
+      }
+      continue;
+    }
+
+    // Conditional branches: B.cond / CBZ / CBNZ (19-bit) / TBZ / TBNZ (14-bit).
+    if ((Insn & 0xFF000010U) == 0x54000000U || (Insn & 0x7E000000U) == 0x34000000U) {
+      const int64_t TargetIdx = static_cast<int64_t>(Idx) + Detail::SignExtendEntryBits((Insn >> 5U) & 0x7FFFFU, 19);
+      if (TargetIdx < 0 || TargetIdx >= static_cast<int64_t>(Limit)) {
+        return Fail;
+      }
+      if (static_cast<size_t>(TargetIdx) > MaxReachableIdx) {
+        MaxReachableIdx = static_cast<size_t>(TargetIdx);
+      }
+      continue;
+    }
+    if ((Insn & 0x7E000000U) == 0x36000000U) {
+      const int64_t TargetIdx = static_cast<int64_t>(Idx) + Detail::SignExtendEntryBits((Insn >> 5U) & 0x3FFFU, 14);
+      if (TargetIdx < 0 || TargetIdx >= static_cast<int64_t>(Limit)) {
+        return Fail;
+      }
+      if (static_cast<size_t>(TargetIdx) > MaxReachableIdx) {
+        MaxReachableIdx = static_cast<size_t>(TargetIdx);
+      }
+      continue;
+    }
+
+    bool TouchesNonVolatileSIMD = false;
+    if (!Detail::VerifyArm64ECNoFPCRNonBranchInsn(Insn, TouchesNonVolatileSIMD)) {
+      return Fail;
+    }
+    Result.NeedsQSave |= TouchesNonVolatileSIMD;
+  }
+
+  return Fail;
+}
 
 // Bounded runtime ARM64 verifier for zero-FPCR, zero-QSave fused native leaf bridges
 // (`ExitFunctionECFusedNoFP_*`).

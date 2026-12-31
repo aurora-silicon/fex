@@ -91,6 +91,13 @@ struct Arm64ECTrampolineIslandOffsets {
   size_t FastLeafGetProcessHeap {};
   size_t FastLeafMemMove {};
   size_t FastLeafMemSet {};
+  size_t FastLeafFmodF {};
+  size_t FastLeafExp2F {};
+  size_t FastLeafExpF {};
+  size_t FastLeafSinF {};
+  size_t FastLeafCosF {};
+  size_t FastLeafLog2F {};
+  size_t FastLeafAtan2F {};
 };
 
 struct Arm64ECTrampolineLayout {
@@ -121,7 +128,14 @@ struct Arm64ECTrampolineLayout {
   static constexpr size_t FastGetProcessHeapOffset = FastGetCurrentProcessOffset + LeafTrampolineSize;
   static constexpr size_t FastMemMoveOffset = FastGetProcessHeapOffset + LeafTrampolineSize;
   static constexpr size_t FastMemSetOffset = FastMemMoveOffset + LeafTrampolineSize;
-  static constexpr size_t RawSize = FastMemSetOffset + LeafTrampolineSize;
+  static constexpr size_t FastFmodFOffset = FastMemSetOffset + LeafTrampolineSize;
+  static constexpr size_t FastExp2FOffset = FastFmodFOffset + LeafTrampolineSize;
+  static constexpr size_t FastExpFOffset = FastExp2FOffset + LeafTrampolineSize;
+  static constexpr size_t FastSinFOffset = FastExpFOffset + LeafTrampolineSize;
+  static constexpr size_t FastCosFOffset = FastSinFOffset + LeafTrampolineSize;
+  static constexpr size_t FastLog2FOffset = FastCosFOffset + LeafTrampolineSize;
+  static constexpr size_t FastAtan2FOffset = FastLog2FOffset + LeafTrampolineSize;
+  static constexpr size_t RawSize = FastAtan2FOffset + LeafTrampolineSize;
   static constexpr size_t TotalAlignedSize = (RawSize + 15U) & ~size_t {15U};
 
   static constexpr size_t OffsetOf(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
@@ -149,6 +163,13 @@ struct Arm64ECTrampolineLayout {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: return FastGetProcessHeapOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove: return FastMemMoveOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet: return FastMemSetOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastFmodF: return FastFmodFOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastExp2F: return FastExp2FOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastExpF: return FastExpFOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastSinF: return FastSinFOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastCosF: return FastCosFOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastLog2F: return FastLog2FOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAtan2F: return FastAtan2FOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::None:
     case FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable:
     default: return ExitTrampolineOffset;
@@ -205,6 +226,13 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   EmitLeafTramp(Offsets.FastLeafGetProcessHeap);
   EmitLeafTramp(Offsets.FastLeafMemMove);
   EmitLeafTramp(Offsets.FastLeafMemSet);
+  EmitLeafTramp(Offsets.FastLeafFmodF);
+  EmitLeafTramp(Offsets.FastLeafExp2F);
+  EmitLeafTramp(Offsets.FastLeafExpF);
+  EmitLeafTramp(Offsets.FastLeafSinF);
+  EmitLeafTramp(Offsets.FastLeafCosF);
+  EmitLeafTramp(Offsets.FastLeafLog2F);
+  EmitLeafTramp(Offsets.FastLeafAtan2F);
 
   while ((Emit.GetCursorAddress<uintptr_t>() - Base) < Arm64ECTrampolineLayout::TotalAlignedSize) {
     Emit.nop();
@@ -1058,6 +1086,498 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
     EmitCallRetReturn();
   }
 
+  // ---------------------------------------------------------------------------
+  // CRT Scalar Single-Precision Math Fast Leaves
+  //   FastLeaf_FmodF  (fmodf(s0, s1) -> s0, bit-exact IEEE-754 pure-integer)
+  //   FastLeaf_Exp2F  (exp2f(s0) -> s0, <= 1 ULP over |x| < 126)
+  //   FastLeaf_ExpF   (expf(s0) -> s0, <= 1 ULP over |x| < 87)
+  //   FastLeaf_SinF   (sinf(s0) -> s0, <= 1 ULP over |x| < 2^19, preserves -0.0f)
+  //   FastLeaf_CosF   (cosf(s0) -> s0, <= 1 ULP over |x| < 2^19)
+  //   FastLeaf_Log2F  (log2f(s0) -> s0, <= 1 ULP over positive normals)
+  //   FastLeaf_Atan2F (atan2f(s0, s1) -> s0, <= 1 ULP over finite non-zero normals)
+  //
+  // All 7 leaves stay in InSimulation == 1 with FPCR.AH|NEP intact (zero msr fpcr,
+  // zero $ientry_thunk, zero stack). Only non-SRA scratch regs (x10..x14, v16..v22)
+  // are touched before committing the result to s0 via `fmov s0, w10` (which also
+  // zeroes v0[127:32] even when FPCR.NEP == 1). Any out-of-domain input, non-RN/
+  // DN/trap/FZ16 FPCR, or pending suspend branches to LeafFallbackEC with all guest
+  // state (x0..x9, x17, x23, v0..v15) unmodified.
+  // ---------------------------------------------------------------------------
+  {
+    BiDirectionalLabel l_MathReturn;
+    ForwardLabel l_MathConstPool;
+
+    enum MathPoolIdx : uint32_t {
+      MC_1_0 = 0, // EXP2_TAB[0] == 1.0
+      MC_32_0 = 32,
+      MC_1_32,
+      MC_EXP2_C1,
+      MC_EXP2_C2,
+      MC_EXP2_C3,
+      MC_EXP2_C4,
+      MC_EXP_INV_LN2_32,
+      MC_EXP_LN2_32_HI,
+      MC_0_5,
+      MC_1_6,
+      MC_1_24,
+      MC_INV_PIO2,
+      MC_PIO2_HI,
+      MC_PIO2_LO,
+      MC_SIN_S1,
+      MC_SIN_S2,
+      MC_SIN_S3,
+      MC_SIN_S4,
+      MC_COS_C1,
+      MC_COS_C3,
+      MC_COS_C4,
+      MC_COS_C5,
+      MC_LOG2_L0,
+      MC_LOG2_L1,
+      MC_LOG2_L2,
+      MC_LOG2_L3,
+      MC_LOG2_L4,
+      MC_TAN_PIO8,
+      MC_PIO4,
+      MC_PIO2,
+      MC_PI,
+      MC_ATAN_C1,
+      MC_ATAN_C2,
+      MC_ATAN_C3,
+      MC_ATAN_C4,
+      MC_ATAN_C5,
+      MC_ATAN_C6,
+      MC_ATAN_C7,
+      MC_COUNT,
+    };
+    const auto PoolOff = [](MathPoolIdx Idx) -> uint32_t {
+      return static_cast<uint32_t>(Idx) * 8U;
+    };
+
+    AlignCode16();
+    (void)Emit.Bind(&l_MathReturn);
+    Emit.fmov(Size::i32Bit, SReg::s0, Reg::r10);
+    Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+    Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+    Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+    (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
+    Emit.ret(XReg::x11);
+
+    const auto EmitFpMathPreamble = [&]() {
+      Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+      (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+      Emit.mrs(Reg::r10, SystemRegister::FPCR);
+      Emit.and_(Size::i32Bit, Reg::r10, Reg::r10, ~uint32_t {0x01000000U}); // allow FZ (bit 24)
+      Emit.and_(Size::i32Bit, Reg::r10, Reg::r10, ~uint32_t {7U});          // allow FIZ(0)|AH(1)|NEP(2)
+      (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    };
+
+    // --- FastLeaf_FmodF (pure integer, bit-exact IEEE-754, FPCR-independent) ---
+    {
+      ForwardLabel l_FmodNotSubX;
+      BackwardLabel l_FmodLoop;
+      ForwardLabel l_FmodFinal;
+      ForwardLabel l_FmodNorm;
+
+      AlignCode16();
+      Addrs.FastLeafFmodF = Emit.GetCursorAddress<uint64_t>();
+      Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+      (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+      Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0);              // ux
+      Emit.fmov(Size::i32Bit, Reg::r11, SReg::s1);              // uy
+      Emit.and_(Size::i32Bit, Reg::r12, Reg::r10, 0x7fffffffU); // ax
+      Emit.and_(Size::i32Bit, Reg::r13, Reg::r11, 0x7fffffffU); // ay
+      Emit.lsr(Size::i32Bit, Reg::r14, Reg::r12, 23);           // ex
+      Emit.cmp(Size::i32Bit, Reg::r14, 0xff);
+      (void)Emit.b(Condition::CC_EQ, &l_LeafFallbackEC);         // x is NaN/Inf
+      Emit.lsr(Size::i32Bit, Reg::r11, Reg::r13, 23);            // ey
+      (void)Emit.cbz(Size::i32Bit, Reg::r11, &l_LeafFallbackEC); // y is 0 or subnormal
+      Emit.cmp(Size::i32Bit, Reg::r11, 0xff);
+      (void)Emit.b(Condition::CC_EQ, &l_LeafFallbackEC);         // y is NaN/Inf
+      (void)Emit.cbnz(Size::i32Bit, Reg::r14, &l_FmodNotSubX);
+      (void)Emit.cbnz(Size::i32Bit, Reg::r12, &l_LeafFallbackEC); // x is subnormal
+      (void)Emit.Bind(&l_FmodNotSubX);
+      Emit.cmp(Size::i32Bit, Reg::r12, Reg::r13);
+      (void)Emit.b(Condition::CC_LO, &l_MathReturn);            // |x| < |y| => return x (w10)
+      Emit.and_(Size::i32Bit, Reg::r10, Reg::r10, 0x80000000U); // sign = ux & signbit
+      (void)Emit.b(Condition::CC_EQ, &l_MathReturn);            // |x| == |y| => return +-0.0f
+      Emit.orr(Size::i32Bit, Reg::r10, Reg::r10, Reg::r11);     // pack sign | ey in w10
+      Emit.sub(Size::i32Bit, Reg::r14, Reg::r14, Reg::r11);     // diff = ex - ey
+      Emit.and_(Size::i32Bit, Reg::r12, Reg::r12, 0x007fffffU);
+      Emit.orr(Size::i32Bit, Reg::r12, Reg::r12, 0x00800000U); // x12 = mx
+      Emit.and_(Size::i32Bit, Reg::r13, Reg::r13, 0x007fffffU);
+      Emit.orr(Size::i32Bit, Reg::r13, Reg::r13, 0x00800000U); // x13 = my
+      Emit.cmp(Size::i32Bit, Reg::r14, 31);
+      (void)Emit.b(Condition::CC_LS, &l_FmodFinal);
+      (void)Emit.Bind(&l_FmodLoop);
+      Emit.lsl(Size::i64Bit, Reg::r12, Reg::r12, 31);
+      Emit.udiv(Size::i64Bit, Reg::r11, Reg::r12, Reg::r13);
+      Emit.msub(Size::i64Bit, Reg::r12, Reg::r11, Reg::r13, Reg::r12);
+      Emit.sub(Size::i32Bit, Reg::r14, Reg::r14, 31);
+      Emit.cmp(Size::i32Bit, Reg::r14, 31);
+      (void)Emit.b(Condition::CC_HI, &l_FmodLoop);
+      (void)Emit.Bind(&l_FmodFinal);
+      Emit.lslv(Size::i64Bit, Reg::r12, Reg::r12, Reg::r14);
+      Emit.udiv(Size::i64Bit, Reg::r11, Reg::r12, Reg::r13);
+      Emit.msub(Size::i64Bit, Reg::r12, Reg::r11, Reg::r13, Reg::r12);
+      (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_FmodNorm);
+      Emit.and_(Size::i32Bit, Reg::r10, Reg::r10, 0x80000000U);
+      (void)Emit.b(&l_MathReturn);
+      (void)Emit.Bind(&l_FmodNorm);
+      Emit.clz(Size::i32Bit, Reg::r11, Reg::r12);
+      Emit.sub(Size::i32Bit, Reg::r11, Reg::r11, 8);         // shift = clz(rem) - 8
+      Emit.and_(Size::i32Bit, Reg::r13, Reg::r10, 0xffU);    // ey
+      Emit.subs(Size::i32Bit, Reg::r13, Reg::r13, Reg::r11); // new_exp = ey - shift
+      (void)Emit.b(Condition::CC_LE, &l_LeafFallbackEC);     // subnormal result -> fallback
+      Emit.lslv(Size::i32Bit, Reg::r12, Reg::r12, Reg::r11);
+      Emit.and_(Size::i32Bit, Reg::r12, Reg::r12, 0x007fffffU);
+      Emit.and_(Size::i32Bit, Reg::r10, Reg::r10, 0x80000000U);
+      Emit.orr(Size::i32Bit, Reg::r10, Reg::r10, Reg::r12);
+      Emit.orr(Size::i32Bit, Reg::r10, Reg::r10, Reg::r13, ShiftType::LSL, 23);
+      (void)Emit.b(&l_MathReturn);
+    }
+
+    // --- FastLeaf_Exp2F (|x| < 126.0f) ---
+    AlignCode16();
+    Addrs.FastLeafExp2F = Emit.GetCursorAddress<uint64_t>();
+    EmitFpMathPreamble();
+    Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0);
+    Emit.and_(Size::i32Bit, Reg::r11, Reg::r10, 0x7fffffffU);
+    Emit.movz(WReg::w12, 0x42fc, 16); // 126.0f
+    Emit.cmp(Size::i32Bit, Reg::r11, Reg::r12);
+    (void)Emit.b(Condition::CC_HS, &l_LeafFallbackEC);
+    (void)Emit.adr(Reg::r10, &l_MathConstPool);
+    Emit.fcvt(DReg::d16, SReg::s0);
+    Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_32_0));
+    Emit.fmul(DReg::d18, DReg::d16, DReg::d17);
+    Emit.frintn(DReg::d18, DReg::d18);
+    Emit.fcvtzs(Size::i64Bit, Reg::r11, DReg::d18);
+    Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_1_32));
+    Emit.fmsub(DReg::d16, DReg::d18, DReg::d17, DReg::d16); // r = xd - kd * (1/32)
+    Emit.and_(Size::i64Bit, Reg::r12, Reg::r11, 31);
+    Emit.ldr(XReg::x12, Reg::r10, Reg::r12, ExtendedType::LSL_64, 3);
+    Emit.asr(Size::i64Bit, Reg::r11, Reg::r11, 5);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r12, Reg::r11, ShiftType::LSL, 52);
+    Emit.fmov(Size::i64Bit, DReg::d22, Reg::r12);
+    Emit.fmul(DReg::d17, DReg::d16, DReg::d16); // r2
+    Emit.ldr(DReg::d18, Reg::r10, PoolOff(MC_EXP2_C4));
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_EXP2_C3));
+    Emit.fmadd(DReg::d18, DReg::d16, DReg::d18, DReg::d19);
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_EXP2_C2));
+    Emit.fmadd(DReg::d18, DReg::d16, DReg::d18, DReg::d19);
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_EXP2_C1));
+    Emit.ldr(DReg::d20, Reg::r10, PoolOff(MC_1_0));
+    Emit.fmadd(DReg::d19, DReg::d16, DReg::d19, DReg::d20);
+    Emit.fmadd(DReg::d16, DReg::d17, DReg::d18, DReg::d19);
+    Emit.fmul(DReg::d16, DReg::d22, DReg::d16);
+    Emit.fcvt(SReg::s16, DReg::d16);
+    Emit.fmov(Size::i32Bit, Reg::r10, SReg::s16);
+    (void)Emit.b(&l_MathReturn);
+
+    // --- FastLeaf_ExpF (|x| < 87.0f) ---
+    AlignCode16();
+    Addrs.FastLeafExpF = Emit.GetCursorAddress<uint64_t>();
+    EmitFpMathPreamble();
+    Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0);
+    Emit.and_(Size::i32Bit, Reg::r11, Reg::r10, 0x7fffffffU);
+    Emit.movz(WReg::w12, 0x42ae, 16); // 87.0f
+    Emit.cmp(Size::i32Bit, Reg::r11, Reg::r12);
+    (void)Emit.b(Condition::CC_HS, &l_LeafFallbackEC);
+    (void)Emit.adr(Reg::r10, &l_MathConstPool);
+    Emit.fcvt(DReg::d16, SReg::s0);
+    Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_EXP_INV_LN2_32));
+    Emit.fmul(DReg::d18, DReg::d16, DReg::d17);
+    Emit.frintn(DReg::d18, DReg::d18);
+    Emit.fcvtzs(Size::i64Bit, Reg::r11, DReg::d18);
+    Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_EXP_LN2_32_HI));
+    Emit.fmsub(DReg::d16, DReg::d18, DReg::d17, DReg::d16); // r = xd - kd * (ln2/32)
+    Emit.and_(Size::i64Bit, Reg::r12, Reg::r11, 31);
+    Emit.ldr(XReg::x12, Reg::r10, Reg::r12, ExtendedType::LSL_64, 3);
+    Emit.asr(Size::i64Bit, Reg::r11, Reg::r11, 5);
+    Emit.add(Size::i64Bit, Reg::r12, Reg::r12, Reg::r11, ShiftType::LSL, 52);
+    Emit.fmov(Size::i64Bit, DReg::d22, Reg::r12);
+    Emit.fmul(DReg::d17, DReg::d16, DReg::d16); // r2
+    Emit.ldr(DReg::d18, Reg::r10, PoolOff(MC_1_24));
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_1_6));
+    Emit.fmadd(DReg::d18, DReg::d16, DReg::d18, DReg::d19);
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_0_5));
+    Emit.fmadd(DReg::d18, DReg::d16, DReg::d18, DReg::d19);
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_1_0));
+    Emit.fadd(DReg::d19, DReg::d19, DReg::d16);
+    Emit.fmadd(DReg::d16, DReg::d17, DReg::d18, DReg::d19);
+    Emit.fmul(DReg::d16, DReg::d22, DReg::d16);
+    Emit.fcvt(SReg::s16, DReg::d16);
+    Emit.fmov(Size::i32Bit, Reg::r10, SReg::s16);
+    (void)Emit.b(&l_MathReturn);
+
+    // --- FastLeaf_SinF / FastLeaf_CosF (|x| < 2^19) ---
+    {
+      ForwardLabel l_SinCosCommon;
+      ForwardLabel l_SinCosCosPoly;
+      ForwardLabel l_SinCosSign;
+      ForwardLabel l_SinCosOut;
+
+      AlignCode16();
+      Addrs.FastLeafSinF = Emit.GetCursorAddress<uint64_t>();
+      EmitFpMathPreamble();
+      Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0);
+      Emit.and_(Size::i32Bit, Reg::r11, Reg::r10, 0x7fffffffU);
+      (void)Emit.cbz(Size::i32Bit, Reg::r11, &l_MathReturn); // sinf(+-0.0f) == +-0.0f
+      // Guard 0x00800000 <= |x| < 0x49000000 (normal floats < 2^19); subnormals fall back
+      // so behavior stays bit-identical regardless of FPCR.FZ/FIZ.
+      Emit.sub(Size::i32Bit, Reg::r12, Reg::r11, 0x800, /*LSL12=*/true);
+      Emit.movz(WReg::w13, 0x4880, 16); // 0x49000000 - 0x00800000
+      Emit.cmp(Size::i32Bit, Reg::r12, Reg::r13);
+      (void)Emit.b(Condition::CC_HS, &l_LeafFallbackEC);
+      Emit.movz(XReg::x12, 0);
+      (void)Emit.b(&l_SinCosCommon);
+
+      AlignCode16();
+      Addrs.FastLeafCosF = Emit.GetCursorAddress<uint64_t>();
+      EmitFpMathPreamble();
+      Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0);
+      Emit.and_(Size::i32Bit, Reg::r11, Reg::r10, 0x7fffffffU);
+      Emit.movz(WReg::w12, 0x4900, 16); // 2^19
+      Emit.cmp(Size::i32Bit, Reg::r11, Reg::r12);
+      (void)Emit.b(Condition::CC_HS, &l_LeafFallbackEC);
+      Emit.movz(XReg::x12, 1);
+
+      (void)Emit.Bind(&l_SinCosCommon);
+      (void)Emit.adr(Reg::r10, &l_MathConstPool);
+      Emit.fcvt(DReg::d16, SReg::s0);
+      Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_INV_PIO2));
+      Emit.fmul(DReg::d18, DReg::d16, DReg::d17);
+      Emit.frintn(DReg::d18, DReg::d18);
+      Emit.fcvtzs(Size::i64Bit, Reg::r11, DReg::d18);
+      Emit.add(Size::i64Bit, Reg::r11, Reg::r11, Reg::r12); // quad = q + is_cos
+      Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_PIO2_HI));
+      Emit.fmsub(DReg::d16, DReg::d18, DReg::d17, DReg::d16);
+      Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_PIO2_LO));
+      Emit.fmsub(DReg::d16, DReg::d18, DReg::d17, DReg::d16); // r = (xd - kd*hi) - kd*lo
+      Emit.fmul(DReg::d17, DReg::d16, DReg::d16);            // r2
+      (void)Emit.tbnz(Reg::r11, 0, &l_SinCosCosPoly);
+      Emit.ldr(DReg::d18, Reg::r10, PoolOff(MC_SIN_S4));
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_SIN_S3));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_SIN_S2));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_SIN_S1));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.fmul(DReg::d19, DReg::d16, DReg::d17); // r * r2
+      Emit.fmadd(DReg::d16, DReg::d19, DReg::d18, DReg::d16);
+      (void)Emit.b(&l_SinCosSign);
+
+      (void)Emit.Bind(&l_SinCosCosPoly);
+      Emit.ldr(DReg::d18, Reg::r10, PoolOff(MC_COS_C5));
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_COS_C4));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_COS_C3));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_1_24));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_COS_C1));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_1_0));
+      Emit.fmadd(DReg::d16, DReg::d17, DReg::d18, DReg::d19);
+
+      (void)Emit.Bind(&l_SinCosSign);
+      (void)Emit.tbz(Reg::r11, 1, &l_SinCosOut);
+      Emit.fneg(DReg::d16, DReg::d16);
+
+      (void)Emit.Bind(&l_SinCosOut);
+      Emit.fcvt(SReg::s16, DReg::d16);
+      Emit.fmov(Size::i32Bit, Reg::r10, SReg::s16);
+      (void)Emit.b(&l_MathReturn);
+    }
+
+    // --- FastLeaf_Log2F (positive finite normal floats: 0x00800000 <= ux < 0x7f800000) ---
+    AlignCode16();
+    Addrs.FastLeafLog2F = Emit.GetCursorAddress<uint64_t>();
+    EmitFpMathPreamble();
+    Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0);
+    Emit.sub(Size::i32Bit, Reg::r11, Reg::r10, 0x800, /*LSL12=*/true); // ux - 0x00800000
+    Emit.movz(WReg::w12, 0x7f00, 16);                                  // 0x7f800000 - 0x00800000
+    Emit.cmp(Size::i32Bit, Reg::r11, Reg::r12);
+    (void)Emit.b(Condition::CC_HS, &l_LeafFallbackEC);
+    Emit.movz(WReg::w12, 0x04f3);
+    Emit.movk(WReg::w12, 0x3f35, 16); // 0x3f3504f3 (sqrt(0.5))
+    Emit.sub(Size::i32Bit, Reg::r11, Reg::r10, Reg::r12);
+    Emit.asr(Size::i32Bit, Reg::r13, Reg::r11, 23); // k
+    Emit.and_(Size::i32Bit, Reg::r11, Reg::r11, 0x007fffffU);
+    Emit.add(Size::i32Bit, Reg::r11, Reg::r11, Reg::r12); // m_bits in [sqrt(0.5), sqrt(2))
+    Emit.fmov(Size::i32Bit, SReg::s16, Reg::r11);
+    Emit.fcvt(DReg::d16, SReg::s16);
+    (void)Emit.adr(Reg::r10, &l_MathConstPool);
+    Emit.ldr(DReg::d17, Reg::r10, PoolOff(MC_1_0));
+    Emit.fsub(DReg::d18, DReg::d16, DReg::d17);   // m - 1
+    Emit.fadd(DReg::d19, DReg::d16, DReg::d17);   // m + 1
+    Emit.fdiv(DReg::d16, DReg::d18, DReg::d19);   // u = (m - 1) / (m + 1)
+    Emit.fmul(DReg::d17, DReg::d16, DReg::d16);   // u2
+    Emit.scvtf(Size::i32Bit, DReg::d20, Reg::r13); // (double)k
+    Emit.ldr(DReg::d18, Reg::r10, PoolOff(MC_LOG2_L4));
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_LOG2_L3));
+    Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_LOG2_L2));
+    Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_LOG2_L1));
+    Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+    Emit.ldr(DReg::d19, Reg::r10, PoolOff(MC_LOG2_L0));
+    Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+    Emit.fmadd(DReg::d16, DReg::d16, DReg::d18, DReg::d20);
+    Emit.fcvt(SReg::s16, DReg::d16);
+    Emit.fmov(Size::i32Bit, Reg::r10, SReg::s16);
+    (void)Emit.b(&l_MathReturn);
+
+    // --- FastLeaf_Atan2F (finite non-zero normal y=s0, x=s1; no underflow) ---
+    {
+      ForwardLabel l_AtanRangeOk;
+      ForwardLabel l_AtanNoSwap;
+      ForwardLabel l_AtanHaveT;
+      ForwardLabel l_AtanNoReduce;
+      ForwardLabel l_AtanPoly;
+      ForwardLabel l_AtanCheckSignX;
+      ForwardLabel l_AtanCheckSignY;
+      ForwardLabel l_AtanOut;
+
+      AlignCode16();
+      Addrs.FastLeafAtan2F = Emit.GetCursorAddress<uint64_t>();
+      EmitFpMathPreamble();
+      Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0);              // uy
+      Emit.fmov(Size::i32Bit, Reg::r11, SReg::s1);              // ux
+      Emit.and_(Size::i32Bit, Reg::r12, Reg::r10, 0x7fffffffU); // ay
+      Emit.and_(Size::i32Bit, Reg::r13, Reg::r11, 0x7fffffffU); // ax
+      Emit.movz(WReg::w14, 0x7f00, 16);
+      Emit.sub(Size::i32Bit, Reg::r10, Reg::r12, 0x800, /*LSL12=*/true);
+      Emit.cmp(Size::i32Bit, Reg::r10, Reg::r14);
+      (void)Emit.b(Condition::CC_HS, &l_LeafFallbackEC);
+      Emit.sub(Size::i32Bit, Reg::r10, Reg::r13, 0x800, /*LSL12=*/true);
+      Emit.cmp(Size::i32Bit, Reg::r10, Reg::r14);
+      (void)Emit.b(Condition::CC_HS, &l_LeafFallbackEC);
+      // Reject x > 0 pairs where |y|/|x| <= 2^-126 (atan2f underflows to subnormal/zero
+      // or raises before-rounding UFC): fall back to CRT before executing any FP ops.
+      (void)Emit.tbnz(Reg::r11, 31, &l_AtanRangeOk);
+      Emit.movz(WReg::w14, 0x3f00, 16); // 126 << 23
+      Emit.add(Size::i32Bit, Reg::r10, Reg::r12, Reg::r14);
+      Emit.cmp(Size::i32Bit, Reg::r10, Reg::r13);
+      (void)Emit.b(Condition::CC_LS, &l_LeafFallbackEC);
+      (void)Emit.Bind(&l_AtanRangeOk);
+      Emit.fmov(Size::i32Bit, Reg::r10, SReg::s0); // reload uy for sign bit
+      Emit.fmov(Size::i32Bit, SReg::s16, Reg::r12);
+      Emit.fmov(Size::i32Bit, SReg::s17, Reg::r13);
+      Emit.fcvt(DReg::d16, SReg::s16); // dy = (double)|y|
+      Emit.fcvt(DReg::d17, SReg::s17); // dx = (double)|x|
+      Emit.cmp(Size::i32Bit, Reg::r12, Reg::r13);
+      Emit.movz(WReg::w12, 0);
+      (void)Emit.b(Condition::CC_LS, &l_AtanNoSwap);
+      Emit.movz(WReg::w12, 1);                   // swap = 1
+      Emit.fdiv(DReg::d16, DReg::d17, DReg::d16); // t = dx / dy
+      (void)Emit.b(&l_AtanHaveT);
+      (void)Emit.Bind(&l_AtanNoSwap);
+      Emit.fdiv(DReg::d16, DReg::d16, DReg::d17); // t = dy / dx
+      (void)Emit.Bind(&l_AtanHaveT);
+      (void)Emit.adr(Reg::r13, &l_MathConstPool);
+      Emit.ldr(DReg::d17, Reg::r13, PoolOff(MC_TAN_PIO8));
+      Emit.fcmp(DReg::d16, DReg::d17);
+      (void)Emit.b(Condition::CC_LS, &l_AtanNoReduce);
+      Emit.ldr(DReg::d17, Reg::r13, PoolOff(MC_1_0));
+      Emit.fsub(DReg::d18, DReg::d16, DReg::d17);
+      Emit.fadd(DReg::d19, DReg::d16, DReg::d17);
+      Emit.fdiv(DReg::d16, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d20, Reg::r13, PoolOff(MC_PIO4));
+      (void)Emit.b(&l_AtanPoly);
+      (void)Emit.Bind(&l_AtanNoReduce);
+      Emit.fmov(Size::i64Bit, DReg::d20, Reg::zr);
+      (void)Emit.Bind(&l_AtanPoly);
+      Emit.fmul(DReg::d17, DReg::d16, DReg::d16); // t2
+      Emit.ldr(DReg::d18, Reg::r13, PoolOff(MC_ATAN_C7));
+      Emit.ldr(DReg::d19, Reg::r13, PoolOff(MC_ATAN_C6));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r13, PoolOff(MC_ATAN_C5));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r13, PoolOff(MC_ATAN_C4));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r13, PoolOff(MC_ATAN_C3));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r13, PoolOff(MC_ATAN_C2));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.ldr(DReg::d19, Reg::r13, PoolOff(MC_ATAN_C1));
+      Emit.fmadd(DReg::d18, DReg::d17, DReg::d18, DReg::d19);
+      Emit.fmul(DReg::d19, DReg::d16, DReg::d17); // t * t2
+      Emit.fadd(DReg::d20, DReg::d20, DReg::d16); // bias + t
+      Emit.fmadd(DReg::d16, DReg::d19, DReg::d18, DReg::d20);
+      (void)Emit.cbz(Size::i32Bit, Reg::r12, &l_AtanCheckSignX);
+      Emit.ldr(DReg::d17, Reg::r13, PoolOff(MC_PIO2));
+      Emit.fsub(DReg::d16, DReg::d17, DReg::d16);
+      (void)Emit.Bind(&l_AtanCheckSignX);
+      (void)Emit.tbz(Reg::r11, 31, &l_AtanCheckSignY);
+      Emit.ldr(DReg::d17, Reg::r13, PoolOff(MC_PI));
+      Emit.fsub(DReg::d16, DReg::d17, DReg::d16);
+      (void)Emit.Bind(&l_AtanCheckSignY);
+      (void)Emit.tbz(Reg::r10, 31, &l_AtanOut);
+      Emit.fneg(DReg::d16, DReg::d16);
+      (void)Emit.Bind(&l_AtanOut);
+      Emit.fcvt(SReg::s16, DReg::d16);
+      Emit.fmov(Size::i32Bit, Reg::r10, SReg::s16);
+      (void)Emit.b(&l_MathReturn);
+    }
+
+    // 16-byte-aligned double constant pool shared by all scalar FP math fast leaves.
+    AlignCode16();
+    (void)Emit.Bind(&l_MathConstPool);
+    static constexpr uint64_t MathConstPool[MC_COUNT] = {
+      // EXP2_TAB[0..31]: exact IEEE-754 double bits of 2^(i/32)
+      0x3ff0000000000000ULL, 0x3ff059b0d3158574ULL, 0x3ff0b5586cf9890fULL, 0x3ff11301d0125b51ULL,
+      0x3ff172b83c7d517bULL, 0x3ff1d4873168b9aaULL, 0x3ff2387a6e756238ULL, 0x3ff29e9df51fdee1ULL,
+      0x3ff306fe0a31b715ULL, 0x3ff371a7373aa9cbULL, 0x3ff3dea64c123422ULL, 0x3ff44e086061892dULL,
+      0x3ff4bfdad5362a27ULL, 0x3ff5342b569d4f82ULL, 0x3ff5ab07dd485429ULL, 0x3ff6247eb03a5585ULL,
+      0x3ff6a09e667f3bcdULL, 0x3ff71f75e8ec5f74ULL, 0x3ff7a11473eb0187ULL, 0x3ff82589994cce13ULL,
+      0x3ff8ace5422aa0dbULL, 0x3ff93737b0cdc5e5ULL, 0x3ff9c49182a3f090ULL, 0x3ffa5503b23e255dULL,
+      0x3ffae89f995ad3adULL, 0x3ffb7f76f2fb5e47ULL, 0x3ffc199bdd85529cULL, 0x3ffcb720dcef9069ULL,
+      0x3ffd5818dcfba487ULL, 0x3ffdfc97337b9b5fULL, 0x3ffea4afa2a490daULL, 0x3fff50765b6e4540ULL,
+      // Named double constants
+      0x4040000000000000ULL, // MC_32_0 (32.0)
+      0x3fa0000000000000ULL, // MC_1_32 (1/32.0)
+      0x3fe62e42fefa39efULL, // MC_EXP2_C1 (ln2)
+      0x3fcebfbdff82c58fULL, // MC_EXP2_C2 (ln2^2/2)
+      0x3fac6b08d704a0c0ULL, // MC_EXP2_C3 (ln2^3/6)
+      0x3f83b2ab6fba4e77ULL, // MC_EXP2_C4 (ln2^4/24)
+      0x40471547652b82feULL, // MC_EXP_INV_LN2_32 (32/ln2)
+      0x3f962e42fefa39efULL, // MC_EXP_LN2_32_HI (ln2/32)
+      0x3fe0000000000000ULL, // MC_0_5 (0.5)
+      0x3fc5555555555555ULL, // MC_1_6 (1/6)
+      0x3fa5555555555555ULL, // MC_1_24 (1/24)
+      0x3fe45f306dc9c883ULL, // MC_INV_PIO2 (2/pi)
+      0x3ff921fb54400000ULL, // MC_PIO2_HI
+      0x3dd0b4611a626331ULL, // MC_PIO2_LO
+      0xbfc5555555555555ULL, // MC_SIN_S1 (-1/6)
+      0x3f81111111111111ULL, // MC_SIN_S2 (1/120)
+      0xbf2a01a01a01a01aULL, // MC_SIN_S3 (-1/5040)
+      0x3ec71de3a556c734ULL, // MC_SIN_S4 (1/362880)
+      0xbfe0000000000000ULL, // MC_COS_C1 (-0.5)
+      0xbf56c16c16c16c17ULL, // MC_COS_C3 (-1/720)
+      0x3efa01a01a01a01aULL, // MC_COS_C4 (1/40320)
+      0xbe927e4fb7789f5cULL, // MC_COS_C5 (-1/3628800)
+      0x40071547652b82feULL, // MC_LOG2_L0 (2/ln2)
+      0x3feec709dc3a03fdULL, // MC_LOG2_L1 (2/(3*ln2))
+      0x3fe2776c50ef9bfeULL, // MC_LOG2_L2 (2/(5*ln2))
+      0x3fda61762a7adedaULL, // MC_LOG2_L3 (2/(7*ln2))
+      0x3fd484b13d7c02a9ULL, // MC_LOG2_L4 (2/(9*ln2))
+      0x3fda827999fcef32ULL, // MC_TAN_PIO8 (tan(pi/8))
+      0x3fe921fb54442d18ULL, // MC_PIO4 (pi/4)
+      0x3ff921fb54442d18ULL, // MC_PIO2 (pi/2)
+      0x400921fb54442d18ULL, // MC_PI (pi)
+      0xbfd5555555555555ULL, // MC_ATAN_C1 (-1/3)
+      0x3fc999999999999aULL, // MC_ATAN_C2 (1/5)
+      0xbfc2492492492492ULL, // MC_ATAN_C3 (-1/7)
+      0x3fbc71c71c71c71cULL, // MC_ATAN_C4 (1/9)
+      0xbfb745d1745d1746ULL, // MC_ATAN_C5 (-1/11)
+      0x3fb3b13b13b13b14ULL, // MC_ATAN_C6 (1/13)
+      0xbfb1111111111111ULL, // MC_ATAN_C7 (-1/15)
+    };
+    for (uint64_t Bits : MathConstPool) {
+      Emit.dc64(Bits);
+    }
+  }
   return Addrs;
 }
 
@@ -1238,6 +1758,13 @@ struct Arm64ECIndirectTrampolineOffsets {
   size_t FastLeafGetProcessHeap {};
   size_t FastLeafMemMove {};
   size_t FastLeafMemSet {};
+  size_t FastLeafFmodF {};
+  size_t FastLeafExp2F {};
+  size_t FastLeafExpF {};
+  size_t FastLeafSinF {};
+  size_t FastLeafCosF {};
+  size_t FastLeafLog2F {};
+  size_t FastLeafAtan2F {};
 
   constexpr size_t OffsetOfFastLeaf(FEXCore::HLE::Arm64ECFastLeafKind Kind) const {
     switch (Kind) {
@@ -1264,6 +1791,13 @@ struct Arm64ECIndirectTrampolineOffsets {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: return FastLeafGetProcessHeap;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastMemMove: return FastLeafMemMove;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastMemSet: return FastLeafMemSet;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastFmodF: return FastLeafFmodF;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastExp2F: return FastLeafExp2F;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastExpF: return FastLeafExpF;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastSinF: return FastLeafSinF;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastCosF: return FastLeafCosF;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastLog2F: return FastLeafLog2F;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAtan2F: return FastLeafAtan2F;
     default: return 0;
     }
   }

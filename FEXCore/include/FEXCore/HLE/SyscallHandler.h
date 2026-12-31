@@ -45,6 +45,13 @@ enum class Arm64ECFastLeafKind : uint8_t {
   FastGetProcessHeap,      // GetProcessHeap (verified TEB->Peb->ProcessHeap)
   FastMemMove,             // memcpy/memmove (overlap-safe single-4K-page NEON/GPR fast leaf)
   FastMemSet,              // memset (single-4K-page NEON/GPR fast leaf)
+  FastFmodF,               // fmodf (bit-exact IEEE-754 pure-integer fast leaf)
+  FastExp2F,               // exp2f (<= 1 ULP double-precision polynomial fast leaf)
+  FastExpF,                // expf (<= 1 ULP double-precision polynomial fast leaf)
+  FastSinF,                // sinf (<= 1 ULP double-precision polynomial fast leaf)
+  FastCosF,                // cosf (<= 1 ULP double-precision polynomial fast leaf)
+  FastLog2F,               // log2f (<= 1 ULP double-precision polynomial fast leaf)
+  FastAtan2F,              // atan2f (<= 1 ULP double-precision polynomial fast leaf)
   // Not a fast leaf yet, but it may become one later in this process (registration was deferred):
   // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
   NoneUncacheable,
@@ -104,7 +111,7 @@ enum class Arm64ECIndirectTargetKind : uint8_t {
 };
 
 struct Arm64ECIndirectTarget {
-  static constexpr size_t MAX_EXTRA_TRACKED_PAGES = 12;
+  static constexpr size_t MAX_EXTRA_TRACKED_PAGES = 32;
 
   Arm64ECIndirectTargetKind Kind {Arm64ECIndirectTargetKind::Uncacheable};
   Arm64ECFastLeafKind FastLeafKind {Arm64ECFastLeafKind::None};
@@ -189,7 +196,7 @@ public:
   }
 
   struct Arm64ECEntryThunkInfo {
-    static constexpr size_t MAX_TRACKED_PAGES = 16;
+    static constexpr size_t MAX_TRACKED_PAGES = 40;
 
     uint64_t EntryThunk {};
     FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
