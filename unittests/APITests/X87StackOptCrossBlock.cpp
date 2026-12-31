@@ -409,6 +409,7 @@ struct X87MultiBlockExecEnv {
     auto& State = Thread->CurrentFrame->State;
     std::memset(State.gregs, 0, sizeof(State.gregs));
     std::memset(State.avx_high, 0, sizeof(State.avx_high));
+    Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFFU;
     std::memset(State.xmm.sse.data, 0, sizeof(State.xmm.sse.data));
     std::memset(State.mm, 0, sizeof(State.mm));
     State.FCW = 0x037F;

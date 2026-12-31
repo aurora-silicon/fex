@@ -943,9 +943,11 @@ constexpr auto OpKinds = [] {
   Want({OP_VMUL, OP_VUMULL, OP_VSMULL}, KIND_VECTOR_ZIP);
   Are({OP_VZIP2}, KIND_VECTOR_ZIP2);
   Want({OP_VZIP}, KIND_VECTOR_ZIP2);
-  // Dead-upper VDupElement(0) feeding scalar unary op -> VDupElement(0), and VExtractToGPR through VInsElement.
+  // Dead-upper VDupElement(0) feeding scalar unary op -> VDupElement(0),
+  // 64-bit VDupElement over VExtr/VZip/VZip2 -> direct 32-bit VDupElement,
+  // and VExtractToGPR through VInsElement.
   Are({OP_VDUPELEMENT}, KIND_VECTOR_SCALAR_DUP);
-  Want({OP_VFRSQRTSCALARINSERT, OP_VFRECPSCALARINSERT, OP_VFSQRTSCALARINSERT}, KIND_VECTOR_SCALAR_DUP);
+  Want({OP_VFRSQRTSCALARINSERT, OP_VFRECPSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VEXTR, OP_VZIP, OP_VZIP2}, KIND_VECTOR_SCALAR_DUP);
   Are({OP_VEXTRACTTOGPR}, KIND_VECTOR_EXTRACT);
   Want({OP_VINSELEMENT}, KIND_VECTOR_EXTRACT);
   Are({OP_VSSHRI}, KIND_VECTOR_SSHR);
@@ -5436,6 +5438,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     bool HasVAndnConsumer = false;
     bool HasZeroCmpConsumer = false;
     bool HasDup0Consumer = false;
+    bool HasDup64Consumer = false;
     bool HasScalarUnaryForDup = false;
     bool HasExtractConsumer = false;
     uint32_t NumHalfZips = 0;
@@ -5480,12 +5483,14 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT || OpCode == OP_VSMULL2)) ||
           (HasAnyIntAddSub && IsZeroVectorProducer(IROp)) || (HasNotConsumer && (OpCode == OP_VNOT || OpCode == OP_VCMPEQZ)) ||
           (HasVAndnConsumer && OpCode == OP_VCMPEQ) || (HasZeroCmpConsumer && IsZeroVectorProducer(IROp)) ||
-          (HasScalarUnaryForDup && OpCode == OP_VDUPELEMENT) || (HasExtractConsumer && OpCode == OP_VINSELEMENT)) {
+          (HasScalarUnaryForDup && OpCode == OP_VDUPELEMENT) || (HasExtractConsumer && OpCode == OP_VINSELEMENT) ||
+          (HasDup64Consumer && (OpCode == OP_VEXTR || OpCode == OP_VZIP || OpCode == OP_VZIP2))) {
         HasCandidate = true;
       }
       HasScalarUnaryForDup |= HasDup0Consumer &&
                               (OpCode == OP_VFRSQRTSCALARINSERT || OpCode == OP_VFRECPSCALARINSERT || OpCode == OP_VFSQRTSCALARINSERT);
       HasDup0Consumer |= OpCode == OP_VDUPELEMENT && IROp->Size == OpSize::i128Bit && IROp->C<IROp_VDupElement>()->Index == 0;
+      HasDup64Consumer |= OpCode == OP_VDUPELEMENT && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i64Bit;
       HasExtractConsumer |= OpCode == OP_VEXTRACTTOGPR && IROp->Size == OpSize::i128Bit;
       NumHalfZips += (OpCode == OP_VZIP || OpCode == OP_VZIP2) && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i16Bit;
       HasCandidate |= NumHalfZips != 0 && (OpCode == OP_VSMULH || OpCode == OP_VUMULH);
@@ -5911,6 +5916,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       case OP_VSMULH:
       case OP_VUMULH:
       case OP_VUQSUB:
+      case OP_VEXTR:
       case OP_VZIP:
       case OP_VZIP2:
       case OP_VUMULL:
@@ -6169,8 +6175,11 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           if (Vector1 && Vector2 && ((Vector1 == Odd1 && Vector2 == Odd2) || (Vector1 == Odd2 && Vector2 == Odd1))) {
             IREmit->SetWriteCursorBefore(CodeNode);
             ReplaceJoin(CodeNode, IREmit->_VMul(OpSize::i128Bit, OpSize::i32Bit, Vector1, Vector2), EvenNode, OddNode);
+            It = Next;
+            continue;
           }
         }
+        MarkLocal(CodeNode);
         It = Next;
         continue;
       }
@@ -6178,6 +6187,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       if (OpCode == OP_VUQSUB || OpCode == OP_VSMULH || OpCode == OP_VUMULH || OpCode == OP_VUMULL || OpCode == OP_VSMULL ||
           OpCode == OP_VSMULL2 || OpCode == OP_VADDP || OpCode == OP_VUNZIP || OpCode == OP_VTRN2 || OpCode == OP_VINSELEMENT ||
           OpCode == OP_VTBL1 || OpCode == OP_VSHLI || OpCode == OP_VUSHRI || OpCode == OP_VSSHRI || OpCode == OP_VCMPEQZ ||
+          OpCode == OP_VEXTR ||
           OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
         MarkLocal(CodeNode);
         It = Next;
@@ -6244,7 +6254,79 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         continue;
       }
 
-      if (IsZeroVectorProducer(IROp) || OpCode == OP_VDUPELEMENT || OpCode == OP_VMULELEMENT) {
+      if (OpCode == OP_VZIP2 && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit) {
+        MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_VDUPELEMENT) {
+        // Simplify 64-bit broadcasts through local 64-bit lane swaps (VExtr(x, x, 8 bytes))
+        // and self-zips (VZip/VZip2(i32, x, x)) into direct 32-bit element broadcasts.
+        // This collapses vpshufd(0xAF/0x05)+vmovddup/vunpckhpd chains and unlocks indexed FMA/mul.
+        const auto* DupOp = IROp->C<IROp_VDupElement>();
+        if (IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i64Bit && DupOp->Index < 2) {
+          Ref Cur = CurrentIR.GetNode(DupOp->Vector);
+          OpSize ElemSize = OpSize::i64Bit;
+          uint8_t Lane = DupOp->Index;
+          bool Simplified = false;
+          Ref OrigInput = Cur;
+
+          for (int Step = 0; Step < 4; ++Step) {
+            const uint32_t CurID = CurrentIR.GetID(Cur).Value;
+            if (CurID >= VecScratch.Stamp.size() || VecScratch.Stamp[CurID] != Gen) {
+              break;
+            }
+            IROp_Header* CurOp = CurrentIR.GetOp<IROp_Header>(Cur);
+            if (CurOp->Op == OP_LOADREGISTER && CurOp->Size == OpSize::i128Bit && VecScratch.LoadVal[CurID] != nullptr) {
+              Ref Val = VecScratch.LoadVal[CurID];
+              const uint32_t ValID = CurrentIR.GetID(Val).Value;
+              if (ValID >= VecScratch.Stamp.size() || VecScratch.Stamp[ValID] != Gen) {
+                break;
+              }
+              Cur = Val;
+              CurOp = CurrentIR.GetOp<IROp_Header>(Cur);
+            }
+
+            if (CurOp->Op == OP_VEXTR && CurOp->Size == OpSize::i128Bit && ElemSize == OpSize::i64Bit) {
+              const auto* Extr = CurOp->C<IROp_VExtr>();
+              const uint32_t ByteOff = static_cast<uint32_t>(Extr->Index) * IR::OpSizeToSize(CurOp->ElementSize);
+              if (ByteOff == 8 && SameVal(Extr->VectorLower, Extr->VectorUpper)) {
+                Lane ^= 1;
+                Cur = CurrentIR.GetNode(Extr->VectorLower);
+                Simplified = true;
+                continue;
+              }
+            } else if ((CurOp->Op == OP_VZIP || CurOp->Op == OP_VZIP2) && CurOp->Size == OpSize::i128Bit &&
+                       CurOp->ElementSize == OpSize::i32Bit && ElemSize == OpSize::i64Bit) {
+              if (SameVal(CurOp->Args[0], CurOp->Args[1])) {
+                ElemSize = OpSize::i32Bit;
+                Lane = static_cast<uint8_t>(Lane + (CurOp->Op == OP_VZIP2 ? 2 : 0));
+                Cur = CurrentIR.GetNode(CurOp->Args[0]);
+                Simplified = true;
+                continue;
+              }
+            }
+            break;
+          }
+
+          if (Simplified) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            Ref NewDup = IREmit->_VDupElement(OpSize::i128Bit, ElemSize, LookupCanon(Cur), Lane);
+            IREmit->ReplaceUsesWithAfter(CodeNode, NewDup, CurrentIR.at(CodeNode));
+            RemoveOnce(CodeNode);
+            Release(Release, OrigInput);
+            MarkLocal(NewDup);
+            It = Next;
+            continue;
+          }
+        }
+        MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      if (IsZeroVectorProducer(IROp) || OpCode == OP_VMULELEMENT) {
         MarkLocal(CodeNode);
         It = Next;
         continue;

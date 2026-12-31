@@ -387,6 +387,7 @@ struct BroadcastFPTestEnv {
     std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
     std::memset(&Frame->State.xmm, 0, sizeof(Frame->State.xmm));
     std::memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
+    Frame->AvxHighDirtyMask = 0xFFFFU;
     Frame->State.mxcsr = 0x1F80;
     Frame->AFPActive = 0;
     Frame->State.rip = CodeAddr(EntryOffset);

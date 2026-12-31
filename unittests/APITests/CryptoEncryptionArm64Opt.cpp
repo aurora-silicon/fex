@@ -290,6 +290,7 @@ struct TestEnv {
   void SetYMM(unsigned Idx, std::array<uint8_t, 32> Val) {
     std::memcpy(Thread->CurrentFrame->State.xmm.sse.data[Idx], Val.data(), 16);
     std::memcpy(Thread->CurrentFrame->State.avx_high[Idx], Val.data() + 16, 16);
+    Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFF;
   }
 
   std::array<uint8_t, 32> GetYMM(unsigned Idx) const {

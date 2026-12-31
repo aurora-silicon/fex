@@ -235,6 +235,7 @@ struct JITEnv {
       State.xmm.sse.data[Reg][1] = Val[1];
       State.avx_high[Reg][0] = Val[2];
       State.avx_high[Reg][1] = Val[3];
+      Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFF;
     }
   }
 
@@ -1841,7 +1842,18 @@ TEST_CASE("AVX128 Round-3 MOVMSKB, VTESTP/VPTEST, VPERMQ, VPALIGNR, extend, mult
           if (!Mode.EnableSVE256) {
             CHECK(CountContaining(Env.Capture.Lines, "and v") == 1);
             CHECK(CountContaining(Env.Capture.Lines, "lsl w") == 0);
-            CHECK(CountContaining(Env.Capture.Lines, "orr w") == 0);
+            size_t NonDirtyMaskOrrW = 0;
+            for (size_t i = 0; i < Env.Capture.Lines.size(); ++i) {
+              if (Env.Capture.Lines[i].find("orr w") != std::string_view::npos) {
+                const bool IsAvxHighDirtyMark =
+                  i + 1 < Env.Capture.Lines.size() && Env.Capture.Lines[i + 1].find("strh w") != std::string_view::npos &&
+                  Env.Capture.Lines[i + 1].find("[x28, #") != std::string_view::npos;
+                if (!IsAvxHighDirtyMark) {
+                  ++NonDirtyMaskOrrW;
+                }
+              }
+            }
+            CHECK(NonDirtyMaskOrrW == 0);
           }
 #endif
           if (Env.CanExecute) {

@@ -451,6 +451,10 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   const std::tuple HandlerSegments {State.ds_idx, State.ds_cached, State.es_idx, State.es_cached,
                                     State.fs_idx, State.fs_cached, State.gs_idx, State.gs_cached};
   memcpy(&State, &Context->GuestState, sizeof(State));
+  // ResetFPUState cleared AvxHighDirtyMask when entering the signal handler; restoring
+  // Context->GuestState may restore non-zero avx_high slots (including when HasYmm is false
+  // or UContextLocation == 0), so mark all slots conservatively dirty.
+  Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFF;
   State.L1Mask = L1Mask;
   State.CoreFlags = CoreFlags;
   State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = LDT;
@@ -727,6 +731,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     // again once the handler for the SIGSEGV returns, and until then it would change how the thread returns from another SIGSYS.
     ArchHelpers::Context::RestoreContext(ucontext, ContextBackup);
     memcpy(&Frame->State, &ContextBackup->GuestState, sizeof(FEXCore::Core::CPUState));
+    Frame->AvxHighDirtyMask = 0xFFFF;
     Frame->InSyscallInfo = ContextBackup->InSyscallInfo;
     Frame->SynchronousFaultData.FaultToTopAndGeneratedException = ContextBackup->FaultToTopAndGeneratedException;
     --Frame->SignalHandlerRefCounter;

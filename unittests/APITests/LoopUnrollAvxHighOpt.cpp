@@ -100,7 +100,14 @@ fextl::vector<BackedgeLoop> FindBackwardLoops(const fextl::vector<fextl::string>
     if (InsnDist > i) {
       continue;
     }
-    Loops.push_back({i - InsnDist, i});
+    const size_t Target = i - InsnDist;
+    // Skip out-of-line cold-stub return branches (`b #-0x...` jumping right after a forward `cbnz`/`tbnz` guard).
+    if (Line.find("b ") != std::string_view::npos && Target > 0 &&
+        (Lines[Target - 1].find("cbnz") != std::string_view::npos || Lines[Target - 1].find("tbnz") != std::string_view::npos) &&
+        Lines[Target - 1].find("#+0x") != std::string_view::npos) {
+      continue;
+    }
+    Loops.push_back({Target, i});
   }
   return Loops;
 }
@@ -441,6 +448,7 @@ struct TestEnv {
       Frame->State.avx_high[i][0] = In.YMM[i][2];
       Frame->State.avx_high[i][1] = In.YMM[i][3];
     }
+    Frame->AvxHighDirtyMask = 0xFFFF;
     Frame->State.rip = GuestRIP;
 
     CTX->ExecuteThread(Thread);
@@ -490,6 +498,7 @@ struct TestEnv {
       Frame->State.avx_high[i][0] = In.YMM[i][2];
       Frame->State.avx_high[i][1] = In.YMM[i][3];
     }
+    Frame->AvxHighDirtyMask = 0xFFFF;
     Frame->State.rip = GuestRIP;
 
     const auto SigCfg = Impl()->Dispatcher->MakeSignalDelegatorConfig();
@@ -1010,8 +1019,8 @@ TEST_CASE("AVXHighPromotion - zero-algebra folding, sparse vzeroupper narrowing,
     {
       const auto& Lines = DisEnv.CompileAndDisassemble(EarlyReturnSparseVzeroupper);
       // Entry vzeroupper genuinely survives DSE (fast early-return skips exit vzeroupper), and the
-      // taken-path vzeroupper narrows to 1 stp xzr, xzr (9 context stores total instead of 16).
-      CHECK(CountAll(Lines, "stp xzr, xzr, [x28, #192]") == 1);
+      // taken-path vzeroupper narrows to 1 STLF-safe 128-bit str q16 (9 context stores total instead of 16).
+      CHECK(CountAll(Lines, "str q0, [x28, #192]") == 1);
       size_t CtxPairClears = 0;
       for (const auto& Line : Lines) {
         if (Line.find("stp q") != std::string_view::npos && Line.find("[x28, #") != std::string_view::npos) {
@@ -1364,8 +1373,8 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       CHECK(!HasStackSpill(Lines));
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      // All 8 read-only upper halves (ymm1..ymm8) stay pinned -> ZERO context ldr inside the loop body!
-      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "[x28, #") == 1);
+      // All 8 read-only upper halves (ymm1..ymm8) stay pinned -> ZERO context ldr and only 1 vector str inside the loop body!
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "str q") == 1);
       CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "ldr q") == 0);
     }
 
@@ -1374,9 +1383,11 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       CHECK(!HasStackSpill(Lines));
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      // ContextClear hoisted once to loop entry -> ZERO context stores inside the loop body!
+      // ClearAvxHigh hoisted once to loop entry -> ZERO context stores inside the loop body,
+      // hot guard in preheader and 8 stp q pairs in the out-of-line cold stub.
       CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "[x28, #") == 0);
-      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "stp q0, q0, [x28, #") == 8);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "ldrh ") == 1);
+      CHECK(CountAll(Lines, "stp q0, q0, [x28, #") == 8);
     }
 
     {
@@ -1384,9 +1395,11 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       CHECK(!HasStackSpill(Lines));
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      // ContextClear slots 2..15 hoisted once before the loop (7 stp q pairs); zero context stores inside loop!
+      // ClearAvxHigh slots 2..15 hoisted once before the loop (guard in preheader, 7 stp q pairs in cold stub);
+      // zero context stores inside loop!
       CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "[x28, #") == 0);
-      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "stp q") == 7);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "ldrh ") == 1);
+      CHECK(CountAll(Lines, "stp q0, q0, [x28, #") == 7);
       // 2 header pinned-reg zero clears before faulting loads + 1 shared zero movi for the 2 zero-folded
       // output stores + 1 exit pinned-reg zero clear.
       CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "movi v") == 4);
@@ -1397,9 +1410,11 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       CHECK(!HasStackSpill(Lines));
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      // Faulting loads precede vzeroupper -> ContextClear must remain inside the loop (never hoisted before faults).
-      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "stp q0, q0, [x28, #") == 8);
+      // Faulting loads precede vzeroupper -> ClearAvxHigh guard must remain inside the loop (never hoisted before faults).
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "ldrh ") == 0);
       CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "stp q") == 0);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "ldrh ") == 1);
+      CHECK(CountAll(Lines, "stp q0, q0, [x28, #") == 8);
     }
 
     {
@@ -1407,13 +1422,14 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       CHECK(!HasStackSpill(Lines));
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      // Early exit skips vzeroupper -> ContextClear must remain inside the loop (never hoisted before early exit).
-      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "stp q0, q0, [x28, #") == 8);
+      // Early exit skips vzeroupper -> ClearAvxHigh guard must remain inside the loop (never hoisted before early exit).
       CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "[x28, #") == 0);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "ldrh ") == 1);
+      CHECK(CountAll(Lines, "stp q0, q0, [x28, #") == 8);
     }
   }
 
-  // Verify the Ampere PreferZVAForVZero codegen path (compile-only; dc zva clears 4x64B lines).
+  // Verify the Ampere PreferZVAForVZero codegen path (compile-only; dc zva clears 4x64B lines in cold stub).
   {
     TestEnv ZvaDisEnv({.O0 = false, .Disassemble = true, .PreferZVAForVZero = true});
 
@@ -1421,24 +1437,27 @@ TEST_CASE("AVXHighPromotion - unrolled loop handoff elimination, dead preheader 
       const auto& Lines = ZvaDisEnv.CompileAndDisassemble(LoopInlinedSparseVzeroupperHoist);
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "dc zva") == 4);
-      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "dc zva") == 0);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "ldrh ") == 1);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "[x28, #") == 0);
+      CHECK(CountAll(Lines, "dc zva") == 4);
     }
 
     {
       const auto& Lines = ZvaDisEnv.CompileAndDisassemble(LoopFaultBeforeVzeroupperNegGuard);
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "dc zva") == 0);
-      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "dc zva") == 4);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "ldrh ") == 0);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "ldrh ") == 1);
+      CHECK(CountAll(Lines, "dc zva") == 4);
     }
 
     {
       const auto& Lines = ZvaDisEnv.CompileAndDisassemble(LoopEarlyExitSkipsVzeroupperNegGuard);
       const auto Loops = FindBackwardLoops(Lines);
       REQUIRE(Loops.size() == 1);
-      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "dc zva") == 0);
-      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "dc zva") == 4);
+      CHECK(CountInRange(Lines, 0, Loops[0].StartIdx, "[x28, #") == 0);
+      CHECK(CountInRange(Lines, Loops[0].StartIdx, Loops[0].BranchIdx, "ldrh ") == 1);
+      CHECK(CountAll(Lines, "dc zva") == 4);
     }
   }
 #endif

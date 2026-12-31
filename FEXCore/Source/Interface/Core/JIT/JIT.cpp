@@ -29,6 +29,8 @@ $end_info$
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/LongJump.h>
+
+#include <bit>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/Telemetry.h>
 #include <FEXCore/Utils/TypeDefines.h>
@@ -1770,6 +1772,140 @@ void Arm64JITCore::EnsureAFPForTarget(IR::OrderedNodeWrapper TargetBlock) {
   }
 }
 
+void Arm64JITCore::MarkAvxHighDirty(uint16_t Mask) {
+  if (HostSupportsAVX256) {
+    return;
+  }
+  const uint16_t NeedSet = Mask & ~BlockAvxHighDirtyMask;
+  if (NeedSet == 0) {
+    return;
+  }
+  const uint32_t Offset = offsetof(FEXCore::Core::CpuStateFrame, AvxHighDirtyMask);
+  if (NeedSet == 0xFFFFU || static_cast<uint16_t>(BlockAvxHighDirtyMask | NeedSet) == 0xFFFFU) {
+    movz(ARMEmitter::Size::i32Bit, TMP1, 0xFFFFU);
+    strh(TMP1.W(), STATE, Offset);
+  } else {
+    ldrh(TMP1.W(), STATE, Offset);
+    if (ARMEmitter::Emitter::IsImmLogical(NeedSet, 32)) {
+      orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, NeedSet);
+    } else {
+      movz(ARMEmitter::Size::i32Bit, TMP2, NeedSet);
+      orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+    }
+    strh(TMP1.W(), STATE, Offset);
+  }
+  BlockAvxHighDirtyMask |= NeedSet;
+  BlockAvxHighCleanMask &= ~NeedSet;
+}
+
+void Arm64JITCore::EmitAvxHighZeroStores(uint16_t Mask) {
+  constexpr uint32_t BaseOffset = offsetof(FEXCore::Core::CPUState, avx_high);
+  const uint16_t FullMask = CTX->Config.Is64BitMode ? 0xFFFFU : 0x00FFU;
+  if (CTX->HostFeatures.PreferZVAForVZero && (Mask == FullMask || Mask == 0xFFFFU)) {
+    const uint32_t Size = (Mask == 0xFFFFU) ? sizeof(FEXCore::Core::CPUState::avx_high)
+                                            : (sizeof(FEXCore::Core::CPUState::avx_high) / 2U);
+    EmitContextClearStores(BaseOffset, Size);
+    return;
+  }
+
+  movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
+  for (uint32_t i = 0; i < 16;) {
+    if (i + 1 < 16 && (Mask & (3U << i)) == (3U << i)) {
+      stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP1.Q(), STATE.R(), BaseOffset + i * 16U);
+      i += 2;
+    } else if (Mask & (1U << i)) {
+      str(VTMP1.Q(), STATE.R(), BaseOffset + i * 16U);
+      ++i;
+    } else {
+      ++i;
+    }
+  }
+}
+
+void Arm64JITCore::EmitClearAvxHighDirtyMaskBits(uint16_t Mask) {
+  const uint32_t Offset = offsetof(FEXCore::Core::CpuStateFrame, AvxHighDirtyMask);
+  if (Mask == 0xFFFFU) {
+    strh(ARMEmitter::WReg::zr, STATE, Offset);
+    return;
+  }
+  ldrh(TMP1.W(), STATE, Offset);
+  const uint32_t InvMask = ~static_cast<uint32_t>(Mask);
+  if (ARMEmitter::Emitter::IsImmLogical(InvMask, 32)) {
+    and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, InvMask);
+  } else {
+    movz(ARMEmitter::Size::i32Bit, TMP2, Mask);
+    bic(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+  }
+  strh(TMP1.W(), STATE, Offset);
+}
+
+void Arm64JITCore::EmitClearAvxHigh(uint16_t Mask) {
+  if (HostSupportsAVX256) {
+    return;
+  }
+  Mask &= ~BlockAvxHighCleanMask;
+  if (Mask == 0) {
+    return;
+  }
+
+  const uint16_t KnownDirty = Mask & BlockAvxHighDirtyMask;
+  const uint16_t Unknown = Mask & ~BlockAvxHighDirtyMask;
+
+  if (KnownDirty != 0) {
+    EmitAvxHighZeroStores(KnownDirty);
+    // Clear AvxHighDirtyMask bits AFTER the stores so any mid-clear signal remains conservative.
+    if (static_cast<uint16_t>(KnownDirty | BlockAvxHighCleanMask) == 0xFFFFU) {
+      strh(ARMEmitter::WReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, AvxHighDirtyMask));
+    } else {
+      EmitClearAvxHighDirtyMaskBits(KnownDirty);
+    }
+    BlockAvxHighDirtyMask &= ~KnownDirty;
+    BlockAvxHighCleanMask |= KnownDirty;
+  }
+
+  if (Unknown == 0) {
+    return;
+  }
+
+  // Common case (128-bit VEX zero-flush & vzeroupper): emit an NZCV-, LR-, and RA-preserving
+  // 2-4 instruction not-taken guard inline and keep zero stores out-of-line.
+  auto& Stub = PendingAvxHighClearStubs.emplace_back(PendingAvxHighClearStub {
+    .Mask = Unknown,
+    .PinnedFPRSlots = CurrentPinnedSlots,
+  });
+
+  const uint32_t Offset = offsetof(FEXCore::Core::CpuStateFrame, AvxHighDirtyMask);
+  ldrh(TMP1.W(), STATE, Offset);
+  if (Unknown == 0xFFFFU || static_cast<uint16_t>(Unknown | BlockAvxHighCleanMask) == 0xFFFFU) {
+    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
+  } else if (std::has_single_bit(Unknown)) {
+    tbnz_OrRestart(TMP1, std::countr_zero(Unknown), &Stub.ColdLabel);
+  } else if (ARMEmitter::Emitter::IsImmLogical(Unknown, 32)) {
+    and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, Unknown);
+    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
+  } else {
+    movz(ARMEmitter::Size::i32Bit, TMP2, Unknown);
+    and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
+  }
+  BindOrRestart(&Stub.ResumeLabel);
+  BlockAvxHighCleanMask |= Unknown;
+}
+
+void Arm64JITCore::EmitContextClearStores(uint32_t Offset, uint32_t Size) {
+  if (CTX->HostFeatures.PreferZVAForVZero) {
+    for (size_t i = 0; i < Size; i += 64) {
+      add(ARMEmitter::Size::i64Bit, TMP1, STATE.R(), Offset + i);
+      dc(ARMEmitter::DataCacheOperation::ZVA, TMP1);
+    }
+  } else {
+    movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
+    for (size_t i = 0; i < Size; i += 32) {
+      stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP1.Q(), STATE.R(), Offset + i);
+    }
+  }
+}
+
 void Arm64JITCore::EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck) {
   if (HotCount) {
     // Threads that enter at the same time can lose a count, which doesn't matter. Has to preserve the flags.
@@ -2080,6 +2216,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   OnlyBlockReturnTarget.Reset();
   PendingJumpThunks.clear();
   PendingAFPColdStubs.clear();
+  PendingAvxHighClearStubs.clear();
 #ifdef ARCHITECTURE_arm64ec
   PendingQPCFallbackStubs.clear();
   PendingInlineFastLeafFallbackStubs.clear();
@@ -2101,6 +2238,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   EntryRIP = {};
   CountUsedUp = {};
   BlockAFPEnsured = false;
+  BlockAvxHighDirtyMask = 0;
+  BlockAvxHighCleanMask = 0;
   RoundingSkipStubReg = ARMEmitter::Reg::zr;
   BlockHasArm64ECFastLeaf = false;
   BlockSkipDiskCache = false;
@@ -2185,6 +2324,49 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       [&](uint32_t BlockID, const IR::IROp_CondJump* Op) { return ShouldInvertCondJump(BlockID, Op); }, LazyAFP);
   }
 
+  // Forward-CFG AvxHighCleanMask propagation: a non-EntryPoint block whose predecessors have all
+  // already been emitted inherits the intersection of their exit BlockAvxHighCleanMask, eliding
+  // redundant per-block ClearAvxHigh guards in dominated internal blocks.
+  fextl::vector<fextl::vector<uint32_t>> AvxHighBlockPreds;
+  fextl::vector<uint8_t> AvxHighBlockVisited;
+  fextl::vector<uint16_t> AvxHighBlockExitCleanMask;
+  if (!HostSupportsAVX256 && IR->GetHeader()->HasAVXHigh && BlockCount > 1) {
+    AvxHighBlockPreds.resize(BlockCount);
+    AvxHighBlockVisited.assign(BlockCount, 0);
+    AvxHighBlockExitCleanMask.assign(BlockCount, 0);
+    for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
+      const auto* BlockOp = LayoutEntry.BlockOp;
+      const uint32_t PredID = BlockOp->ID;
+      if (BlockOp->Last == BlockOp->Begin) {
+        continue;
+      }
+      auto CodeLast = IR->at(BlockOp->Last);
+      auto [LastNode, LastOp] = CodeLast();
+      if (LastOp->Op == IR::OP_ENDBLOCK) {
+        --CodeLast;
+      }
+      auto [ExitNode, ExitOp] = CodeLast();
+      if (ExitOp->Op == IR::OP_JUMP) {
+        const uint32_t DstID = IR->GetOp<IR::IROp_CodeBlock>(ExitOp->C<IR::IROp_Jump>()->TargetBlock)->ID;
+        AvxHighBlockPreds[DstID].push_back(PredID);
+      } else if (ExitOp->Op == IR::OP_CONDJUMP) {
+        const auto* CJ = ExitOp->C<IR::IROp_CondJump>();
+        const uint32_t TrueID = IR->GetOp<IR::IROp_CodeBlock>(CJ->TrueBlock)->ID;
+        const uint32_t FalseID = IR->GetOp<IR::IROp_CodeBlock>(CJ->FalseBlock)->ID;
+        AvxHighBlockPreds[TrueID].push_back(PredID);
+        if (FalseID != TrueID) {
+          AvxHighBlockPreds[FalseID].push_back(PredID);
+        }
+      } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
+        const auto* SJ = ExitOp->C<IR::IROp_SwitchJump>();
+        AvxHighBlockPreds[IR->GetOp<IR::IROp_CodeBlock>(SJ->FallbackBlock)->ID].push_back(PredID);
+        for (const auto Target : IR->GetSwitchJumpTargets(SJ)) {
+          AvxHighBlockPreds[IR->GetOp<IR::IROp_CodeBlock>(Target)->ID].push_back(PredID);
+        }
+      }
+    }
+  }
+
   for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
     auto* BlockIROp = LayoutEntry.BlockOp;
     CurrentEmittedBlockID = BlockIROp->ID;
@@ -2192,6 +2374,26 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
 #endif
     BlockAFPEnsured = IsAFPEnsuredAtEntry(BlockIROp->ID);
+    BlockAvxHighDirtyMask = 0;
+    BlockAvxHighCleanMask = 0;
+    if (!AvxHighBlockPreds.empty() && !BlockIROp->EntryPoint && !AvxHighBlockPreds[BlockIROp->ID].empty()
+#ifdef _WIN32
+        && (CheckTF || !SuspendAnalysis.IsCallLoopBackEdgeTarget[BlockIROp->ID])
+#endif
+        && !(CTX->Config.NeedsPendingInterruptFaultCheck && StartsWithInterruptCheck(BlockIROp))) {
+      bool AllPredsVisited = true;
+      uint16_t CommonClean = 0xFFFFU;
+      for (const uint32_t PredID : AvxHighBlockPreds[BlockIROp->ID]) {
+        if (!AvxHighBlockVisited[PredID]) {
+          AllPredsVisited = false;
+          break;
+        }
+        CommonClean &= AvxHighBlockExitCleanMask[PredID];
+      }
+      if (AllPredsVisited) {
+        BlockAvxHighCleanMask = CommonClean;
+      }
+    }
     RoundingSkipStubReg = ARMEmitter::Reg::zr;
 
     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
@@ -2328,6 +2530,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     LOGMAN_THROW_A_FMT(!FallbackVTMP1.Deferred, "Deferred FallbackVTMP1 leaked past end of block");
     FallbackVTMP1 = {};
 
+    if (!AvxHighBlockVisited.empty()) {
+      AvxHighBlockVisited[BlockIROp->ID] = 1;
+      AvxHighBlockExitCleanMask[BlockIROp->ID] = BlockAvxHighCleanMask;
+    }
+
     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
   }
@@ -2380,6 +2587,58 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       br(TMP2);
       UpdatePinnedVectorRange(0);
     }
+  }
+
+  if (!PendingAvxHighClearStubs.empty()) {
+    auto EmitClearBody = [&](uint16_t Mask) {
+      EmitAvxHighZeroStores(Mask);
+      // Clear AvxHighDirtyMask bits AFTER the stores so any mid-clear signal remains conservative.
+      EmitClearAvxHighDirtyMaskBits(Mask);
+    };
+
+    const size_t Count = PendingAvxHighClearStubs.size();
+    fextl::vector<uint8_t> Handled(Count, 0);
+    for (size_t i = 0; i < Count; ++i) {
+      if (Handled[i]) {
+        continue;
+      }
+      const uint16_t Mask = PendingAvxHighClearStubs[i].Mask;
+      const uint64_t PinnedSlots = PendingAvxHighClearStubs[i].PinnedFPRSlots;
+      size_t GroupCount = 0;
+      for (size_t j = i; j < Count; ++j) {
+        if (!Handled[j] && PendingAvxHighClearStubs[j].Mask == Mask && PendingAvxHighClearStubs[j].PinnedFPRSlots == PinnedSlots) {
+          ++GroupCount;
+        }
+      }
+
+      UpdatePinnedVectorRange(PinnedSlots);
+      if (GroupCount == 1 || RequiresFarARM64Jumps) {
+        for (size_t j = i; j < Count; ++j) {
+          if (!Handled[j] && PendingAvxHighClearStubs[j].Mask == Mask && PendingAvxHighClearStubs[j].PinnedFPRSlots == PinnedSlots) {
+            Handled[j] = 1;
+            auto& Stub = PendingAvxHighClearStubs[j];
+            BindOrRestart(&Stub.ColdLabel);
+            EmitClearBody(Mask);
+            b_OrRestart(&Stub.ResumeLabel);
+          }
+        }
+      } else {
+        ARMEmitter::ForwardLabel SharedClear;
+        for (size_t j = i; j < Count; ++j) {
+          if (!Handled[j] && PendingAvxHighClearStubs[j].Mask == Mask && PendingAvxHighClearStubs[j].PinnedFPRSlots == PinnedSlots) {
+            Handled[j] = 1;
+            auto& Stub = PendingAvxHighClearStubs[j];
+            BindOrRestart(&Stub.ColdLabel);
+            adr_OrRestart(TMP3, &Stub.ResumeLabel);
+            b_OrRestart(&SharedClear);
+          }
+        }
+        BindOrRestart(&SharedClear);
+        EmitClearBody(Mask);
+        br(TMP3);
+      }
+    }
+    UpdatePinnedVectorRange(0);
   }
 
 #ifdef ARCHITECTURE_arm64ec

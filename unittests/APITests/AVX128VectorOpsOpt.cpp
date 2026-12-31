@@ -288,6 +288,7 @@ struct OptEnv {
       std::memcpy(&Frame->State.xmm.sse.data[i][0], In.YMM[i].data(), 16);
       std::memcpy(&Frame->State.avx_high[i][0], In.YMM[i].data() + 16, 16);
     }
+    Frame->AvxHighDirtyMask = 0xFFFF;
   }
 
   MachineState ReadOutputState() const {

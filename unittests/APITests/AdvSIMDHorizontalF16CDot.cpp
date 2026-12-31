@@ -198,6 +198,7 @@ struct SimdExecEnv {
     std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
     std::memset(&Frame->State.xmm, 0, sizeof(Frame->State.xmm));
     std::memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
+    Frame->AvxHighDirtyMask = 0xFFFFU;
 
     const uint64_t SP = StackPtr();
     *reinterpret_cast<uint64_t*>(SP) = StopRIP;

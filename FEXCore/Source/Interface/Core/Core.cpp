@@ -266,6 +266,7 @@ void ContextImpl::SpillPinnedVectorState(FEXCore::Core::InternalThreadState* Thr
   if (const auto* Range = FindPinnedVectorRange(GetBlockInfoFromHostPC(Thread, HostPC), HostPC)) {
     for (uint32_t i = 0; i < Range->Count; ++i) {
       memcpy(&Thread->CurrentFrame->State.avx_high[Range->Slot[i]][0], &HostFPRs[Range->VReg[i]], sizeof(__uint128_t));
+      Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Range->Slot[i]);
     }
   }
 }
@@ -396,6 +397,7 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
       ///< Matches what FEX wants with non-converged registers
       memcpy(Thread->CurrentFrame->State.xmm.sse.data, XMM_Low, MaximumRegisters * sizeof(__uint128_t));
       memcpy(Thread->CurrentFrame->State.avx_high, YMM_High, MaximumRegisters * sizeof(__uint128_t));
+      Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFF;
     }
   } else {
     // Only support SSE, no AVX here, even if requested.
@@ -636,6 +638,7 @@ void ContextImpl::ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, 
   Frame->SignalHandlerRefCounter = 0;
   Frame->HasSeccompFilter = 0;
   Frame->AFPActive = 0;
+  Frame->AvxHighDirtyMask = 0xFFFF;
 #ifdef _WIN32
   Frame->SuspendDoorbell = 0;
 #else
