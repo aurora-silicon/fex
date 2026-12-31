@@ -42,32 +42,6 @@ TEST_CASE("X32FDIOFS: legacy sigprocmask preserves upper RT bits and strips unma
   }
 }
 
-TEST_CASE("X32FDIOFS: compat_aio_sigset translation and compat_long sign extension") {
-  SECTION("8-byte CompatAioSigSet32 expands cleanly to 16-byte HostAioSigSet") {
-    const CompatAioSigSet32 Guest {
-      .sigmask = 0xF7FF'1234U,
-      .sigsetsize = 8U,
-    };
-    const HostAioSigSet Host = TranslateAioSigSet32(Guest);
-    // High bit of 32-bit guest pointer must zero-extend, never sign-extend.
-    CHECK(reinterpret_cast<uintptr_t>(Host.sigmask) == 0x0000'0000'F7FF'1234ULL);
-    CHECK(Host.sigsetsize == 8U);
-  }
-
-  SECTION("Zero sigmask translates to null pointer") {
-    const CompatAioSigSet32 Guest {.sigmask = 0, .sigsetsize = 0};
-    const HostAioSigSet Host = TranslateAioSigSet32(Guest);
-    CHECK(Host.sigmask == nullptr);
-    CHECK(Host.sigsetsize == 0);
-  }
-
-  SECTION("compat_long_t negative min_nr/nr sign-extend to host long") {
-    CHECK(SignExtendCompatLong(-1) == -1L);
-    CHECK(SignExtendCompatLong(std::numeric_limits<int32_t>::min()) == static_cast<long>(std::numeric_limits<int32_t>::min()));
-    CHECK(SignExtendCompatLong(42) == 42L);
-  }
-}
-
 TEST_CASE("X32FDIOFS: iovec32 count validation and conversion") {
   CHECK(ValidateIovCount(0) == 0);
   CHECK(ValidateIovCount(1) == 0);

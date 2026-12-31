@@ -178,12 +178,11 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(epoll_wait, Elements32(2, 3, 12));
   SET(epoll_pwait, Elements32(2, 3, 12));
   SET(epoll_pwait2, Elements32(2, 3, 12));
-  // 32-bit programs get ENOSYS for io_setup, io_submit and io_cancel
+  // 32-bit programs get ENOSYS for all aio calls
   SET_X64(io_setup, Bytes(2, 8));
   SET_X64(io_submit, {Special});
-  SET(io_getevents, Elements(4, 3, 32));
-  SET(io_pgetevents, Elements(4, 3, 32));
-  SET(io_pgetevents_time64, Elements(4, 3, 32));
+  SET_X64(io_getevents, Elements(4, 3, 32));
+  SET_X64(io_pgetevents, Elements(4, 3, 32));
   SET_X64(io_cancel, Bytes(3, 32));
   SET(io_uring_setup, Bytes(2, 120));
   SET(io_uring_register, {Special});

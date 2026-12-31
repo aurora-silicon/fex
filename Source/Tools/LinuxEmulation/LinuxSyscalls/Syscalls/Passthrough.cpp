@@ -736,6 +736,9 @@ namespace x32 {
     REGISTER_SYSCALL_IMPL_X32(io_destroy, UnimplementedSyscallSafe);
     REGISTER_SYSCALL_IMPL_X32(io_submit, UnimplementedSyscallSafe);
     REGISTER_SYSCALL_IMPL_X32(io_cancel, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_getevents, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_pgetevents, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_pgetevents_time64, UnimplementedSyscallSafe);
     REGISTER_SYSCALL_IMPL_X32(getuid32, SyscallPassthrough0<SYSCALL_DEF(getuid)>);
     REGISTER_SYSCALL_IMPL_X32(getgid32, SyscallPassthrough0<SYSCALL_DEF(getgid)>);
     REGISTER_SYSCALL_IMPL_X32(geteuid32, SyscallPassthrough0<SYSCALL_DEF(geteuid)>);

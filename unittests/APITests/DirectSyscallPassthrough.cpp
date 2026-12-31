@@ -255,10 +255,15 @@ TEST_CASE("SyscallOutputs_32Bit") {
   CHECK(GetOutputs<false>({SYSCALL_x86_msgrcv, 3, 0x1000, 100}) == Outputs {{0x1000, 100, true}, {0x1064, 8, true}});
   CHECK(GetOutputs<false>({SYSCALL_x86_get_mempolicy, 0x1000, 0x2000, 65}) == Outputs {{0x1000, 4, true}, {0x2000, 16, true}});
 
-  // FEX returns ENOSYS for these
-  CHECK(GetOutputs<false>({SYSCALL_x86_io_setup, 1, 0x1000}).empty());
+  // FEX returns ENOSYS for all aio calls
+  for (const uint64_t Number : {SYSCALL_x86_io_setup, SYSCALL_x86_io_destroy, SYSCALL_x86_io_submit, SYSCALL_x86_io_cancel,
+                                SYSCALL_x86_io_getevents, SYSCALL_x86_io_pgetevents, SYSCALL_x86_io_pgetevents_time64}) {
+    INFO("System call " << Number);
+    CHECK_FALSE(FEX::HLE::HasSyscallOutputs<false>(Number));
+  }
+  // An array with the address of one request, a PREAD. The kernel would store a key in it.
+  Memory.Words[0] = Memory.Address(10);
   CHECK(GetOutputs<false>({SYSCALL_x86_io_submit, 1, 1, Memory.Address(0)}).empty());
-  CHECK(GetOutputs<false>({SYSCALL_x86_io_cancel, 1, 0x1000, 0x2000}).empty());
 
   // Not marked as private, and the same with the flag
   CHECK(GetOutputs<false>({SYSCALL_x86_futex, 0x1000, 0}) == Outputs {{0x1000, 4, true}});

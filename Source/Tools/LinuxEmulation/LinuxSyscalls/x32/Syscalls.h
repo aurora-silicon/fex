@@ -77,7 +77,6 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler);
 void RegisterFD(FEX::HLE::SyscallHandler* Handler);
 void RegisterFS(FEX::HLE::SyscallHandler* Handler);
 void RegisterInfo(FEX::HLE::SyscallHandler* Handler);
-void RegisterIO(FEX::HLE::SyscallHandler* Handler);
 void RegisterMemory(FEX::HLE::SyscallHandler* Handler);
 void RegisterMsg(FEX::HLE::SyscallHandler* Handler);
 void RegisterNotImplemented(FEX::HLE::SyscallHandler* Handler);
