@@ -2626,82 +2626,9 @@ bool Arm64JITCore::TryFuseDeadConstantALUOp(IR::Ref ConstNode, IR::Ref ConsumerN
       return true;
     }
 
-    // LLSC immediate folding when !SupportsAtomics.
-    enum class LLSCKind : uint8_t { None, StoreZero, StoreOld, AddImm, SubImm, AndImm, OrrImm, EorImm };
-    LLSCKind Kind = LLSCKind::None;
-    uint64_t ImmVal = 0;
-
-    if (ConsumerOp->Op == IR::OP_ATOMICSWAP) {
-      if (Masked == 0) {
-        Kind = LLSCKind::StoreZero;
-      }
-    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHADD || ConsumerOp->Op == IR::OP_ATOMICFETCHSUB) {
-      const bool IsSub = ConsumerOp->Op == IR::OP_ATOMICFETCHSUB;
-      const uint64_t NegW = (0ULL - Masked) & WidthMask;
-      if (Masked == 0) {
-        Kind = LLSCKind::StoreOld;
-      } else if (ARMEmitter::IsImmAddSub(Masked)) {
-        Kind = IsSub ? LLSCKind::SubImm : LLSCKind::AddImm;
-        ImmVal = Masked;
-      } else if (ARMEmitter::IsImmAddSub(NegW)) {
-        Kind = IsSub ? LLSCKind::AddImm : LLSCKind::SubImm;
-        ImmVal = NegW;
-      }
-    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHAND || ConsumerOp->Op == IR::OP_ATOMICFETCHCLR) {
-      const uint64_t KeepMask = ConsumerOp->Op == IR::OP_ATOMICFETCHAND ? Masked : ((~Masked) & WidthMask);
-      if (KeepMask == 0) {
-        Kind = LLSCKind::StoreZero;
-      } else if (KeepMask == WidthMask) {
-        Kind = LLSCKind::StoreOld;
-      } else if (ARMEmitter::Emitter::IsImmLogical(KeepMask, Bits)) {
-        Kind = LLSCKind::AndImm;
-        ImmVal = KeepMask;
-      } else if (WidthBits < Bits && ARMEmitter::Emitter::IsImmLogical(KeepMask | ((~WidthMask) & Mask), Bits)) {
-        Kind = LLSCKind::AndImm;
-        ImmVal = KeepMask | ((~WidthMask) & Mask);
-      }
-    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHOR) {
-      if (Masked == 0) {
-        Kind = LLSCKind::StoreOld;
-      } else if (ARMEmitter::Emitter::IsImmLogical(Masked, Bits)) {
-        Kind = LLSCKind::OrrImm;
-        ImmVal = Masked;
-      }
-    } else if (ConsumerOp->Op == IR::OP_ATOMICFETCHXOR) {
-      if (Masked == 0) {
-        Kind = LLSCKind::StoreOld;
-      } else if (ARMEmitter::Emitter::IsImmLogical(Masked, Bits)) {
-        Kind = LLSCKind::EorImm;
-        ImmVal = Masked;
-      }
-    }
-
-    if (Kind == LLSCKind::None) {
-      return false;
-    }
-    if (Emit) {
-      auto LoadDst = (Dst != MemSrc) ? Dst : TMP2.R();
-      ARMEmitter::BackwardLabel LoopTop;
-      (void)Bind(&LoopTop);
-      ldaxr(SubEmitSize, LoadDst, MemSrc);
-      ARMEmitter::Register StoreReg = TMP3.R();
-      switch (Kind) {
-      case LLSCKind::StoreZero: StoreReg = ARMEmitter::Reg::zr; break;
-      case LLSCKind::StoreOld: StoreReg = LoadDst; break;
-      case LLSCKind::AddImm: add(EmitSize, TMP3, LoadDst, ImmVal); break;
-      case LLSCKind::SubImm: sub(EmitSize, TMP3, LoadDst, ImmVal); break;
-      case LLSCKind::AndImm: and_(EmitSize, TMP3, LoadDst, ImmVal); break;
-      case LLSCKind::OrrImm: orr(EmitSize, TMP3, LoadDst, ImmVal); break;
-      case LLSCKind::EorImm: eor(EmitSize, TMP3, LoadDst, ImmVal); break;
-      default: break;
-      }
-      stlxr(SubEmitSize, TMP4, StoreReg, MemSrc);
-      (void)cbnz(EmitSize, TMP4, &LoopTop);
-      if (LoadDst != Dst) {
-        mov(EmitSize, Dst, LoadDst);
-      }
-    }
-    return true;
+    // Without LSE, the SIGBUS handler for unaligned atomics decodes the LDAXR/STLXR loop.
+    // It takes the operand from a register, so the constant needs one.
+    return false;
   }
 
   case IR::OP_CAS: {
@@ -2750,46 +2677,8 @@ bool Arm64JITCore::TryFuseDeadConstantALUOp(IR::Ref ConstNode, IR::Ref ConsumerN
       return false;
     }
 
-    // LLSC CAS immediate folding when !SupportsAtomics.
-    const bool CanFuseExp = ExpIsConst && ARMEmitter::IsImmAddSub(Masked);
-    const bool CanFuseDes = DesIsConst && Masked == 0;
-    if ((ExpIsConst && !CanFuseExp) || (DesIsConst && !CanFuseDes)) {
-      return false;
-    }
-    if (Emit) {
-      const auto Desired = DesIsConst ? ARMEmitter::Reg::zr : GetZeroableReg(Op->Desired);
-      const auto Expected = ExpIsConst ? ARMEmitter::Reg::zr : GetReg(Op->Expected);
-      const bool DirectDst = Dst != MemSrc && (ExpIsConst || Dst != Expected) && (DesIsConst || Dst != Desired);
-      const auto LoadDst = DirectDst ? Dst : TMP2.R();
-      ARMEmitter::BackwardLabel LoopTop;
-      ARMEmitter::ForwardLabel LoopNotExpected;
-      ARMEmitter::ForwardLabel LoopExpected;
-      (void)Bind(&LoopTop);
-      ldaxr(SubEmitSize, LoadDst, MemSrc);
-      if (ExpIsConst) {
-        cmp(EmitSize, LoadDst, Masked);
-      } else if (OpSize == IR::OpSize::i8Bit) {
-        cmp(EmitSize, LoadDst, Expected, ARMEmitter::ExtendedType::UXTB, 0);
-      } else if (OpSize == IR::OpSize::i16Bit) {
-        cmp(EmitSize, LoadDst, Expected, ARMEmitter::ExtendedType::UXTH, 0);
-      } else {
-        cmp(EmitSize, LoadDst, Expected);
-      }
-      (void)b(ARMEmitter::Condition::CC_NE, &LoopNotExpected);
-      stlxr(SubEmitSize, TMP3, Desired, MemSrc);
-      (void)cbnz(EmitSize, TMP3, &LoopTop);
-      if (LoadDst != Dst) {
-        mov(EmitSize, Dst, LoadDst);
-      }
-      (void)b(&LoopExpected);
-      (void)Bind(&LoopNotExpected);
-      if (LoadDst != Dst) {
-        mov(EmitSize, Dst, LoadDst);
-      }
-      clrex();
-      (void)Bind(&LoopExpected);
-    }
-    return true;
+    // Same as above: the SIGBUS handler takes the expected value from a register.
+    return false;
   }
 
   case IR::OP_SETROUNDINGMODE: {
