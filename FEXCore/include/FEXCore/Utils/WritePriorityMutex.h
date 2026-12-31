@@ -569,7 +569,13 @@ private:
   // Return: true if the lock was acquired.
 #ifdef ARCHITECTURE_arm64
   static uint64_t GetWFESpinDuration() {
-    static const uint64_t Duration = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency / CYCLECOUNT_DIVISOR;
+    // Read CNTFRQ_EL0 directly rather than SpinWaitLock::CycleCounterFrequency to avoid
+    // static-initialization-order dependence if contended before dynamic globals run.
+    static const uint64_t Duration = []() {
+      uint64_t Freq {};
+      __asm("mrs %[Res], CNTFRQ_EL0" : [Res] "=r"(Freq));
+      return Freq / CYCLECOUNT_DIVISOR;
+    }();
     return Duration;
   }
 #endif
