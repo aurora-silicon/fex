@@ -411,6 +411,17 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     SYSCALL_ERRNO();
   });
 
+  // These two have 16-bit IDs
+  REGISTER_SYSCALL_IMPL_X32(chown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uint32_t owner, uint32_t group) -> uint64_t {
+    uint64_t Result = ::chown(pathname, FromID16(owner), FromID16(group));
+    SYSCALL_ERRNO();
+  });
+
+  REGISTER_SYSCALL_IMPL_X32(lchown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uint32_t owner, uint32_t group) -> uint64_t {
+    uint64_t Result = ::lchown(pathname, FromID16(owner), FromID16(group));
+    SYSCALL_ERRNO();
+  });
+
   REGISTER_SYSCALL_IMPL_X32(chown32, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
     uint64_t Result = ::chown(pathname, owner, group);
     SYSCALL_ERRNO();
