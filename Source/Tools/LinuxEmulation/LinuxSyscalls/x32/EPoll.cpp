@@ -127,17 +127,10 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
                               EpollEventBuffer Events(Check.EffectiveMaxEvents);
 
                               // Linux x86-32 SYS_epoll_pwait2 (#441) takes a 64-bit __kernel_timespec.
-                              struct timespec tp64 {};
-                              struct timespec* timed_ptr {};
-                              if (timeout) {
-                                if (!FaultSafeUserMemAccess::TryCopyFromUser(&tp64, static_cast<const struct timespec*>(timeout), sizeof(tp64))) {
-                                  return -EFAULT;
-                                }
-                                timed_ptr = &tp64;
-                              }
+                              GuestTimes64 Timeout(timeout);
 
                               uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(epoll_pwait2), epfd, Events.Data, Check.EffectiveMaxEvents,
-                                                            timed_ptr, sigmask, sigsetsize);
+                                                            Timeout.Get(), sigmask, sigsetsize);
 
                               if (FEXCore::Utils::X32Compat::ShouldWriteBackResult(Result)) {
                                 if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {

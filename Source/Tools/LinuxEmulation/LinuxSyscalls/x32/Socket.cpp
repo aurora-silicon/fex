@@ -1016,9 +1016,18 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
                               return RecvMMsg(Frame, sockfd, msgvec, vlen, flags, timed_ptr, timeout_ts);
                             });
 
-  REGISTER_SYSCALL_IMPL_X32(recvmmsg_time64,
-                            [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags,
-                               struct timespec* timeout_ts) -> uint64_t { return RecvMMsg(Frame, sockfd, msgvec, vlen, flags, timeout_ts); });
+  REGISTER_SYSCALL_IMPL_X32(
+    recvmmsg_time64,
+    [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags,
+       struct timespec* timeout_ts) -> uint64_t {
+      GuestTimes64 Timeout(timeout_ts);
+      const uint64_t Result = RecvMMsg(Frame, sockfd, msgvec, vlen, flags, Timeout.Get());
+      // The host only stores the time that is left if it received something
+      if (timeout_ts && static_cast<int64_t>(Result) > 0 && !FaultSafeCopyToUser(timeout_ts, Timeout.Get(), sizeof(*timeout_ts))) {
+        return -EFAULT;
+      }
+      return Result;
+    });
 
   REGISTER_SYSCALL_IMPL_X32(recvmsg, [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, struct msghdr32* msg, int flags) -> uint64_t {
     return RecvMsg(Frame, sockfd, msg, flags);
