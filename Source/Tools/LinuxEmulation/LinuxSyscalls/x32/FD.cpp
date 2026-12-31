@@ -961,6 +961,14 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                               SYSCALL_ERRNO();
                             });
 
+  REGISTER_SYSCALL_IMPL_X32(fanotify_mark,
+                            [](FEXCore::Core::CpuStateFrame* Frame, int fanotify_fd, uint32_t flags, uint32_t mask_low, uint32_t mask_high,
+                               int dirfd, const char* pathname) -> uint64_t {
+                              uint64_t Mask = (uint64_t(mask_high) << 32) | mask_low;
+                              uint64_t Result = ::syscall(SYSCALL_DEF(fanotify_mark), fanotify_fd, flags, Mask, dirfd, pathname);
+                              SYSCALL_ERRNO();
+                            });
+
   REGISTER_SYSCALL_IMPL_X32(
     vmsplice, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, unsigned long nr_segs, unsigned int flags) -> uint64_t {
       fextl::vector<iovec> Host_iovec;
