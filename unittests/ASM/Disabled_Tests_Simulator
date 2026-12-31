@@ -46,6 +46,7 @@ Test_Atomics/neg_atomic64.asm
 Test_Atomics/not_atomic16.asm
 Test_Atomics/not_atomic32.asm
 Test_Atomics/not_atomic64.asm
+Test_FEX_bugs/lock_immediate_unaligned.asm
 
 Test_PrimaryGroup/3_F7_02_2.asm
 Test_PrimaryGroup/3_F7_02_3.asm
