@@ -156,7 +156,7 @@ template uint64_t GetDentsEmulation<true>(int, FEX::HLE::x32::linux_dirent_32*, 
 // Finds the interpreter of a script or of an ELF file. An absolute one is looked up in the rootfs first, then on the host, as the loader
 // does (FEXInterpreter's InterpreterHandler and ELFCodeLoader) and as guest path lookups do. A relative one is used as is.
 static fextl::string FindInterpreter(fextl::string Interpreter) {
-  if (Interpreter[0] == '/') {
+  if (Interpreter.starts_with('/')) {
     auto RootFSInterpreter = FEX::HLE::_SyscallHandler->FM.GetEmulatedPath(Interpreter.c_str(), true);
     if (!RootFSInterpreter.empty() && FHU::Filesystem::Exists(RootFSInterpreter)) {
       return RootFSInterpreter;
@@ -251,7 +251,7 @@ struct OpenedFile {
 template<typename ProgramHeader, typename Header>
 static fextl::vector<ProgramHeader> ReadProgramHeaders(int FD, const Header& ELF) {
   constexpr size_t MaxSize = 65536;
-  if (ELF.e_phentsize != sizeof(ProgramHeader) || ELF.e_phnum > MaxSize / sizeof(ProgramHeader)) {
+  if (ELF.e_phnum == 0 || ELF.e_phentsize != sizeof(ProgramHeader) || ELF.e_phnum > MaxSize / sizeof(ProgramHeader)) {
     return {};
   }
   fextl::vector<ProgramHeader> Headers(ELF.e_phnum);
@@ -300,7 +300,10 @@ static uint64_t CheckProgram(int FD, ELFLoader::ELFContainer::ELFType Type) {
   if (!ELFParser::PreadExact(File.FD, &ELF, sizeof(ELF), 0)) {
     return -EIO;
   }
-  if (ELFLoader::ELFContainer::GetELFType(File.FD) != Type || ReadProgramHeaders<ProgramHeader>(File.FD, ELF).empty()) {
+  // The kernel looks at the type of the interpreter only after it has replaced the process, and then kills it with SIGSEGV. An error is
+  // more useful to the caller.
+  if (ELFLoader::ELFContainer::GetELFType(File.FD) != Type || (ELF.e_type != ET_EXEC && ELF.e_type != ET_DYN) ||
+      ReadProgramHeaders<ProgramHeader>(File.FD, ELF).empty()) {
     return -ELIBBAD;
   }
   return 0;

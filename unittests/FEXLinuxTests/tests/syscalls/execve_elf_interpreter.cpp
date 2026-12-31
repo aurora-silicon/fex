@@ -18,15 +18,45 @@
 #include <unistd.h>
 #include <vector>
 
+// The exit codes of the program itself and of its interpreter, which Linux starts instead if there is one
+constexpr int ProgramRan = 41;
+constexpr int InterpreterRan = 42;
+
+// The code of the programs and interpreters that the test makes. It is only copied to files, and never runs in the test itself. These
+// instructions have the same encoding in 64-bit and in 32-bit code, so the test has both in each of its builds.
+extern "C" const char Program64[], Interpreter64[], End64[];
+extern "C" const char Program32[], Interpreter32[], End32[];
+__asm__(R"(
+.pushsection .rodata
+Program64:
+  mov edi, 41 # ProgramRan
+  mov eax, 231 # exit_group
+  syscall
+Interpreter64:
+  mov edi, 42 # InterpreterRan
+  mov eax, 231 # exit_group
+  syscall
+End64:
+
+Program32:
+  mov ebx, 41 # ProgramRan
+  mov eax, 252 # exit_group
+  int 0x80
+Interpreter32:
+  mov ebx, 42 # InterpreterRan
+  mov eax, 252 # exit_group
+  int 0x80
+End32:
+.popsection
+)");
+
 struct ELF64 {
   using Ehdr = Elf64_Ehdr;
   using Phdr = Elf64_Phdr;
   static constexpr uint8_t Class = ELFCLASS64;
   static constexpr uint16_t Machine = EM_X86_64;
-  static std::string Exit(char Code) {
-    using namespace std::string_literals;
-    // mov edi, Code; mov eax, 231 (exit_group); syscall
-    return "\xbf"s + Code + "\0\0\0\xb8\xe7\0\0\0\x0f\x05"s;
+  static std::string Exit(int Code) {
+    return Code == ProgramRan ? std::string(Program64, Interpreter64) : std::string(Interpreter64, End64);
   }
 };
 
@@ -35,16 +65,10 @@ struct ELF32 {
   using Phdr = Elf32_Phdr;
   static constexpr uint8_t Class = ELFCLASS32;
   static constexpr uint16_t Machine = EM_386;
-  static std::string Exit(char Code) {
-    using namespace std::string_literals;
-    // mov ebx, Code; mov eax, 252 (exit_group); int 0x80
-    return "\xbb"s + Code + "\0\0\0\xb8\xfc\0\0\0\xcd\x80"s;
+  static std::string Exit(int Code) {
+    return Code == ProgramRan ? std::string(Program32, Interpreter32) : std::string(Interpreter32, End32);
   }
 };
-
-// The exit codes of the program itself and of its interpreter, which Linux starts instead if there is one
-constexpr int ProgramRan = 41;
-constexpr int InterpreterRan = 42;
 
 template<typename ELF>
 struct Image {
@@ -105,6 +129,19 @@ struct TemporaryFile {
     unlink(Path);
   }
   char Path[40] = "/tmp/execve_interpreter.XXXXXX";
+};
+
+// Changes the current directory, until the end of the scope.
+struct CurrentDirectory {
+  explicit CurrentDirectory(const char* Path) {
+    REQUIRE(getcwd(Old, sizeof(Old)) != nullptr);
+    REQUIRE(chdir(Path) == 0);
+  }
+  CurrentDirectory(const CurrentDirectory&) = delete;
+  ~CurrentDirectory() {
+    CHECK(chdir(Old) == 0);
+  }
+  char Old[PATH_MAX];
 };
 
 // Returns the exit code of the program, or 1000 + errno if execve failed and the caller went on.
@@ -173,11 +210,8 @@ TEMPLATE_TEST_CASE("execve - programs that start", "", ELF64, ELF32) {
     CheckRun(Image<TestType>(ProgramRan, WithNul(WithNul(Path) + "text")).File(), InterpreterRan);
   }
   SECTION("with a relative path") {
-    char Old[PATH_MAX];
-    REQUIRE(getcwd(Old, sizeof(Old)) != nullptr);
-    REQUIRE(chdir("/") == 0);
+    const CurrentDirectory Root {"/"};
     CheckRun(Image<TestType>(ProgramRan, WithNul(Path.substr(1))).File(), InterpreterRan);
-    REQUIRE(chdir(Old) == 0);
   }
 }
 
@@ -221,6 +255,18 @@ TEMPLATE_TEST_CASE("execve - bad interpreter", "", ELF64, ELF32) {
   SECTION("without program headers") {
     Interpreter.Header.e_phnum = 0;
     CheckFile(Interpreter.File(), ELIBBAD);
+  }
+}
+
+// Here FEX is stricter than Linux, which finds the wrong type too late for an error. There, the new process gets a SIGSEGV.
+TEMPLATE_TEST_CASE("execve - type of the interpreter", "", ELF64, ELF32) {
+  Image<TestType> Interpreter {InterpreterRan};
+
+  for (const int Type : {ET_NONE, ET_REL, ET_CORE}) {
+    CAPTURE(Type);
+    Interpreter.Header.e_type = Type;
+    const TemporaryFile File {Interpreter.File()};
+    CheckRun(Image<TestType>(ProgramRan, WithNul(File.Path)).File(), 1000 + ELIBBAD);
   }
 }
 
