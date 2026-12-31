@@ -1998,14 +1998,19 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
   uint64_t OldSet {};
 
   if (set) {
+    // As in the kernel, a bad pointer comes before a bad how. Programs use that to find out if memory is readable.
+    // Also read it before masking SIGSEGV, so that a fault is handled normally rather than crashing with SIGSEGV blocked.
+    uint64_t GuestSet {};
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(&GuestSet, set, sizeof(GuestSet))) {
+      return -EFAULT;
+    }
+
     if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
       return -EINVAL;
     }
 
-    // Read *set from guest memory before masking SIGSEGV so a bad guest pointer or MTRACK fault
-    // is handled normally rather than crashing with SIGSEGV blocked.
     constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-    const uint64_t MaskedSet = *set & IgnoredSignalsMask;
+    const uint64_t MaskedSet = GuestSet & IgnoredSignalsMask;
 
     // Unconditionally mask all signals while reading/updating CurrentSignalMask, inspecting
     // DeferredSignalFrames, syncing InterruptFaultPage, and installing HostMask so an async
@@ -2046,13 +2051,12 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     OldSet = Thread->SignalInfo.CurrentSignalMask.Val;
   }
 
-  if (oldset) {
-    *oldset = OldSet;
-  }
+  // The new mask stays if this fails, so the signals that it allows still have to be sent
+  const bool Stored = !oldset || FaultSafeUserMemAccess::TryCopyToUser(oldset, &OldSet, sizeof(OldSet));
 
   CheckForPendingSignals(Thread);
 
-  return 0;
+  return Stored ? 0 : -EFAULT;
 }
 
 uint64_t SignalDelegator::GuestSigPending(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize) {
