@@ -121,6 +121,18 @@ struct ProcStatMemFields {
   return static_cast<size_t>(*AlignedSpan);
 }
 
+// The load bias of an ET_DYN image: what is added to each address of the file so that its first page is at the start of the reservation.
+// Wraps if that page has a higher address in the file than in memory. The headers have passed CalculateDynElfSpan.
+[[nodiscard]] constexpr uintptr_t CalculateDynElfBias(uintptr_t Reservation, std::span<const Elf64_Phdr> Headers, size_t PageSize) noexcept {
+  uint64_t MinMapAddress = std::numeric_limits<uint64_t>::max();
+  for (const auto& Header : Headers) {
+    if (Header.p_type == PT_LOAD) {
+      MinMapAddress = std::min(MinMapAddress, FEXCore::AlignDownPowerOf2(Header.p_vaddr, PageSize));
+    }
+  }
+  return static_cast<uintptr_t>(static_cast<uint64_t>(Reservation) - MinMapAddress);
+}
+
 struct SegmentFileMapPlan {
   bool HasFileData {};
   uintptr_t Addr {};
@@ -139,9 +151,6 @@ struct SegmentFileMapPlan {
 
   const uint64_t AlignedVAddr = FEXCore::AlignDownPowerOf2(Header.p_vaddr, PageSize);
   const uint64_t PageOffset = Header.p_vaddr - AlignedVAddr;
-  if (AlignedVAddr > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(Base)) {
-    return std::nullopt;
-  }
 
   if (Header.p_filesz == 0) {
     // Pure BSS segment: no file mapping is needed; anonymous pages are allocated in the BSS step.
@@ -160,6 +169,12 @@ struct SegmentFileMapPlan {
     return std::nullopt;
   }
 
+  // Base can be a wrapped bias, so only the result tells whether the segment fits.
+  const uint64_t Addr = static_cast<uint64_t>(Base) + AlignedVAddr;
+  if (Addr > std::numeric_limits<uint64_t>::max() - *AlignedSize) {
+    return std::nullopt;
+  }
+
   const uint64_t FileOffset = Header.p_offset - PageOffset;
   if (FileOffset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
     return std::nullopt;
@@ -167,7 +182,7 @@ struct SegmentFileMapPlan {
 
   return SegmentFileMapPlan {
     .HasFileData = true,
-    .Addr = static_cast<uintptr_t>(static_cast<uint64_t>(Base) + AlignedVAddr),
+    .Addr = static_cast<uintptr_t>(Addr),
     .Size = static_cast<size_t>(*AlignedSize),
     .Offset = static_cast<off_t>(FileOffset),
   };
@@ -194,12 +209,13 @@ struct SegmentBssPlan {
     return SegmentBssPlan {.HasBss = false};
   }
 
-  const uint64_t MemEndRel = Header.p_vaddr + Header.p_memsz;
-  if (MemEndRel > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(Base)) {
+  // Base can be a wrapped bias, so only the result tells whether the segment fits.
+  const uint64_t MemStart = static_cast<uint64_t>(Base) + Header.p_vaddr;
+  if (Header.p_memsz > std::numeric_limits<uint64_t>::max() - MemStart) {
     return std::nullopt;
   }
 
-  const uint64_t MemEnd = static_cast<uint64_t>(Base) + MemEndRel;
+  const uint64_t MemEnd = MemStart + Header.p_memsz;
   const auto BSSPageEnd = CheckedAlignUpPow2(MemEnd, PageSize);
   if (!BSSPageEnd) {
     return std::nullopt;
@@ -219,7 +235,7 @@ struct SegmentBssPlan {
     };
   }
 
-  const uint64_t BSSStart = static_cast<uint64_t>(Base) + Header.p_vaddr + Header.p_filesz;
+  const uint64_t BSSStart = MemStart + Header.p_filesz;
   const auto BSSPageStart = CheckedAlignUpPow2(BSSStart, PageSize);
   if (!BSSPageStart || *BSSPageEnd < *BSSPageStart) {
     return std::nullopt;
