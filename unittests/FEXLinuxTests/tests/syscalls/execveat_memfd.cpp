@@ -278,6 +278,89 @@ TEST_CASE("execveat - x86 program") {
   }
 }
 
+// A new folder. Its descriptor is the only way to its files by a relative path, unless it is the current folder.
+struct TemporaryFolder {
+  TemporaryFolder() {
+    REQUIRE(mkdtemp(Path) != nullptr);
+  }
+  TemporaryFolder(const TemporaryFolder&) = delete;
+  ~TemporaryFolder() {
+    for (const auto& File : Files) {
+      unlink(File.c_str());
+    }
+    rmdir(Path);
+  }
+  void Add(const char* Name, std::span<const char> Data) {
+    const int fd = open(Files.emplace_back(std::string(Path) + "/" + Name).c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0755);
+    REQUIRE(fd != -1);
+    REQUIRE(write(fd, Data.data(), Data.size()) == static_cast<ssize_t>(Data.size()));
+    REQUIRE(fchmod(fd, 0755) == 0);
+    close(fd);
+  }
+  char Path[40] = "/tmp/execveat_folder.XXXXXX";
+  std::list<std::string> Files;
+};
+
+TEST_CASE("execveat - path relative to a descriptor") {
+  const bool WithSeccompFilter = GENERATE(false, true);
+  const int CloseOnExec = GENERATE(0, O_CLOEXEC);
+  CAPTURE(WithSeccompFilter, CloseOnExec);
+  const RunOptions Options {.WithSeccompFilter = WithSeccompFilter};
+  const char* const Arguments[] = {"argv0", "argument", nullptr};
+
+  TemporaryFolder Folder;
+  Folder.Add("program", MakeX86Program(ReportArguments));
+  Folder.Add("script", std::string("#!") + Folder.Path + "/program\n");
+  const int fd = open(Folder.Path, O_PATH | O_DIRECTORY | CloseOnExec);
+  REQUIRE(fd != -1);
+
+  // The interpreter opens the script through the descriptor.
+  const int ScriptResult = CloseOnExec ? 128 + ENOENT : StartedWith(3, '/');
+
+  SECTION("program and script") {
+    CHECK(Run(fd, "program", Arguments, Options) == StartedWith(2, 'a'));
+    CHECK(Run(fd, "./program", Arguments, Options) == StartedWith(2, 'a'));
+    CHECK(Run(fd, "script", Arguments, Options) == ScriptResult);
+  }
+
+  SECTION("other files with these names in the current folder") {
+    TemporaryFolder Current;
+    Current.Add("program", std::string("text"));
+    Current.Add("script", std::string("text"));
+    const int OldFolder = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(OldFolder != -1);
+    REQUIRE(chdir(Current.Path) == 0);
+    const int ProgramResult = Run(fd, "program", Arguments, Options);
+    const int OtherResult = Run(fd, "script", Arguments, Options);
+    const int CurrentResult = Run(AT_FDCWD, "program", Arguments, Options);
+    REQUIRE(fchdir(OldFolder) == 0);
+    close(OldFolder);
+    CHECK(ProgramResult == StartedWith(2, 'a'));
+    CHECK(OtherResult == ScriptResult);
+    CHECK(CurrentResult == 128 + ENOEXEC);
+  }
+
+  SECTION("errors") {
+    CHECK(Run(fd, "missing", Arguments, Options) == 128 + ENOENT);
+    CHECK(Run(fd, "program/missing", Arguments, Options) == 128 + ENOTDIR);
+    CHECK(Run(-1, "program", Arguments, Options) == 128 + EBADF);
+    const int File = open(Folder.Files.front().c_str(), O_RDONLY | CloseOnExec);
+    REQUIRE(File != -1);
+    CHECK(Run(File, "program", Arguments, Options) == 128 + ENOTDIR);
+    close(File);
+    REQUIRE(chmod(Folder.Files.front().c_str(), 0644) == 0);
+    CHECK(Run(fd, "program", Arguments, Options) == 128 + EACCES);
+  }
+
+  // Then the descriptor doesn't matter.
+  SECTION("absolute path") {
+    CHECK(Run(fd, Folder.Files.front().c_str(), Arguments, Options) == StartedWith(2, 'a'));
+    CHECK(Run(-1, Folder.Files.front().c_str(), Arguments, Options) == StartedWith(2, 'a'));
+  }
+
+  close(fd);
+}
+
 TEST_CASE("execveat - script with a script as its interpreter") {
   SECTION("arguments") {
     // /bin/sh -e <inner script> "one argument" <outer script> argument

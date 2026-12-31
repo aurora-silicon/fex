@@ -242,8 +242,14 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
 
   // AT_EMPTY_PATH is only used if the pathname is empty.
   const bool IsFDExec = (Args.flags & AT_EMPTY_PATH) && strlen(pathname) == 0;
+  // A relative path starts at the directory of the descriptor.
+  const bool IsRelativeToFD = !IsFDExec && Args.dirfd != AT_FDCWD && pathname[0] != '/' && pathname[0] != 0;
   fextl::string FDExecEnv;
   fextl::string FDSeccompEnv;
+
+  if (IsRelativeToFD && fcntl(Args.dirfd, F_GETFD) == -1) {
+    return -EBADF;
+  }
 
   if (!IsFDExec) {
     // For absolute paths, check the rootfs first (if available)
@@ -254,6 +260,8 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       } else {
         Filename = pathname;
       }
+    } else if (IsRelativeToFD) {
+      Filename = fextl::fmt::format("/proc/self/fd/{}/{}", Args.dirfd, pathname);
     } else {
       Filename = pathname;
     }
@@ -290,12 +298,12 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
 
   fextl::string ShebangInterpreter = IsFDExec ? GetShebangInterpFD(Args.dirfd) : GetShebangInterpFilename(Filename);
   const bool IsShebang = !ShebangInterpreter.empty();
-  const bool IsCloseOnExecFD = IsFDExec && (fcntl(Args.dirfd, F_GETFD) & FD_CLOEXEC);
+  const bool IsCloseOnExecFD = (IsFDExec || IsRelativeToFD) && (fcntl(Args.dirfd, F_GETFD) & FD_CLOEXEC);
 
   // Of the program that runs in the end
   ELFLoader::ELFContainer::ELFType Type;
   if (IsShebang) {
-    // The interpreter opens a script from a descriptor through that descriptor, so it has to stay open.
+    // The interpreter opens a script from a descriptor, or relative to one, through that descriptor, so it has to stay open.
     if (IsCloseOnExecFD) {
       return -ENOENT;
     }
@@ -422,9 +430,15 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   }
 
   if (IsBinfmtCompatible || RunsWithoutFEX) {
-    const uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, Filename.c_str(), argv, EnvpPtr, Args.flags);
+    const char* Path = IsRelativeToFD ? pathname : Filename.c_str();
+    const uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, Path, argv, EnvpPtr, Args.flags);
     CloseSeccompFD();
     SYSCALL_ERRNO();
+  }
+
+  if (IsRelativeToFD) {
+    // The name that the kernel gives to the program, or to the interpreter of a script
+    Filename = fextl::fmt::format("/dev/fd/{}/{}", Args.dirfd, pathname);
   }
 
   // The loader passes this filename to the interpreter of a script as-is.
