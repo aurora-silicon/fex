@@ -2056,7 +2056,8 @@ void OpDispatchBuilder::SHLDOp(OpcodeArgs) {
   // for all Shift in [0, 31], so Dest may also carry upper garbage.
   const bool SameGPR = Op->Src[0].IsGPR() && Op->Dest.IsGPR() && Op->Src[0].Data.GPR == Op->Dest.Data.GPR;
   Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
-  Ref Src = SameGPR ? Dest : LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = Size >= 32});
+  // The 16-bit path inserts Dest above Src, so Src has to be clean even if it is the same register.
+  Ref Src = SameGPR && Size >= 32 ? Dest : LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = Size >= 32});
 
   // Allow garbage on the shift, native shifts and HandleShift mask it.
   Ref Shift = LoadGPRRegister(X86State::REG_RCX, OpSize::iInvalid, 0, true);
