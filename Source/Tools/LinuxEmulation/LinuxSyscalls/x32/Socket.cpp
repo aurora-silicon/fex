@@ -19,6 +19,7 @@ $end_info$
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <netinet/in.h>
 #include <stddef.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -527,6 +528,116 @@ static uint64_t SendMMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_c
   SYSCALL_ERRNO();
 }
 
+// The structures of the MCAST_* options start with a uint32_t, and a sockaddr_storage follows. Its alignment is 4 bytes in a 32-bit program
+// and 8 on the host. So all that is behind the first member is 4 bytes further on for the host, and nothing else differs.
+constexpr size_t MCAST_PADDING = 4;
+constexpr size_t MCAST_FILTER_HEADER = offsetof(group_filter, gf_slist);
+static_assert(offsetof(group_req, gr_group) == sizeof(uint32_t) + MCAST_PADDING && sizeof(group_req) == 136);
+static_assert(offsetof(group_source_req, gsr_group) == sizeof(uint32_t) + MCAST_PADDING && sizeof(group_source_req) == 264);
+static_assert(offsetof(group_filter, gf_group) == sizeof(uint32_t) + MCAST_PADDING && MCAST_FILTER_HEADER == 144);
+
+static bool IsMulticastGroupOption(int level, int optname) {
+  // The numbers are the same for both levels
+  return (level == IPPROTO_IP || level == IPPROTO_IPV6) && optname >= MCAST_JOIN_GROUP && optname <= MCAST_MSFILTER;
+}
+
+// Size is the one of the guest's structure
+static bool CopyMulticastStructFromUser(uint8_t* Host, const void* Guest, size_t Size) {
+  if (!FaultSafeCopyFromUser(Host + MCAST_PADDING, Guest, Size)) {
+    return false;
+  }
+  memmove(Host, Host + MCAST_PADDING, sizeof(uint32_t));
+  return true;
+}
+
+static uint64_t SetMulticastGroupOption(int sockfd, int level, int optname, const void* optval, int optlen) {
+  size_t StructSize {};
+  switch (optname) {
+  case MCAST_JOIN_GROUP:
+  case MCAST_LEAVE_GROUP: StructSize = sizeof(group_req) - MCAST_PADDING; break;
+  case MCAST_MSFILTER: StructSize = MCAST_FILTER_HEADER - MCAST_PADDING; break;
+  default: StructSize = sizeof(group_source_req) - MCAST_PADDING; break;
+  }
+
+  uint64_t Result {};
+  if (optlen < static_cast<int>(StructSize)) {
+    // Also too short for the host, which returns the error
+    Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, optval, optlen);
+    SYSCALL_ERRNO();
+  }
+
+  const size_t GuestSize = optlen;
+  if (optname == MCAST_MSFILTER) {
+    // The sources follow. The kernel has a limit for the size too, and checks their number.
+    if (GuestSize > FEXCore::Utils::Socket32::MaxRecvControlBufferBytes) {
+      return -ENOBUFS;
+    }
+    StructSize = GuestSize;
+  }
+
+  // IPv4 refuses a group_source_req that is too long, so the host has to see that. The kernel doesn't read what is behind the structure.
+  fextl::vector<uint8_t> Host(std::min(GuestSize, StructSize + 1) + MCAST_PADDING);
+  if (!CopyMulticastStructFromUser(Host.data(), optval, StructSize)) {
+    return -EFAULT;
+  }
+  Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, Host.data(), Host.size());
+  SYSCALL_ERRNO();
+}
+
+static uint64_t GetMulticastFilter(int sockfd, int level, void* optval, socklen_t* optlen) {
+  constexpr size_t GuestHeader = MCAST_FILTER_HEADER - MCAST_PADDING;
+  uint64_t Result {};
+  socklen_t GuestLen {};
+  if (!FaultSafeCopyFromUser(&GuestLen, optlen, sizeof(GuestLen))) {
+    return -EFAULT;
+  }
+  if (static_cast<int>(GuestLen) < static_cast<int>(GuestHeader)) {
+    // Also too short for the host, which returns the error
+    Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, MCAST_MSFILTER, optval, optlen);
+    SYSCALL_ERRNO();
+  }
+
+  alignas(group_filter) uint8_t Header[MCAST_FILTER_HEADER] {};
+  if (!CopyMulticastStructFromUser(Header, optval, GuestHeader)) {
+    return -EFAULT;
+  }
+  uint32_t GuestSources {};
+  memcpy(&GuestSources, &Header[offsetof(group_filter, gf_numsrc)], sizeof(GuestSources));
+
+  // The kernel stores as many sources as gf_numsrc has room for, whatever optlen is, and returns how many there are. The guest's number can
+  // be anything, so ask for the real one before there is a buffer for them.
+  fextl::vector<uint8_t> Host;
+  socklen_t HostLen {};
+  uint32_t Sources {};
+  while (true) {
+    Host.assign(MCAST_FILTER_HEADER + Sources * sizeof(sockaddr_storage), 0);
+    memcpy(Host.data(), Header, sizeof(Header));
+    memcpy(&Host[offsetof(group_filter, gf_numsrc)], &Sources, sizeof(Sources));
+    HostLen = Host.size();
+    Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, MCAST_MSFILTER, Host.data(), &HostLen);
+    if (Result == -1) {
+      SYSCALL_ERRNO();
+    }
+
+    uint32_t Available {};
+    memcpy(&Available, &Host[offsetof(group_filter, gf_numsrc)], sizeof(Available));
+    Available = std::min(Available, GuestSources);
+    if (Available <= Sources) {
+      break;
+    }
+    Sources = Available;
+  }
+
+  // Like the kernel, leave the interface and the group as they are
+  constexpr size_t HostOutput = offsetof(group_filter, gf_fmode);
+  GuestLen = HostLen - MCAST_PADDING;
+  if (!FaultSafeCopyToUser(static_cast<uint8_t*>(optval) + HostOutput - MCAST_PADDING, &Host[HostOutput], HostLen - HostOutput) ||
+      !FaultSafeCopyToUser(optlen, &GuestLen, sizeof(GuestLen))) {
+    return -EFAULT;
+  }
+  return Result;
+}
+
 static uint64_t SetSockOpt(int sockfd, int level, int optname, auto_compat_ptr<void> optval, int optlen) {
   uint64_t Result {};
 
@@ -648,6 +759,8 @@ static uint64_t SetSockOpt(int sockfd, int level, int optname, auto_compat_ptr<v
     case SO_PEERPIDFD:
     default: Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, reinterpret_cast<const void*>(optval.Ptr), optlen); break;
     }
+  } else if (IsMulticastGroupOption(level, optname)) {
+    return SetMulticastGroupOption(sockfd, level, optname, optval, optlen);
   } else {
     Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, reinterpret_cast<const void*>(optval.Ptr), optlen);
   }
@@ -766,6 +879,8 @@ static uint64_t GetSockOpt(int sockfd, int level, int optname, auto_compat_ptr<v
     case SO_RESERVE_MEM:
     default: Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, optname, optval, optlen); break;
     }
+  } else if (IsMulticastGroupOption(level, optname) && optname == MCAST_MSFILTER) {
+    return GetMulticastFilter(sockfd, level, optval, optlen);
   } else {
     Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, optname, optval, optlen);
   }
