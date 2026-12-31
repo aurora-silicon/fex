@@ -1719,7 +1719,7 @@
       ]
     },
     "xsave [rax]": {
-      "ExpectedInstructionCount": 92,
+      "ExpectedInstructionCount": 94,
       "Comment": "GROUP15 0x0F 0xAE /4",
       "ExpectedArm64ASM": [
         "tbz w4, #0, #+0xe8",
@@ -1813,6 +1813,8 @@
         "and w20, w20, #0xffff",
         "stp w20, w21, [x4, #24]",
         "ubfx x20, x4, #0, #3",
+        "ldr x21, [x4, #512]",
+        "orr x20, x21, x20",
         "str x20, [x4, #512]"
       ]
     },
@@ -1824,10 +1826,11 @@
       ]
     },
     "xrstor [rax]": {
-      "ExpectedInstructionCount": 172,
+      "ExpectedInstructionCount": 168,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
+        "tbz w4, #0, #+0x158",
         "ldr x20, [x4, #512]",
         "tbnz w20, #0, #+0x44",
         "mov w20, #0x37f",
@@ -1913,6 +1916,7 @@
         "add x0, x28, x20, lsl #4",
         "str q2, [x0, #1056]",
         "strb w22, [x28, #1054]",
+        "tbz w4, #1, #+0xa8",
         "ldr x20, [x4, #512]",
         "tbnz w20, #1, #+0x48",
         "movi v31.2d, #0x0",
@@ -1954,18 +1958,12 @@
         "mov v18.16b, v4.16b",
         "mov v17.16b, v3.16b",
         "mov v16.16b, v2.16b",
+        "tbz w4, #2, #+0x68",
         "ldr x20, [x4, #512]",
-        "tbnz w20, #2, #+0x2c",
-        "movi v2.2d, #0x0",
-        "stp q2, q2, [x28, #416]",
-        "stp q2, q2, [x28, #384]",
-        "stp q2, q2, [x28, #352]",
-        "stp q2, q2, [x28, #320]",
-        "stp q2, q2, [x28, #288]",
-        "stp q2, q2, [x28, #256]",
-        "stp q2, q2, [x28, #224]",
-        "stp q2, q2, [x28, #192]",
-        "b #+0x4c",
+        "tbnz w20, #2, #+0x10",
+        "ldrh w0, [x28, #3618]",
+        "cbnz w0, #+0x94",
+        "b #+0x54",
         "ldp q2, q3, [x4, #576]",
         "ldp q4, q5, [x4, #608]",
         "ldp q6, q7, [x4, #640]",
@@ -1975,6 +1973,8 @@
         "ldp q14, q15, [x4, #768]",
         "stp q2, q3, [sp]",
         "ldp q2, q3, [x4, #800]",
+        "mov w0, #0xffff",
+        "strh w0, [x28, #3618]",
         "stp q2, q3, [x28, #416]",
         "stp q14, q15, [x28, #384]",
         "stp q12, q13, [x28, #352]",
@@ -1984,10 +1984,8 @@
         "stp q4, q5, [x28, #224]",
         "ldp q2, q3, [sp]",
         "stp q2, q3, [x28, #192]",
-        "ldr x20, [x4, #512]",
-        "ubfx x20, x20, #1, #2",
-        "cbnz x20, #+0x8",
-        "b #+0x2c",
+        "ubfx x20, x4, #1, #2",
+        "cbz x20, #+0x2c",
         "ldr w20, [x4, #24]",
         "and w20, w20, #0xffff",
         "str w20, [x28, #972]",
@@ -1997,7 +1995,7 @@
         "mrs x0, fpcr",
         "eor w2, w0, w1, ror #8",
         "and w2, w2, #0x1c00000",
-        "cbnz w2, #+0x10",
+        "cbnz w2, #+0x3c",
         "add sp, sp, #0x20 (32)"
       ]
     },
