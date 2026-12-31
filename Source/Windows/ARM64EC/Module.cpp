@@ -4565,6 +4565,27 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return *CachedIsJIT;
   };
   std::optional<uint64_t> CachedRestoredRIP;
+  const auto TryReplayFastLeaf = [&]() -> bool {
+    if (FEXCore::TryReplayArm64ECFastLeafFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->Lr,
+                                               NativeContext->X0, NativeContext->X9, NativeContext->X17, NativeContext->X13,
+                                               NativeContext->X14, Thread->CurrentFrame->State.callret_sp, CPUArea.Area->InSimulation != 0,
+                                               IsPcInRegisteredDirectLeaf)) {
+      return true;
+    }
+
+    if (FastQPCNativeECAddrCount.load(std::memory_order_acquire) != 0 && CPUArea.Area->InSimulation != 0 && GetIsJIT()) {
+      if (!CachedRestoredRIP) {
+        CachedRestoredRIP = CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc);
+      }
+      if (const uint64_t QpcNativeAddr = MatchFastQPCNativeECAddr(*CachedRestoredRIP);
+          QpcNativeAddr != 0 && FEXCore::TryReplayArm64ECInlineQPCFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc,
+                                                                        NativeContext->X9, *CachedRestoredRIP, QpcNativeAddr, true, true)) {
+        return true;
+      }
+    }
+
+    return false;
+  };
 
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
@@ -4578,20 +4599,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       return true;
     }
 
-    if (FEXCore::TryReplayArm64ECFastLeafFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->Lr,
-                                               NativeContext->X0, NativeContext->X9, NativeContext->X17, NativeContext->X13, NativeContext->X14,
-                                               Thread->CurrentFrame->State.callret_sp, CPUArea.Area->InSimulation != 0,
-                                               IsPcInRegisteredDirectLeaf)) {
+    if (TryReplayFastLeaf()) {
       return true;
-    }
-
-    if (FastQPCNativeECAddrCount.load(std::memory_order_acquire) != 0 && CPUArea.Area->InSimulation != 0 && GetIsJIT()) {
-      CachedRestoredRIP = CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc);
-      if (const uint64_t QpcNativeAddr = MatchFastQPCNativeECAddr(*CachedRestoredRIP);
-          QpcNativeAddr != 0 && FEXCore::TryReplayArm64ECInlineQPCFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc,
-                                                                        NativeContext->X9, *CachedRestoredRIP, QpcNativeAddr, true, true)) {
-        return true;
-      }
     }
 
     if (InvalidationTracker && InvalidationTracker->MayBeRWXFault(FaultAddress)) {
@@ -4620,10 +4629,25 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
   }
 
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT &&
-      FEXCore::TryReplayArm64ECFastLeafFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->Lr,
-                                             NativeContext->X0, NativeContext->X9, NativeContext->X17, NativeContext->X13, NativeContext->X14,
-                                             Thread->CurrentFrame->State.callret_sp, CPUArea.Area->InSimulation != 0, IsPcInRegisteredDirectLeaf)) {
+  if ((Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT || Exception->ExceptionCode == EXCEPTION_GUARD_PAGE ||
+       Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+      TryReplayFastLeaf()) {
+    // Windows/Wine strips one-shot PAGE_GUARD before dispatching EXCEPTION_GUARD_PAGE.
+    // Re-arm PAGE_GUARD on the faulting page before replaying into native ARM64EC code so the
+    // native function re-raises EXCEPTION_GUARD_PAGE with valid PE .pdata SEH metadata instead of
+    // silently succeeding on the newly-unguarded page.
+    if (Exception->ExceptionCode == EXCEPTION_GUARD_PAGE && Exception->NumberParameters >= 2) {
+      const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+      MEMORY_BASIC_INFORMATION Info {};
+      if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(FaultAddress), MemoryBasicInformation, &Info, sizeof(Info),
+                               nullptr) == STATUS_SUCCESS &&
+          Info.Protect != 0 && !(Info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        void* ProtAddress = reinterpret_cast<void*>(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
+        SIZE_T ProtSize = FEXCore::Utils::FEX_PAGE_SIZE;
+        ULONG OldProt {};
+        NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, Info.Protect | PAGE_GUARD, &OldProt);
+      }
+    }
     return true;
   }
 
