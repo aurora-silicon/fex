@@ -787,6 +787,31 @@ public:
   void VADDSUBPOp(OpcodeArgs, IR::OpSize ElementSize);
 
   void ClearRegCacheDefReferences(Ref Node);
+
+  // The number of cached registers that have Node and are only stored at the end of the block, such as the upper halves of YMM registers.
+  // GetUses doesn't count these.
+  uint32_t CountDeferredUses(Ref Node) const;
+  bool IsUnused(Ref Node) const {
+    return Node->GetUses() == 0 && CountDeferredUses(Node) == 0;
+  }
+  bool HasSingleUse(Ref Node) const {
+    return Node->GetUses() == 1 && CountDeferredUses(Node) == 0;
+  }
+  // If the register has a write that isn't stored yet, the caller has to store a new value.
+  void DropCachedValue(uint32_t Index) {
+    RegCache.Cached &= ~(1ull << Index);
+    RegCache.Value[Index] = nullptr;
+  }
+  // True if the op can't fault, so no signal frame can show the registers there.
+  static bool IsNonFaultingOp(IROps Op);
+  bool OnlyNonFaultingOpsSince(Ref Start);
+  // The same, and nothing after Start but OwnLoad reads the XMM register and nothing but OwnStore writes it.
+  bool IsXMMUntouchedSince(Ref Start, int XMM, Ref OwnStore, Ref OwnLoad = nullptr);
+
+  void RemoveIfUnused(Ref Node);
+  // For operands, which can be any value and also the same one. These do nothing for a node that isn't a load of an XMM register.
+  void RemoveLoadIfUnused(Ref Node);
+  void RemoveLoadsIfUnused(Ref Node0, Ref Node1);
   Ref EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int DestXMM, bool IsVEX, int SrcXMM = -1);
   Ref EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int DestXMM);
   Ref EmitPCLMUL128(Ref Src1, Ref Src2, uint8_t Selector, int32_t Src1Index, int32_t Src2Index);
@@ -1104,6 +1129,11 @@ public:
   // AVX 128-bit operations
   Ref AVX128_LoadXMMRegister(uint32_t XMM, bool High);
   void AVX128_StoreXMMRegister(uint32_t XMM, const Ref Src, bool High);
+  // Whether the register cache has the upper half of this YMM register, and it is known to be the same as the lower one.
+  bool HasSameCachedYMMHalves(uint32_t XMM);
+  bool HasSameCachedYMMHalves(const X86Tables::DecodedOperand& Operand) {
+    return Operand.IsGPR() && HasSameCachedYMMHalves(Operand.Data.GPR.GPR - X86State::REG_XMM_0);
+  }
 
   struct RefPair {
     Ref Low, High;
@@ -1116,7 +1146,22 @@ public:
     return Pair;
   }
 
-  Ref UnwrapSHADataShuffle(Ref Src, int DefXMM = -1) {
+  // The value of an operand of an older instruction, for an instruction that uses it directly. Returns nullptr if the value isn't available
+  // anymore.
+  Ref ResolveOperand(Ref Operand) {
+    if (CanReload(Operand)) {
+      return Reload(Operand);
+    }
+    if (GetGuestVectorLength() == OpSize::i128Bit) {
+      const Ref Def = GetLoadedDef(Operand);
+      if (Def && GetLoadedXMM(Def) == XMMValue::NoReg && GetOpHeader(WrapNode(Def))->Size == OpSize::i128Bit) {
+        return Def;
+      }
+    }
+    return nullptr;
+  }
+
+  Ref UnwrapSHADataShuffle(Ref Src) {
     if (!Src) {
       return nullptr;
     }
@@ -1127,10 +1172,7 @@ public:
       if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
         const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
         if (ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD && ConstOp->Index == (0b00'01'10'11U * 16U)) {
-          Ref Inner = UnwrapNode(TblOp->VectorTable);
-          if (GetOpHeader(WrapNode(Inner))->Op != OP_LOADREGISTER) {
-            return Inner;
-          }
+          return ResolveOperand(UnwrapNode(TblOp->VectorTable));
         }
       }
     } else if (Hdr->Op == OP_VEXTR && Hdr->Size == OpSize::i128Bit) {
@@ -1138,30 +1180,7 @@ public:
       if (ExtrOp->VectorLower == ExtrOp->VectorUpper && ExtrOp->Index * IR::OpSizeToSize(Hdr->ElementSize) == 8) {
         const auto* RevHdr = GetOpHeader(ExtrOp->VectorLower);
         if (RevHdr->Op == OP_VREV64 && RevHdr->Size == OpSize::i128Bit && RevHdr->ElementSize == OpSize::i32Bit) {
-          Ref Inner = UnwrapNode(RevHdr->Args[0]);
-          const auto* InnerHdr = GetOpHeader(WrapNode(Inner));
-          if (InnerHdr->Op != OP_LOADREGISTER) {
-            return Inner;
-          }
-          if (DefXMM >= 0 && DefXMM < 16 && RegCache.LastDef[FPR0Index + DefXMM] == Src &&
-              InnerHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
-            const uint32_t OrigXMM = InnerHdr->C<IR::IROp_LoadRegister>()->Reg;
-            if (OrigXMM < 16) {
-              if (static_cast<int>(OrigXMM) != DefXMM) {
-                if (!RegCache.LastDef[FPR0Index + OrigXMM] ||
-                    RegCache.LastDefIndex[FPR0Index + OrigXMM] < RegCache.LastDefIndex[FPR0Index + DefXMM]) {
-                  return LoadXMMRegister(OrigXMM);
-                }
-              } else if (GetGuestVectorLength() == OpSize::i128Bit) {
-                if (Ref Prev = RegCache.PrevDef[FPR0Index + DefXMM]) {
-                  const auto* PrevHdr = GetOpHeader(WrapNode(Prev));
-                  if (PrevHdr->Op != OP_LOADREGISTER && PrevHdr->Size == OpSize::i128Bit) {
-                    return Prev;
-                  }
-                }
-              }
-            }
-          }
+          return ResolveOperand(UnwrapNode(RevHdr->Args[0]));
         }
       }
     } else if (Hdr->Op == OP_VREV64 && Hdr->Size == OpSize::i128Bit && Hdr->ElementSize == OpSize::i32Bit) {
@@ -1169,30 +1188,7 @@ public:
       if (ExtrHdr->Op == OP_VEXTR && ExtrHdr->Size == OpSize::i128Bit) {
         const auto* ExtrOp = ExtrHdr->C<IR::IROp_VExtr>();
         if (ExtrOp->VectorLower == ExtrOp->VectorUpper && ExtrOp->Index * IR::OpSizeToSize(ExtrHdr->ElementSize) == 8) {
-          Ref Inner = UnwrapNode(ExtrOp->VectorLower);
-          const auto* InnerHdr = GetOpHeader(WrapNode(Inner));
-          if (InnerHdr->Op != OP_LOADREGISTER) {
-            return Inner;
-          }
-          if (DefXMM >= 0 && DefXMM < 16 && RegCache.LastDef[FPR0Index + DefXMM] == Src &&
-              InnerHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
-            const uint32_t OrigXMM = InnerHdr->C<IR::IROp_LoadRegister>()->Reg;
-            if (OrigXMM < 16) {
-              if (static_cast<int>(OrigXMM) != DefXMM) {
-                if (!RegCache.LastDef[FPR0Index + OrigXMM] ||
-                    RegCache.LastDefIndex[FPR0Index + OrigXMM] < RegCache.LastDefIndex[FPR0Index + DefXMM]) {
-                  return LoadXMMRegister(OrigXMM);
-                }
-              } else if (GetGuestVectorLength() == OpSize::i128Bit) {
-                if (Ref Prev = RegCache.PrevDef[FPR0Index + DefXMM]) {
-                  const auto* PrevHdr = GetOpHeader(WrapNode(Prev));
-                  if (PrevHdr->Op != OP_LOADREGISTER && PrevHdr->Size == OpSize::i128Bit) {
-                    return Prev;
-                  }
-                }
-              }
-            }
-          }
+          return ResolveOperand(UnwrapNode(ExtrOp->VectorLower));
         }
       }
     }
@@ -2009,6 +2005,12 @@ private:
   // For an instruction that writes to an XMM register and can't fault: removes the block's only store of a value to that register, if
   // nothing read the register since and no signal frame could show it. Returns false otherwise.
   bool RemoveOverwrittenStore(Ref Value, int32_t XMM);
+
+  // The value of an XMM register in ARM's order for SHA-1.
+  Ref GetSHA1Words(uint32_t XMM);
+
+  // The same for the destination of a SHA-1 instruction that has read its source already and overwrites the destination.
+  Ref TakeSHA1Dest(OpcodeArgs);
 
   // Variable blend helper: elides sign-extension sshr when Mask is already canonical at ElementSize,
   // reuses cached shifted masks per register/width across blends, and folds zero/all-ones/identical blends.
@@ -2926,13 +2928,13 @@ private:
     Ref Value[64];
 
     // Keep track of where each register was last written to within the current block,
-    // for use in peephole optimizations. LastDefIndex is a parallel structure,
-    // which tracks the index of each Op in LastDef.
+    // for use in peephole optimizations.
     Ref LastDef[64];
-    uint32_t LastDefIndex[64];
-    // Similar to LastDef, but tracks the write before LastDef. Think of it as LastDef^2.
-    Ref PrevDef[64];
-    uint32_t PrevDefIndex[64];
+    // Only for the GPRs, as the XMM registers have XMMWrites: the index of each Op in LastDef,
+    // and the write before LastDef.
+    uint32_t LastDefIndex[16];
+    Ref PrevDef[16];
+    uint32_t PrevDefIndex[16];
 
     // The last writes of each XMM register, the newest first. Since is the ID that the next IR node had at that time, so a LoadRegister
     // with a lower ID gets an older value. 0 if there was no such write. LLVM's SHA-256 code needs the fourth one: it writes up to
@@ -3120,8 +3122,7 @@ private:
     if (!Node || Node == InvalidNode || Depth > 4) {
       return OpSize::iUnsized;
     }
-    const auto Wrapped = WrapNode(Node);
-    const auto* Header = GetOpHeader(Wrapped);
+    const auto* Header = GetOpHeader(WrapNode(Node));
     switch (Header->Op) {
     case OP_LOADNAMEDVECTORCONSTANT: {
       const auto* Const = Header->C<IR::IROp_LoadNamedVectorConstant>();
@@ -3147,12 +3148,9 @@ private:
       return OpSize::iUnsized;
     }
     case OP_LOADREGISTER: {
-      const auto* Load = Header->C<IR::IROp_LoadRegister>();
-      if (Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.CanonMaskValid >> Load->Reg) & 1U) != 0 &&
-          Wrapped.ID().Value >= RegCache.XMMWrites[Load->Reg][0].Since) {
-        return RegCache.CanonMaskWidth[Load->Reg];
-      }
-      return OpSize::iUnsized;
+      const uint32_t XMM = GetLoadedXMM(Node);
+      const bool Valid = XMM != XMMValue::NoReg && ((RegCache.CanonMaskValid >> XMM) & 1U) != 0 && CanReload(Node);
+      return Valid ? RegCache.CanonMaskWidth[XMM] : OpSize::iUnsized;
     }
     case OP_VCMPEQ:
       if (Header->Args[0].ID() == Header->Args[1].ID() && Header->Size >= OpSize::i64Bit) {
@@ -3333,8 +3331,7 @@ private:
     if (!Node || Node == InvalidNode || Depth > 3) {
       return false;
     }
-    const auto Wrapped = WrapNode(Node);
-    const auto* Header = GetOpHeader(Wrapped);
+    const auto* Header = GetOpHeader(WrapNode(Node));
     switch (Header->Op) {
     case OP_LOADNAMEDVECTORCONSTANT:
       return Header->C<IR::IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO;
@@ -3342,9 +3339,8 @@ private:
     case OP_VXOR: return Header->Args[0].ID() == Header->Args[1].ID();
     case OP_VMOV: return IsVectorKnownZero(UnwrapNode(Header->Args[0]), Depth + 1);
     case OP_LOADREGISTER: {
-      const auto* Load = Header->C<IR::IROp_LoadRegister>();
-      return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.VectorZeroValid >> Load->Reg) & 1U) != 0 &&
-             Wrapped.ID().Value >= RegCache.XMMWrites[Load->Reg][0].Since;
+      const uint32_t XMM = GetLoadedXMM(Node);
+      return XMM != XMMValue::NoReg && ((RegCache.VectorZeroValid >> XMM) & 1U) != 0 && CanReload(Node);
     }
     default: return false;
     }
@@ -3362,9 +3358,8 @@ private:
     switch (Header->Op) {
     case OP_VMOV: return Header->Size >= OpSize::i128Bit && IsVectorKnownAllOnes(UnwrapNode(Header->Args[0]), Depth + 1);
     case OP_LOADREGISTER: {
-      const auto* Load = Header->C<IR::IROp_LoadRegister>();
-      return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.VectorAllOnesValid >> Load->Reg) & 1U) != 0 &&
-             Wrapped.ID().Value >= RegCache.XMMWrites[Load->Reg][0].Since;
+      const uint32_t XMM = GetLoadedXMM(Node);
+      return XMM != XMMValue::NoReg && ((RegCache.VectorAllOnesValid >> XMM) & 1U) != 0 && CanReload(Node);
     }
     default: return false;
     }
@@ -3393,26 +3388,65 @@ private:
     }
   };
 
+  // The register that Node loads, or XMMValue::NoReg if it isn't a load of an XMM register.
+  uint32_t GetLoadedXMM(Ref Node) {
+    const auto* Header = GetOpHeader(WrapNode(Node));
+    const auto* Load = Header->Op == OP_LOADREGISTER ? Header->C<IR::IROp_LoadRegister>() : nullptr;
+    return Load && Load->Class == RegClass::FPR && Load->Reg < 16 ? Load->Reg : XMMValue::NoReg;
+  }
+
+  // The last write of Reg before the node At, or nullptr if that isn't known or Reg is XMMValue::NoReg. Its Since is 0 if there was none
+  // since RegCache.FirstNode.
+  const decltype(RegCache)::XMMWrite* FindXMMWrite(uint32_t Reg, Ref At) {
+    const uint32_t ID = WrapNode(At).ID().Value;
+    // It isn't known which registers were written between At and FirstNode.
+    if (Reg == XMMValue::NoReg || ID < RegCache.FirstNode) {
+      return nullptr;
+    }
+    const auto& Writes = RegCache.XMMWrites[Reg];
+    const auto Write = std::ranges::find_if(Writes, [ID](const auto& Entry) { return ID >= Entry.Since; });
+    return Write == Writes.end() ? nullptr : &*Write;
+  }
+
+  // The value that a write in this block put into the XMM register that Load reads, or nullptr if that isn't known or Load isn't such a
+  // load. Load can be older than the instruction that uses it, as the register cache keeps the upper halves of YMM registers.
+  Ref GetLoadedDef(Ref Load) {
+    const auto* Write = FindXMMWrite(GetLoadedXMM(Load), Load);
+    return Write ? Write->Def : nullptr;
+  }
+
+  // Whether a load of the same register at the node At, or now, gets the same value as Node. True if Node isn't a load of an XMM register.
+  bool CanReload(Ref Node, Ref At = nullptr) {
+    const uint32_t Reg = GetLoadedXMM(Node);
+    if (Reg == XMMValue::NoReg) {
+      return true;
+    }
+    const auto* Write = FindXMMWrite(Reg, Node);
+    return Write && Write == (At ? FindXMMWrite(Reg, At) : &RegCache.XMMWrites[Reg][0]);
+  }
+
+  // Whether the XMM register that Node loads, if any, wasn't written between the nodes From and To. If it was, then moving a use of Node
+  // from From to To costs a copy of the register. Also true if neither write is known, so this only tells the cost.
+  bool IsLoadedXMMUnchanged(Ref Node, Ref From, Ref To) {
+    const uint32_t XMM = GetLoadedXMM(Node);
+    return FindXMMWrite(XMM, From) == FindXMMWrite(XMM, To);
+  }
+
+  // The value of Node for the current instruction, if CanReload(Node). A load can only be used again from where it is now.
+  Ref Reload(Ref Node) {
+    const uint32_t XMM = GetLoadedXMM(Node);
+    return XMM == XMMValue::NoReg ? Node : LoadXMMRegister(XMM);
+  }
+
   XMMValue TraceXMMValue(Ref Node) {
     while (true) {
-      const uint32_t ID = WrapNode(Node).ID().Value;
-      const auto* Header = GetOpHeader(WrapNode(Node));
-      // It isn't known which registers were written between a load and FirstNode.
-      if (Header->Op != OP_LOADREGISTER || ID < RegCache.FirstNode) {
-        return {.Node = Node};
-      }
-      const auto* Load = Header->C<IR::IROp_LoadRegister>();
-      if (Load->Class != RegClass::FPR || Load->Reg >= 16) {
-        return {.Node = Node};
-      }
-
-      const auto& Writes = RegCache.XMMWrites[Load->Reg];
-      const auto Write = std::ranges::find_if(Writes, [ID](const auto& Entry) { return ID >= Entry.Since; });
-      if (Write == Writes.end()) {
+      const uint32_t Reg = GetLoadedXMM(Node);
+      const auto* Write = FindXMMWrite(Reg, Node);
+      if (!Write) {
         return {.Node = Node};
       }
       if (!Write->Since) {
-        return {.FirstReg = Load->Reg};
+        return {.FirstReg = Reg};
       }
       // InvalidateReg was called, or a peephole removed the instruction, see ClearRegCacheDefReferences.
       if (!Write->Def) {
@@ -3436,10 +3470,11 @@ private:
     while (Mask != 0) {
       const uint32_t Index = std::countr_zero(Mask);
       RegCache.LastDef[Index] = nullptr;
-      RegCache.PrevDef[Index] = nullptr;
-      RegCache.LastDefIndex[Index] = 0;
-      RegCache.PrevDefIndex[Index] = 0;
-      if (Index >= FPR0Index && Index <= FPR15Index) {
+      if (Index <= GPR15Index) {
+        RegCache.LastDefIndex[Index] = 0;
+        RegCache.PrevDef[Index] = nullptr;
+        RegCache.PrevDefIndex[Index] = 0;
+      } else if (Index >= FPR0Index && Index <= FPR15Index) {
         RegCache.XMMWrites[Index - FPR0Index] = {};
       }
       Mask &= Mask - 1;
@@ -3623,6 +3658,24 @@ private:
     RegCache.LastDefValid |= 1ull << (FPR0Index + XMM);
   }
 
+  // Drops what is known about the value of a vector register.
+  void ForgetVectorValue(uint8_t Index) {
+    const uint32_t SlotBit = 1U << (Index - FPR0Index);
+    RegCache.CanonMaskValid &= ~SlotBit;
+    RegCache.VectorZeroValid &= ~SlotBit;
+    RegCache.VectorAllOnesValid &= ~SlotBit;
+    InvalidateVectorParts(Index);
+  }
+
+  // For a merge that removed the store of the last write, so that the register has the value from before it again. The oldest entry stays
+  // twice, but FindXMMWrite takes the first one.
+  void TakeBackXMMWrite(uint32_t XMM) {
+    auto& Writes = RegCache.XMMWrites[XMM];
+    std::ranges::move(Writes.begin() + 1, Writes.end(), Writes.begin());
+    RegCache.LastDef[FPR0Index + XMM] = Writes[0].Def;
+    ForgetVectorValue(FPR0Index + XMM);
+  }
+
   void InvalidateReg(uint8_t Index) {
     uint64_t Bit = (1ull << (uint64_t)Index);
     RegCache.Cached &= ~Bit;
@@ -3632,14 +3685,9 @@ private:
       AddrCache.InvalidateGPR(Index - GPR0Index);
       RegCache.Upper32Zero &= ~(1U << (Index - GPR0Index));
     } else if (Index >= FPR0Index) {
-      InvalidateVectorParts(Index);
-      const uint32_t Slot = Index - FPR0Index;
-      const uint32_t SlotBit = 1U << Slot;
-      RegCache.CanonMaskValid &= ~SlotBit;
-      RegCache.VectorZeroValid &= ~SlotBit;
-      RegCache.VectorAllOnesValid &= ~SlotBit;
-      if (Slot < std::size(RegCache.XMMWrites)) {
-        RecordXMMWrite(Slot, nullptr);
+      ForgetVectorValue(Index);
+      if (Index <= FPR15Index) {
+        RecordXMMWrite(Index - FPR0Index, nullptr);
       }
     }
   }
@@ -3804,12 +3852,12 @@ private:
     RegCache.Cached |= Bit;
     RegCache.Written |= Bit;
     RegCache.LastDefValid |= Bit;
-    RegCache.PrevDef[Index] = RegCache.LastDef[Index];
-    RegCache.PrevDefIndex[Index] = RegCache.LastDefIndex[Index];
-    RegCache.LastDef[Index] = Value;
-    RegCache.LastDefIndex[Index] = RegCache.Index;
+    const Ref PrevDef = std::exchange(RegCache.LastDef[Index], Value);
     if (Index >= GPR0Index && Index <= GPR15Index) {
       const uint32_t GPR = Index - GPR0Index;
+      RegCache.PrevDef[GPR] = PrevDef;
+      RegCache.PrevDefIndex[GPR] = RegCache.LastDefIndex[GPR];
+      RegCache.LastDefIndex[GPR] = RegCache.Index;
       AddrCache.InvalidateGPR(GPR);
       const bool UpperZero = IsValueUpper32Zero(Value);
       RegCache.Upper32Zero = static_cast<uint16_t>((RegCache.Upper32Zero & ~(1U << GPR)) | (static_cast<uint32_t>(UpperZero) << GPR));

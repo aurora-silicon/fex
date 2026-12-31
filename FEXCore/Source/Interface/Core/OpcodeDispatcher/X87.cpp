@@ -1621,9 +1621,6 @@ void OpDispatchBuilder::SetX87ControlWord(Ref NewFCW) {
         Ref Cursor = GetWriteCursor();
         RewriteBracketHostRoundings(*this, Change1, Change1Mode, Change1KnownRC, Cursor);
         SetWriteCursor(Cursor);
-        if (GetWriteCursor() == Change1) {
-          SetWriteCursorBefore(Change1);
-        }
         Remove(Change1);
         if (!RestoresPrevRM) {
           Ref RoundingMode = NewKnownRC.has_value() ? Ref(_InlineConstant(*NewKnownRC)) : _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
@@ -1840,9 +1837,6 @@ void OpDispatchBuilder::X87FLDCW(OpcodeArgs) {
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
   if (!(Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE))) {
     if (Ref Forwarded = TryForwardLoadedFCW(*this, NewFCW)) {
-      if (GetWriteCursor() == NewFCW) {
-        SetWriteCursorBefore(NewFCW);
-      }
       Remove(NewFCW);
       NewFCW = Forwarded;
     }
