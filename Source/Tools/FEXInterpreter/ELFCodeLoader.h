@@ -522,8 +522,10 @@ public:
       return false;
     }
 
-    FEX::HLE::_SyscallHandler->SetMainStack(Thread, GrowthLimit, StackBegin, StackEnd);
-    FEX::HLE::_SyscallHandler->GrowMainStack(Thread);
+    if (FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetMainStack(Thread, GrowthLimit, StackBegin, StackEnd);
+      FEX::HLE::_SyscallHandler->GrowMainStack(Thread);
+    }
 
     // Load the interpreter ELF first.
     // This allows the top-down allocation of the kernel to put this at the top of the VA space.

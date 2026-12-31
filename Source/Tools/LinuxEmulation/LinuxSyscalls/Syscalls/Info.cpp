@@ -80,7 +80,8 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL(
     prlimit_64, [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, int resource, const struct rlimit* new_limit, struct rlimit* old_limit) -> uint64_t {
       uint64_t Result = ::syscall(SYSCALL_DEF(prlimit_64), pid, resource, new_limit, old_limit);
-      if (Result != -1 && resource == RLIMIT_STACK && new_limit && (pid == 0 || pid == ::getpid() || pid == ::gettid())) {
+      // pid can be any thread of this process. GrowMainStack reads the limit of this process, so another process doesn't matter.
+      if (Result != -1 && resource == RLIMIT_STACK && new_limit) {
         FEX::HLE::_SyscallHandler->GrowMainStack(Frame->Thread);
       }
       SYSCALL_ERRNO();

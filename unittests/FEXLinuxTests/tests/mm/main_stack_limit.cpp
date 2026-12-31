@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <alloca.h>
+#include <atomic>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -54,12 +55,26 @@ __attribute__((noinline)) static void UseStack(size_t Size) {
   }
 }
 
+extern "C" const char Return42[], Return42End[];
+asm(R"(
+.intel_syntax noprefix
+.text
+Return42:
+  mov eax, 42
+  ret
+Return42End:
+)");
+
+static void CopyCode(void* Memory) {
+  const size_t Size = Return42End - Return42;
+  memcpy(Memory, Return42, Size);
+  __builtin___clear_cache(static_cast<char*>(Memory), static_cast<char*>(Memory) + Size);
+}
+
 // Runs code that is this far down on the stack
 __attribute__((noinline)) static bool RunCodeOnStack(size_t Down) {
-  constexpr unsigned char Code[] = {0xb8, 42, 0, 0, 0, 0xc3}; // mov eax, 42; ret
-  auto Memory = static_cast<unsigned char*>(alloca(Down));
-  memcpy(Memory, Code, sizeof(Code));
-  __builtin___clear_cache(reinterpret_cast<char*>(Memory), reinterpret_cast<char*>(Memory) + sizeof(Code));
+  void* Memory = alloca(Down);
+  CopyCode(Memory);
   return reinterpret_cast<int (*)()>(Memory)() == 42;
 }
 
@@ -73,6 +88,7 @@ static bool MakeStackExecutable() {
 }
 
 struct KernelMapping {
+  uintptr_t Begin {};
   size_t Size {};
   std::string Permissions;
 };
@@ -88,16 +104,16 @@ static KernelMapping FindKernelMapping(uintptr_t Address) {
     unsigned long long Begin, End;
     char Permissions[5] {};
     if (sscanf(Line, "%llx-%llx %4s", &Begin, &End, Permissions) == 3 && Begin <= Address && Address < End) {
-      Result = {static_cast<size_t>(End - Begin), Permissions};
+      Result = {static_cast<uintptr_t>(Begin), static_cast<size_t>(End - Begin), Permissions};
     }
   }
   fclose(Maps);
   return Result;
 }
 
-// The size of the kernel's mapping that has this function's stack frame
-static size_t StackMappingSize() {
-  return FindKernelMapping(reinterpret_cast<uintptr_t>(__builtin_frame_address(0))).Size;
+// The kernel's mapping that has this function's stack frame
+static KernelMapping StackMapping() {
+  return FindKernelMapping(reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
 }
 
 // The kernel can't write to memory without PROT_WRITE.
@@ -147,18 +163,31 @@ static int Use(bool (*Set)(rlim_t), rlim_t Limit, size_t Size) {
 }
 
 // Makes the stack executable when 32 MB of it are in use and the page 20 MB down is sealed, so that the kernel refuses to change that page.
-// 0: the stack above the page is executable, and the page is as before. 77: no mseal
-static int MakeExecutableAboveSealedPage() {
+// Without file descriptors FEX can't open /proc/self/maps to ask the kernel for its mappings.
+// 0: the stack above the page is executable, the page and the stack below it are as before. 77: no mseal
+static int MakeExecutableAboveSealedPage(bool FileDescriptors) {
   UseStack(32 * MB);
   const size_t PageSize = sysconf(_SC_PAGESIZE);
   const uintptr_t Page = PageOnStack() - 20 * MB;
   if (syscall(SYS_mseal, Page, PageSize, 0) != 0) {
     return 77;
   }
-  if (!MakeStackExecutable()) {
+  struct rlimit Files {};
+  if (getrlimit(RLIMIT_NOFILE, &Files) != 0) {
+    return 127;
+  }
+  const struct rlimit NoFiles {0, Files.rlim_max};
+  if (!FileDescriptors && setrlimit(RLIMIT_NOFILE, &NoFiles) != 0) {
+    return 127;
+  }
+  const bool Changed = MakeStackExecutable();
+  if (setrlimit(RLIMIT_NOFILE, &Files) != 0) {
+    return 127;
+  }
+  if (!Changed) {
     return 1;
   }
-  if (FindKernelMapping(Page).Permissions != "rw-p") {
+  if (FindKernelMapping(Page).Permissions != "rw-p" || FindKernelMapping(Page - PageSize).Permissions != "rw-p") {
     return 2;
   }
   // 4 MB down is in the first 8 MB, 12 MB down is in what the higher limit has added.
@@ -191,14 +220,18 @@ TEST_CASE("Main stack: use 160 MB", "[.use160]") {
 TEST_CASE("Main stack: raise the limit, then make the stack executable", "[.executable]") {
   REQUIRE(SetLimit(64 * MB));
   UseStack(32 * MB);
-  CHECK(StackMappingSize() >= 32 * MB);
+  CHECK(StackMapping().Size >= 32 * MB);
   REQUIRE(MakeStackExecutable());
-  CHECK(StackMappingSize() >= 32 * MB);
+  CHECK(StackMapping().Size >= 32 * MB);
   CHECK(RunCodeOnStack(20 * MB));
 }
 
 TEST_CASE("Main stack: make the stack executable above a sealed page", "[.sealed]") {
-  _exit(SetLimit(64 * MB) ? MakeExecutableAboveSealedPage() : 127);
+  _exit(SetLimit(64 * MB) ? MakeExecutableAboveSealedPage(true) : 127);
+}
+
+TEST_CASE("Main stack: the same without file descriptors", "[.sealed_no_files]") {
+  _exit(SetLimit(64 * MB) ? MakeExecutableAboveSealedPage(false) : 127);
 }
 
 TEST_CASE("Main stack: limit from before the start") {
@@ -246,6 +279,35 @@ TEST_CASE("Main stack: limit raised by another thread with its own ID") {
             } Value {64 * MB, 64 * MB};
             Set = syscall(SYS_prlimit64, syscall(SYS_gettid), RLIMIT_STACK, &Value, nullptr) == 0;
           }).join();
+          if (!Set) {
+            return 127;
+          }
+          UseStack(32 * MB);
+          return 0;
+        }) == 0);
+}
+
+TEST_CASE("Main stack: limit raised with the ID of another thread") {
+  if (!CanRaise()) {
+    SKIP("The limit for the stack is too high, or it can't be raised");
+  }
+
+  CHECK(InChild([] {
+          std::atomic<pid_t> ID {};
+          std::atomic<bool> Done {};
+          std::thread Other([&] {
+            ID = syscall(SYS_gettid);
+            ID.notify_one();
+            Done.wait(false);
+          });
+          ID.wait(0);
+          struct {
+            uint64_t Current, Max;
+          } Value {64 * MB, 64 * MB};
+          const bool Set = syscall(SYS_prlimit64, ID.load(), RLIMIT_STACK, &Value, nullptr) == 0;
+          Done = true;
+          Done.notify_one();
+          Other.join();
           if (!Set) {
             return 127;
           }
@@ -310,12 +372,12 @@ TEST_CASE("Main stack: PROT_GROWSDOWN stops at another mapping") {
           if (mmap(Memory, PageSize, PROT_READ | PROT_WRITE, Type | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != Memory) {
             return 1;
           }
-          Memory[0] = 0xc3; // ret
+          CopyCode(Memory);
           if (!MakeStackExecutable() || !RunCodeOnStack(Down - 1 * MB)) {
             return 2;
           }
           if (RunPage) {
-            reinterpret_cast<void (*)()>(Memory)();
+            reinterpret_cast<int (*)()>(Memory)();
             return 3;
           }
           // Neither the page nor the stack below it has changed.
@@ -339,14 +401,17 @@ TEST_CASE("Main stack: PROT_GROWSDOWN changes the stack above a sealed page") {
     SKIP("The limit for the stack is too high, or it can't be raised");
   }
 
-  // One mapping of the kernel, and more than one in a forked process
-  const int Started = Start(8 * MB, "[sealed]");
-  const int Forked = InChild([] { return SetLimit(64 * MB) ? MakeExecutableAboveSealedPage() : 127; });
-  if (WIFEXITED(Started) && WEXITSTATUS(Started) == 77) {
-    SKIP("The kernel has no mseal");
+  for (const bool FileDescriptors : {true, false}) {
+    CAPTURE(FileDescriptors);
+    // One mapping of the kernel, and more than one in a forked process
+    const int Started = Start(8 * MB, FileDescriptors ? "[sealed]" : "[sealed_no_files]");
+    const int Forked = InChild([=] { return SetLimit(64 * MB) ? MakeExecutableAboveSealedPage(FileDescriptors) : 127; });
+    if (WIFEXITED(Started) && WEXITSTATUS(Started) == 77) {
+      SKIP("The kernel has no mseal");
+    }
+    CHECK(Started == 0);
+    CHECK(Forked == 0);
   }
-  CHECK(Started == 0);
-  CHECK(Forked == 0);
 }
 
 TEST_CASE("Main stack: other mappings below it stay") {
@@ -367,6 +432,27 @@ TEST_CASE("Main stack: other mappings below it stay") {
           UseStack(24 * MB);
           return IsWritable(Page) ? 2 : 0;
         }) == 0);
+}
+
+TEST_CASE("Main stack: doesn't grow below another mapping at its end") {
+  if (!CanRaise()) {
+    SKIP("The limit for the stack is too high, or it can't be raised");
+  }
+
+  for (const int Type : {MAP_PRIVATE, MAP_SHARED}) {
+    CAPTURE(Type);
+    CHECK(InChild([=] {
+            const size_t PageSize = sysconf(_SC_PAGESIZE);
+            auto Page = reinterpret_cast<char*>(StackMapping().Begin);
+            if (mmap(Page, PageSize, PROT_READ | PROT_WRITE, Type | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != Page) {
+              return 1;
+            }
+            if (!SetLimit(64 * MB)) {
+              return 127;
+            }
+            return IsWritable(Page - PageSize) ? 2 : 0;
+          }) == 0);
+  }
 }
 
 TEST_CASE("Main stack: a page that the program has protected stays") {

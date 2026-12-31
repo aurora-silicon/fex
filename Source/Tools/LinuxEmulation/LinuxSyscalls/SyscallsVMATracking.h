@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <tuple>
 
 #include "FEXCore/Core/CodeCache.h"
@@ -257,5 +258,12 @@ private:
   fextl::vector<MappedResource> PendingResourceDeletions;
 };
 
+// Where the kernel's mapping that has Address begins. Empty if nothing is mapped there, or if the kernel doesn't tell.
+// MapsFD is /proc/self/maps, or -1 if it can't be opened. Without UseProcmapQuery this reads its text, like on Linux before 6.11.
+std::optional<uint64_t> FindHostMappingBegin(int MapsFD, uint64_t Address, bool UseProcmapQuery = true);
+
+// Call after an mprotect with PROT_GROWSDOWN at End. Changes the rest of [Begin, End) from the top down, until the kernel refuses a
+// mapping. Returns where the changed memory begins. Nothing below that has changed.
+uint64_t MprotectFromTop(int MapsFD, uint64_t Begin, uint64_t End, int HostProt, bool UseProcmapQuery = true);
 
 } // namespace FEX::HLE::VMATracking

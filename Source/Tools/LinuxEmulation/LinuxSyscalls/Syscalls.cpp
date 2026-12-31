@@ -571,13 +571,15 @@ void SyscallHandler::GrowMainStack(FEXCore::Core::InternalThreadState* Thread) {
     return;
   }
 
-  uint64_t Begin = MainStackEnd - GetMainStackSize(MainStackEnd - MainStackGrowthLimit);
+  uint64_t Begin {};
   uint64_t Size {};
 
   {
     // GuestMmap, GuestMunmap, GuestMremap and GuestMprotect hold this lock over the call to the kernel and the tracking of it. So no other
     // thread can map something between the check and the mprotect. brk takes MMapMutex before this lock, so don't take MMapMutex here.
     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+    // Read the limit under the lock too. Then the last thread that gets here sees the last change of it.
+    Begin = MainStackEnd - GetMainStackSize(MainStackEnd - MainStackGrowthLimit);
     if (Begin >= MainStackBegin) {
       return;
     }
@@ -590,9 +592,10 @@ void SyscallHandler::GrowMainStack(FEXCore::Core::InternalThreadState* Thread) {
     Begin = std::max(Begin, Free->first);
     Size = MainStackBegin - Begin;
 
-    // The guest can have made its stack executable, or put a guard page at the end of it.
+    // The guest can have made its stack executable, or put a guard page or another mapping at the end of it.
     const auto Stack = VMATracking.FindVMAEntry(MainStackBegin);
-    if (Stack == VMATracking.VMAs.end() || !Stack->second.Prot.Writable) {
+    if (Stack == VMATracking.VMAs.end() || !Stack->second.Prot.Writable || !Stack->second.Flags.GrowsDown || Stack->second.Resource ||
+        Stack->second.Flags.Shared) {
       return;
     }
     const int Prot = PROT_READ | PROT_WRITE | (Stack->second.Prot.Executable ? PROT_EXEC : 0);
@@ -612,7 +615,7 @@ uint64_t SyscallHandler::FindMainStackMappingBegin(uint64_t Address) const {
   }
 
   const auto Stack = VMATracking.FindVMAEntry(Address);
-  if (Stack == VMATracking.VMAs.end() || !Stack->second.Flags.GrowsDown) {
+  if (Stack == VMATracking.VMAs.end() || Stack->second.Resource || !Stack->second.Flags.GrowsDown) {
     return Address;
   }
 

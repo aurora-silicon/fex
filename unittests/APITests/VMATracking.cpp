@@ -5,9 +5,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <fcntl.h>
 #include <mutex>
 #include <random>
+#include <string>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -168,6 +172,114 @@ TEST_CASE("VMATracking::ChangeProtectionFlags keeps MAP_GROWSDOWN and ends the s
   Check(0x11000, false);
   Check(0x13000, true);
   Check(0x15000, false);
+}
+
+namespace {
+struct HostPages {
+  const size_t PageSize = ::sysconf(_SC_PAGESIZE);
+  const size_t Count;
+  const uint64_t Base;
+  const int MapsFD = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+
+  explicit HostPages(size_t Count)
+    : Count {Count}
+    , Base {reinterpret_cast<uint64_t>(::mmap(nullptr, Count * PageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0))} {
+    REQUIRE(Base != reinterpret_cast<uint64_t>(MAP_FAILED));
+    REQUIRE(MapsFD >= 0);
+  }
+
+  ~HostPages() {
+    ::close(MapsFD);
+    ::munmap(reinterpret_cast<void*>(Base), Count * PageSize);
+  }
+
+  uint64_t At(size_t Page) const {
+    return Base + Page * PageSize;
+  }
+
+  bool Protect(size_t First, size_t End, int Prot) const {
+    return ::mprotect(reinterpret_cast<void*>(At(First)), (End - First) * PageSize, Prot) == 0;
+  }
+
+  // One letter for each page: '-' for PROT_NONE, 'r' for read only, 'w' for writable
+  std::string Permissions() const {
+    std::string Result(Count, '?');
+    FILE* Maps = ::fopen("/proc/self/maps", "re");
+    REQUIRE(Maps);
+    char* Line {};
+    size_t Size {};
+    while (::getline(&Line, &Size, Maps) != -1) {
+      unsigned long long Begin, End;
+      char Prot[5] {};
+      if (::sscanf(Line, "%llx-%llx %4s", &Begin, &End, Prot) != 3) {
+        continue;
+      }
+      for (size_t Page = 0; Page < Count; ++Page) {
+        if (Begin <= At(Page) && At(Page) < End) {
+          Result[Page] = Prot[1] == 'w' ? 'w' : Prot[0];
+        }
+      }
+    }
+    ::free(Line);
+    ::fclose(Maps);
+    return Result;
+  }
+};
+} // namespace
+
+TEST_CASE("VMATracking::FindHostMappingBegin with and without PROCMAP_QUERY") {
+  HostPages Pages {12};
+  REQUIRE(Pages.Protect(2, 5, PROT_READ));
+  REQUIRE(Pages.Protect(5, 9, PROT_READ | PROT_WRITE));
+  REQUIRE(::munmap(reinterpret_cast<void*>(Pages.At(9)), Pages.PageSize) == 0);
+
+  // Without the query this only reads the text of /proc/self/maps. With it, Linux before 6.11 does the same.
+  for (const bool UseProcmapQuery : {false, true}) {
+    CAPTURE(UseProcmapQuery);
+    const auto Find = [&](uint64_t Address) {
+      return FEX::HLE::VMATracking::FindHostMappingBegin(Pages.MapsFD, Address, UseProcmapQuery);
+    };
+    // From the top down, so that each answer needs the begin of the file again
+    CHECK_FALSE(Find(Pages.At(9)).has_value());
+    CHECK(Find(Pages.At(9) - 1) == Pages.At(5));
+    CHECK(Find(Pages.At(7)) == Pages.At(5));
+    CHECK(Find(Pages.At(5)) == Pages.At(5));
+    CHECK(Find(Pages.At(5) - 1) == Pages.At(2));
+    CHECK(Find(Pages.At(2)) == Pages.At(2));
+    CHECK_FALSE(FEX::HLE::VMATracking::FindHostMappingBegin(-1, Pages.At(5), UseProcmapQuery).has_value());
+  }
+}
+
+TEST_CASE("VMATracking::MprotectFromTop changes nothing below a mapping that the kernel refuses to change") {
+  struct {
+    const char* Name;
+    bool HasMaps, UseProcmapQuery;
+  } constexpr Sources[] = {{"PROCMAP_QUERY", true, true}, {"text of /proc/self/maps", true, false}, {"no /proc", false, false}};
+
+  for (const auto& Source : Sources) {
+    CAPTURE(Source.Name);
+    HostPages Pages {16};
+    // More than one mapping, and the kernel has already changed the one that has page 14.
+    REQUIRE(Pages.Protect(0, 8, PROT_READ));
+    REQUIRE(Pages.Protect(12, 16, PROT_READ | PROT_WRITE));
+    const auto Change = [&](size_t Begin) {
+      const int MapsFD = Source.HasMaps ? Pages.MapsFD : -1;
+      return FEX::HLE::VMATracking::MprotectFromTop(MapsFD, Pages.At(Begin), Pages.At(14), PROT_READ | PROT_WRITE, Source.UseProcmapQuery);
+    };
+
+    // The range can begin inside a mapping.
+    CHECK(Change(10) == Pages.At(10));
+    CHECK(Pages.Permissions() == "rrrrrrrr--wwwwww");
+
+    // The kernel never makes a shared mapping of a read-only file writable. Unlike mseal this works on every kernel.
+    const int File = ::open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    REQUIRE(File >= 0);
+    void* Refused = reinterpret_cast<void*>(Pages.At(4));
+    REQUIRE(::mmap(Refused, Pages.PageSize, PROT_READ, MAP_SHARED | MAP_FIXED, File, 0) == Refused);
+    ::close(File);
+    CHECK(Change(1) == Pages.At(5));
+    CHECK(Pages.Permissions() == "rrrrrwwwwwwwwwww");
+  }
 }
 
 TEST_CASE("VMATracking::MappedResource interval tree handles dual-mapped JIT VMAs and splits") {
