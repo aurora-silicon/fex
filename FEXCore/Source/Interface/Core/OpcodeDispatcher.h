@@ -2112,6 +2112,9 @@ private:
   Ref Vector_CVT_Int_To_FloatImpl(OpcodeArgs, IR::OpSize SrcElementSize, bool Widen);
 
   void XSaveOpImpl(OpcodeArgs);
+  // Calls fn in a block of its own, which only runs if one of the FieldSize bits from BitIndex on is set in the XSAVE/XRSTOR mask in EAX.
+  template<typename F>
+  void IfXStateRequested(uint32_t BitIndex, F&& fn, uint32_t FieldSize = 1);
   void SaveX87State(OpcodeArgs, Ref MemBase);
   void SaveSSEState(Ref MemBase);
   void SaveMXCSRState(Ref MemBase);
