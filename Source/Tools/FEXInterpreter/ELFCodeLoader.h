@@ -52,6 +52,8 @@ class ELFCodeLoader final : public FEX::CodeLoader {
   uintptr_t Entrypoint {};
   uintptr_t BrkStart {};
   uintptr_t StackPointer {};
+  uintptr_t StackReservation {};
+  uint64_t MappedStackSize {};
 
   // This calculates the map size for ET_DYN type ELF files.
   // Can't be used for ET_EXEC ELF files because they can have large virtual mapping holes.
@@ -373,7 +375,7 @@ public:
   }
 
   uint64_t StackSize() const override {
-    return STACK_SIZE;
+    return MappedStackSize;
   }
   uint64_t GetStackPointer() const override {
     return StackPointer;
@@ -504,7 +506,9 @@ public:
       return false;
     }
 
-    // Allocate with permissions the 8MB of regular stack size.
+    // Allocate with permissions what the limit for the stack allows. If the program raises it, SyscallHandler::GrowMainStack adds the rest.
+    StackReservation = reinterpret_cast<uintptr_t>(StackPointerBase);
+    MappedStackSize = FEX::HLE::SyscallHandler::GetMainStackSize(FULL_STACK_SIZE);
     StackPointer = reinterpret_cast<uintptr_t>(Handler->GuestMmap(
       Thread, reinterpret_cast<void*>(reinterpret_cast<uint64_t>(StackPointerBase) + FULL_STACK_SIZE - StackSize()), StackSize(),
       PROT_READ | PROT_WRITE | (ExecutableStack ? PROT_EXEC : 0), MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_GROWSDOWN, -1, 0));
@@ -988,6 +992,11 @@ public:
     return ::ELFLoader::ELFContainer::BRKInfo {BrkStart, BRK_SIZE};
   }
 
+  // The start of the FULL_STACK_SIZE bytes that are reserved for the stack
+  uintptr_t GetStackReservation() const {
+    return StackReservation;
+  }
+
   bool ELFWasLoaded() {
     return ElfValid;
   }
@@ -1014,7 +1023,6 @@ public:
   }
 
   constexpr static uint64_t BRK_SIZE = 8 * 1024 * 1024;
-  constexpr static uint64_t STACK_SIZE = 8 * 1024 * 1024;
   constexpr static uint64_t FULL_STACK_SIZE = 128 * 1024 * 1024;
 
   fextl::vector<fextl::string> EnvironmentVariables;

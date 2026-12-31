@@ -57,6 +57,7 @@ $end_info$
 #include <system_error>
 #include <syscall.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/utsname.h>
 #include <thread>
 #include <unistd.h>
@@ -540,6 +541,59 @@ void SyscallHandler::DefaultProgramBreak(uint64_t Base, uint64_t Size) {
   [[maybe_unused]] auto ok = GuestMunmap(nullptr, reinterpret_cast<void*>(DataSpace), Size);
   LOGMAN_THROW_A_FMT(ok != -1, "Munmap failed");
   DataSpaceMappedSize = 0;
+}
+
+uint64_t SyscallHandler::GetMainStackSize(uint64_t MaxSize) {
+  // Programs got this much before FEX looked at the limit, so lower limits don't count.
+  constexpr uint64_t MinSize = 8 * 1024 * 1024;
+
+  struct rlimit Limit {};
+  if (::getrlimit(RLIMIT_STACK, &Limit) != 0) {
+    return MinSize;
+  }
+  const uint64_t Size = FEXCore::AlignDown(Limit.rlim_cur, FEXCore::Allocator::GetHostPageSize());
+  return std::min(std::max(Size, MinSize), MaxSize);
+}
+
+void SyscallHandler::SetMainStack(uint64_t Reservation, uint64_t ReservedSize, uint64_t Size) {
+  MainStackReservation = Reservation;
+  MainStackEnd = Reservation + ReservedSize;
+  MainStackBegin = MainStackEnd - Size;
+}
+
+void SyscallHandler::GrowMainStack(FEXCore::Core::InternalThreadState* Thread) {
+  uint64_t Begin = MainStackEnd - GetMainStackSize(MainStackEnd - MainStackReservation);
+  uint64_t Size {};
+
+  {
+    auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
+    if (Begin >= MainStackBegin) {
+      return;
+    }
+
+    // Only what is left of the reservation can be used. The guest can have mapped something else there. Such a mapping has another offset.
+    const auto Free = VMATracking.FindVMAEntry(MainStackBegin - 1);
+    if (Free == VMATracking.VMAs.end() || Free->second.Resource || Free->second.Prot.All ||
+        Free->second.Offset != Free->first - MainStackReservation) {
+      return;
+    }
+    Begin = std::max(Begin, Free->first);
+    Size = MainStackBegin - Begin;
+
+    // The guest can have made its stack executable, or put a guard page at the end of it.
+    const auto Stack = VMATracking.FindVMAEntry(MainStackBegin);
+    if (Stack == VMATracking.VMAs.end() || !Stack->second.Prot.Writable) {
+      return;
+    }
+    const int Prot = PROT_READ | PROT_WRITE | (Stack->second.Prot.Executable ? PROT_EXEC : 0);
+    if (::mprotect(reinterpret_cast<void*>(Begin), Size, HostProtection(Prot)) != 0) {
+      return;
+    }
+    TrackMprotect(Thread, reinterpret_cast<void*>(Begin), Size, Prot);
+    MainStackBegin = Begin;
+  }
+
+  InvalidateCodeRangeIfNecessary(Thread, Begin, Size, false);
 }
 
 SyscallHandler::SyscallHandler(FEXCore::Context::Context* _CTX, FEX::HLE::SignalDelegator* _SignalDelegation, FEX::HLE::ThunkHandler* ThunkHandler)

@@ -77,6 +77,15 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
     return 0;
   });
 
+  REGISTER_SYSCALL_IMPL(
+    prlimit_64, [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, int resource, const struct rlimit* new_limit, struct rlimit* old_limit) -> uint64_t {
+      uint64_t Result = ::syscall(SYSCALL_DEF(prlimit_64), pid, resource, new_limit, old_limit);
+      if (Result != -1 && resource == RLIMIT_STACK && new_limit) {
+        FEX::HLE::_SyscallHandler->GrowMainStack(Frame->Thread);
+      }
+      SYSCALL_ERRNO();
+    });
+
   REGISTER_SYSCALL_IMPL(personality, [](FEXCore::Core::CpuStateFrame* Frame, uint32_t persona) -> uint64_t {
     auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 

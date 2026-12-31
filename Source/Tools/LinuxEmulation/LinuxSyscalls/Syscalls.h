@@ -139,6 +139,12 @@ public:
   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) final override;
 
   void DefaultProgramBreak(uint64_t Base, uint64_t Size);
+
+  // How much of the main thread's stack is usable with the current RLIMIT_STACK, if there is room for MaxSize
+  static uint64_t GetMainStackSize(uint64_t MaxSize);
+  void SetMainStack(uint64_t Reservation, uint64_t ReservedSize, uint64_t Size);
+  // Makes more of the main thread's stack usable if RLIMIT_STACK is higher than before. Call after every change of the limit.
+  void GrowMainStack(FEXCore::Core::InternalThreadState* Thread);
   void DeserializeSeccompFD(FEX::HLE::ThreadStateObject* Thread, int FD) {
     if (FD == -1) {
       return;
@@ -466,6 +472,12 @@ private:
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
   void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size);
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
+
+  // The main thread's stack. Everything from the reservation to the begin is PROT_NONE, unless the guest has mapped something there.
+  // The begin is guarded by VMATracking.Mutex.
+  uint64_t MainStackReservation {};
+  uint64_t MainStackBegin {};
+  uint64_t MainStackEnd {};
 
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};

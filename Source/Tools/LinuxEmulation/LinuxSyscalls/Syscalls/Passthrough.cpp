@@ -485,7 +485,6 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(epoll_create1, 1);
   REGISTER_PASSTHROUGH_COMMON(inotify_init1, 1);
   REGISTER_PASSTHROUGH_COMMON(fanotify_init, 2);
-  REGISTER_PASSTHROUGH_COMMON(prlimit_64, 4);
   REGISTER_PASSTHROUGH_COMMON(name_to_handle_at, 5);
   REGISTER_PASSTHROUGH_COMMON(open_by_handle_at, 3);
   REGISTER_PASSTHROUGH_COMMON(syncfs, 1);
@@ -635,7 +634,6 @@ namespace x64 {
     REGISTER_PASSTHROUGH_X64(mlockall, 1);
     REGISTER_PASSTHROUGH_X64(munlockall, 0);
     REGISTER_PASSTHROUGH_X64(adjtimex, 1);
-    REGISTER_PASSTHROUGH_X64(setrlimit, 2);
     REGISTER_PASSTHROUGH_X64(settimeofday, 2);
     REGISTER_PASSTHROUGH_X64(readahead, 3);
     REGISTER_PASSTHROUGH_X64(futex, 6);
