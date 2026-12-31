@@ -368,7 +368,6 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(flock, 2);
   REGISTER_PASSTHROUGH_COMMON(fsync, 1);
   REGISTER_PASSTHROUGH_COMMON(fdatasync, 1);
-  REGISTER_PASSTHROUGH_COMMON(truncate, 2);
   REGISTER_PASSTHROUGH_COMMON(getcwd, 2);
   REGISTER_PASSTHROUGH_COMMON(chdir, 1);
   REGISTER_PASSTHROUGH_COMMON(fchdir, 1);
@@ -570,6 +569,7 @@ namespace x64 {
 #endif
       REGISTER_PASSTHROUGH_X64(io_uring_enter, 6);
     }
+    REGISTER_PASSTHROUGH_X64(truncate, 2);
     REGISTER_PASSTHROUGH_X64(ftruncate, 2);
     FEX::HLE::x64::RegisterSyscall(
       Handler, x64::SYSCALL_x64_ioctl, "ioctl",
