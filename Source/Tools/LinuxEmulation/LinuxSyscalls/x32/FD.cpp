@@ -960,6 +960,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       SYSCALL_ERRNO();
     });
 
+  REGISTER_SYSCALL_IMPL_X32(truncate, [](FEXCore::Core::CpuStateFrame* Frame, const char* path, compat_off_t length) -> uint64_t {
+    uint64_t Result = ::syscall(SYSCALL_DEF(truncate), path, static_cast<int64_t>(static_cast<int32_t>(length)));
+    SYSCALL_ERRNO();
+  });
+
   REGISTER_SYSCALL_IMPL_X32(ftruncate, [](FEXCore::Core::CpuStateFrame* Frame, int fd, compat_off_t length) -> uint64_t {
     uint64_t Result = ::syscall(SYSCALL_DEF(ftruncate), fd, static_cast<int64_t>(static_cast<int32_t>(length)));
     SYSCALL_ERRNO();
