@@ -1232,7 +1232,7 @@ struct FEX_PACKED FEX_ANNOTATE("alias-x86_32-epoll_event") FEX_ANNOTATE("fex-mat
   }
 
   epoll_event32(const struct epoll_event& event)
-    : data {auto_compat_ptr<void> {static_cast<uint32_t>(event.data.u64)}} {
+    : data {.u64 = event.data.u64} {
     events = event.events;
   }
 };
