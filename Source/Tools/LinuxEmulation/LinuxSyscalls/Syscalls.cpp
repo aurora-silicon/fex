@@ -45,6 +45,7 @@ $end_info$
 #include <algorithm>
 #include <charconv>
 #include <functional>
+#include <limits.h>
 #include <linux/audit.h>
 #include <linux/seccomp.h>
 #include <memory>
@@ -152,15 +153,9 @@ template uint64_t GetDentsEmulation<false>(int, FEX::HLE::x64::linux_dirent*, ui
 
 template uint64_t GetDentsEmulation<true>(int, FEX::HLE::x32::linux_dirent_32*, uint32_t);
 
-static fextl::string GetShebangInterpFile(const FHU::FileHeader& Header) {
-  const auto Script = FHU::ParseShebang(Header);
-  if (!Script) {
-    return {};
-  }
-
-  fextl::string Interpreter(Script->Interpreter);
-  // An absolute interpreter is looked up in the rootfs first, then on the host, as the loader does
-  // (FEXInterpreter's InterpreterHandler) and as guest path lookups do. A relative one is used as is.
+// Finds the interpreter of a script or of an ELF file. An absolute one is looked up in the rootfs first, then on the host, as the loader
+// does (FEXInterpreter's InterpreterHandler and ELFCodeLoader) and as guest path lookups do. A relative one is used as is.
+static fextl::string FindInterpreter(fextl::string Interpreter) {
   if (Interpreter[0] == '/') {
     auto RootFSInterpreter = FEX::HLE::_SyscallHandler->FM.GetEmulatedPath(Interpreter.c_str(), true);
     if (!RootFSInterpreter.empty() && FHU::Filesystem::Exists(RootFSInterpreter)) {
@@ -169,6 +164,15 @@ static fextl::string GetShebangInterpFile(const FHU::FileHeader& Header) {
   }
 
   return Interpreter;
+}
+
+static fextl::string GetShebangInterpFile(const FHU::FileHeader& Header) {
+  const auto Script = FHU::ParseShebang(Header);
+  if (!Script) {
+    return {};
+  }
+
+  return FindInterpreter(fextl::string(Script->Interpreter));
 }
 
 static fextl::string GetShebangInterpFD(int FD) {
@@ -229,6 +233,77 @@ static uint64_t FollowInterpreters(fextl::string* Interpreter) {
     }
     *Interpreter = std::move(Next);
   }
+}
+
+struct OpenedFile {
+  explicit OpenedFile(int FD)
+    : FD {FD} { }
+  OpenedFile(const OpenedFile&) = delete;
+  ~OpenedFile() {
+    if (FD != -1) {
+      close(FD);
+    }
+  }
+  const int FD;
+};
+
+// Reads the program headers of an ELF file, with the limits of the kernel. Empty if it can't be loaded.
+template<typename ProgramHeader, typename Header>
+static fextl::vector<ProgramHeader> ReadProgramHeaders(int FD, const Header& ELF) {
+  constexpr size_t MaxSize = 65536;
+  if (ELF.e_phentsize != sizeof(ProgramHeader) || ELF.e_phnum > MaxSize / sizeof(ProgramHeader)) {
+    return {};
+  }
+  fextl::vector<ProgramHeader> Headers(ELF.e_phnum);
+  if (!ELFParser::PreadExact(FD, Headers.data(), Headers.size() * sizeof(ProgramHeader), ELF.e_phoff)) {
+    return {};
+  }
+  return Headers;
+}
+
+// Checks what the kernel does with an x86 program and its ELF interpreter before it replaces the process. FEX would only find these errors
+// after that, when the caller is gone. Only uses pread, as the descriptor can be the guest's. Returns zero or an error.
+template<typename Header, typename ProgramHeader>
+static uint64_t CheckProgram(int FD, ELFLoader::ELFContainer::ELFType Type) {
+  Header ELF {};
+  if (!ELFParser::PreadExact(FD, &ELF, sizeof(ELF), 0) || (ELF.e_type != ET_EXEC && ELF.e_type != ET_DYN)) {
+    return -ENOEXEC;
+  }
+  const auto Headers = ReadProgramHeaders<ProgramHeader>(FD, ELF);
+  if (Headers.empty()) {
+    return -ENOEXEC;
+  }
+
+  const auto Interp = std::ranges::find(Headers, PT_INTERP, &ProgramHeader::p_type);
+  if (Interp == Headers.end()) {
+    return 0;
+  }
+  if (Interp->p_filesz < 2 || Interp->p_filesz > PATH_MAX) {
+    return -ENOEXEC;
+  }
+  fextl::string Name(Interp->p_filesz, '\0');
+  if (!ELFParser::PreadExact(FD, Name.data(), Name.size(), Interp->p_offset)) {
+    return -EIO;
+  }
+  if (Name.back() != '\0') {
+    return -ENOEXEC;
+  }
+
+  const auto Interpreter = FindInterpreter(Name.c_str());
+  if (const uint64_t Error = CheckExecutable(AT_FDCWD, Interpreter.c_str(), 0)) {
+    return Error;
+  }
+  const OpenedFile File {open(Interpreter.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (File.FD == -1) {
+    return -errno;
+  }
+  if (!ELFParser::PreadExact(File.FD, &ELF, sizeof(ELF), 0)) {
+    return -EIO;
+  }
+  if (ELFLoader::ELFContainer::GetELFType(File.FD) != Type || ReadProgramHeaders<ProgramHeader>(File.FD, ELF).empty()) {
+    return -ELIBBAD;
+  }
+  return 0;
 }
 
 #ifndef AT_EXECVE_CHECK
@@ -306,14 +381,6 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   }
 
   // A file relative to a descriptor is opened once, for all that follows.
-  struct OpenedFile {
-    ~OpenedFile() {
-      if (FD != -1) {
-        close(FD);
-      }
-    }
-    const int FD;
-  };
   const OpenedFile RelativeFile {IsRelativeToFD ? openat(Args.dirfd, pathname, O_RDONLY | O_CLOEXEC) : -1};
   if (IsRelativeToFD && RelativeFile.FD == -1) {
     return -errno;
@@ -351,6 +418,19 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   // Just execve it and let the kernel handle the process, without FEX. The kernel doesn't look for the interpreter of a script in the
   // RootFS.
   const bool RunsWithoutFEX = Type == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
+
+  if (!RunsWithoutFEX) {
+    const bool OpensProgram = IsShebang || !UsesFD;
+    const OpenedFile Program {OpensProgram ? open((IsShebang ? ShebangInterpreter : Filename).c_str(), O_RDONLY | O_CLOEXEC) : -1};
+    if (OpensProgram && Program.FD == -1) {
+      return -errno;
+    }
+    const int FD = OpensProgram ? Program.FD : FileFD;
+    if (const uint64_t Error = Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_32 ? CheckProgram<Elf32_Ehdr, Elf32_Phdr>(FD, Type) :
+                                                                                       CheckProgram<Elf64_Ehdr, Elf64_Phdr>(FD, Type)) {
+      return Error;
+    }
+  }
 
   fextl::vector<const char*> EnvpArgs {};
   char* const* EnvpPtr = envp;
