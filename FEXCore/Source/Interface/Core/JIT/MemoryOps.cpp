@@ -1372,10 +1372,9 @@ DEF_OP(LoadMemTSO) {
     }
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
     }
-    if (CTX->IsVectorAtomicTSOEnabled()) {
-      // Half-barrier.
-      dmb(ARMEmitter::BarrierScope::ISHLD);
-    }
+    // OP_LOADMEMTSO is only emitted when FPR TSO is required (either VectorTSOEnabled
+    // or an explicit ForceEnabled volatile access). Always emit the acquire half-barrier.
+    dmb(ARMEmitter::BarrierScope::ISHLD);
   }
 }
 
@@ -3419,10 +3418,9 @@ DEF_OP(StoreMemTSO) {
       }
     }
   } else {
-    if (CTX->IsVectorAtomicTSOEnabled()) {
-      // Half-Barrier.
-      dmb(ARMEmitter::BarrierScope::ISH);
-    }
+    // OP_STOREMEMTSO is only emitted when FPR TSO is required (either VectorTSOEnabled
+    // or an explicit ForceEnabled volatile access). Always emit the release half-barrier.
+    dmb(ARMEmitter::BarrierScope::ISH);
     const auto Src = GetVReg(Op->Value);
     const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
     switch (OpSize) {
