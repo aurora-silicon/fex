@@ -530,6 +530,25 @@ fextl::string FileManager::GetEmulatedPath(const char* pathname, bool FollowSyml
   return Path;
 }
 
+// Drops the components at the start of an absolute path that stay at the root: `//usr`, `/./usr` and `/../usr` are all `/usr`.
+// The RootFS is looked up without the first slash, so the rest must not start with another one or with `..`.
+static const char* SkipRootComponents(const char* Path) {
+  while (true) {
+    while (Path[1] == '/') {
+      ++Path;
+    }
+    const size_t Dots = strspn(&Path[1], ".");
+    const char* Next = &Path[1 + Dots];
+    if ((Dots != 1 && Dots != 2) || (*Next != '/' && *Next != '\0')) {
+      return Path;
+    }
+    if (*Next == '\0') {
+      return "/";
+    }
+    Path = Next;
+  }
+}
+
 FileManager::EmulatedFDPathResult
 FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymlink, FDPathTmpData& TmpFilename) const {
   constexpr auto NoEntry = EmulatedFDPathResult {-1, nullptr};
@@ -542,6 +561,7 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
   if (pathname[0] == '/') {
     // If the path is absolute then dirfd is ignored.
     dirfd = AT_FDCWD;
+    pathname = SkipRootComponents(pathname);
   }
 
   if (pathname[0] != '/' || // If relative
@@ -608,7 +628,12 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
           // 3) Switch to the next temporary index. (We don't want to overwrite the current one on the next loop iteration).
           // 4) Run the loop again.
           CurrentTmp[SymlinkSize] = 0;
-          SubPath = CurrentTmp;
+          const char* Target = SkipRootComponents(CurrentTmp);
+          if (Target[1] == 0) {
+            // Another name of the root
+            break;
+          }
+          SubPath = Target;
           CurrentIndex ^= 1;
         } else {
           // If the path wasn't a symlink or wasn't absolute.
