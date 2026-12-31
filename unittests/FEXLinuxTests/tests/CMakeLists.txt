@@ -78,6 +78,8 @@ target_link_libraries(timer-sigev-thread.${BITNESS} PRIVATE rt pthread)
 
 target_link_libraries(sigtest_async_mask.${BITNESS} PRIVATE pthread)
 
+target_link_libraries(signal_stays_pending.${BITNESS} PRIVATE pthread)
+
 target_link_libraries(sent_sigsegv.${BITNESS} PRIVATE pthread)
 target_link_libraries(syscall_mask.${BITNESS} PRIVATE pthread)
 

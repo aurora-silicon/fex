@@ -1005,9 +1005,16 @@ uint64_t SignalDelegator::MaskToHostSigMask(uint64_t GuestMask) const {
 }
 
 uint64_t SignalDelegator::GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const {
+  // The next handler can block any other signal, which then has to be pending in the kernel: sigtimedwait, signalfd, ppoll, other threads
+  // and execve only look there. So let no more signals arrive until it starts. A thunk can go on for long, or wait for one of them.
+  if (HasDeliverableDeferredSignal(ThreadObject) &&
+      (ThreadObject->Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) == 0) {
+    return ~0ULL;
+  }
+
   uint64_t Mask {};
   for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
-    // Each queued frame contributes only its own signal bit so it cannot re-deliver while queued;
+    // A frame that the guest's mask blocks contributes only its own signal bit so it cannot re-deliver while queued;
     // the handler's sa_mask is applied when that handler is actually dispatched.
     Mask |= (1ULL << (ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal - 1));
   }
@@ -1288,6 +1295,10 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     bool AllowedBySyscall = SignalIsMasked && !BetweenChecks && !HostHandlers[Signal].Required.load(std::memory_order_relaxed);
     const bool SignalIsDeliverable = !SignalIsMasked || AllowedBySyscall;
 
+    // Peek into sigset_t implementation details, extracting the __val member for glibc and __bits for musl
+    auto& [sigmask_val] = _context->uc_sigmask;
+    static_assert(sizeof(sigmask_val[0]) == sizeof(uint64_t), "Unknown sigset_t layout");
+
     // If the signal is asynchronous (as determined by si_code) and either currently blocked by the
     // guest signal mask (e.g. a Required host signal like SIGSEGV/SIGILL/SIGBUS raised while masked
     // by sigprocmask or an active handler's sa_mask) or FEX must defer it to a safe boundary, queue
@@ -1305,6 +1316,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
             Deferred.SyscallMask = SyscallMask;
           }
           if (SignalIsDeliverable) {
+            sigmask_val[0] |= MaskToHostSigMask(GetDeferredSignalsMask(ThreadObject));
             mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
           }
           return;
@@ -1330,10 +1342,6 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       return;
     }
 
-    // Peek into sigset_t implementation details, extracting the __val member for glibc and __bits for musl
-    auto& [sigmask_val] = _context->uc_sigmask;
-    static_assert(sizeof(sigmask_val[0]) == sizeof(uint64_t), "Unknown sigset_t layout");
-
     ThreadObject->SignalInfo.DeferredSignalFrames[ThreadObject->SignalInfo.DeferredSignalFrameCount++] = ThreadStateObject::DeferredSignalState {
       .Info = SigInfo,
       .Signal = Signal,
@@ -1341,9 +1349,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       .SyscallMask = SyscallMask,
     };
 
-    // Mask only this queued signal on the host (if not Required) so it cannot re-deliver while
-    // queued, while preserving already-blocked signals; the handler's sa_mask applies on dispatch.
-    sigmask_val[0] |= MaskToHostSigMask(1ULL << (Signal - 1));
+    // Mask on the host what must not arrive while this is queued (if not Required), while preserving
+    // already-blocked signals; the handler's sa_mask applies on dispatch.
+    sigmask_val[0] |= MaskToHostSigMask(GetDeferredSignalsMask(ThreadObject));
 
     // Only arm InterruptFaultPage when this signal is currently deliverable. Signals queued
     // because CurrentSignalMask blocks them will arm InterruptFaultPage once unmasked by
