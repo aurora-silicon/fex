@@ -5306,8 +5306,12 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       }
 
       // Track per-block LazyAFP summary (only ~1% of ops carry an effect).
-      if (Traits & (TRAIT_LAZY_AFP_MASK << TRAIT_LAZY_AFP_SHIFT)) [[unlikely]] {
-        const uint8_t AFPEff = static_cast<uint8_t>((Traits >> TRAIT_LAZY_AFP_SHIFT) & TRAIT_LAZY_AFP_MASK);
+      uint8_t AFPEff = static_cast<uint8_t>((Traits >> TRAIT_LAZY_AFP_SHIFT) & TRAIT_LAZY_AFP_MASK);
+      // Scalar-in-vector (OpSize == ElementSize) and SVE256 Vector_FToZS retain EnsureAFPActive().
+      if (IROp->Op == IR::OP_VECTOR_FTOZS && (IROp->Size == IROp->ElementSize || IROp->Size == OpSize::i256Bit)) [[unlikely]] {
+        AFPEff = FEXCore::ToUnderlying(CPU::LazyAFPAnalysis::Effect::Needs);
+      }
+      if (AFPEff != 0) [[unlikely]] {
         if ((BlockAFP & 3U) == 0) {
           BlockAFP |= AFPEff;
         }
