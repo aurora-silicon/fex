@@ -1290,8 +1290,9 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, 
     return;
   }
 
-  // MEM_RESET(_UNDO) ignores the passed permissions
-  const bool ProtIgnored = (Type & (MEM_RESET | MEM_RESET_UNDO)) != 0;
+  // MEM_RESET(_UNDO) ignores the passed permissions.
+  // MEM_RESERVE without MEM_COMMIT does not make the memory executable or usable yet.
+  const bool ProtIgnored = (Type & (MEM_RESET | MEM_RESET_UNDO)) != 0 || (Type & (MEM_COMMIT | MEM_RESERVE)) == MEM_RESERVE;
   auto* FrontendData = GetCurrentFrontendThreadData();
   if (!After) {
     if (FrontendData) {
