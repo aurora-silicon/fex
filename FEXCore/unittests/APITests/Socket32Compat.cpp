@@ -3,13 +3,16 @@
 
 #include <FEXCore/Utils/Socket32Compat.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 using namespace FEXCore::Utils::Socket32;
 
@@ -439,4 +442,93 @@ TEST_CASE("Socket32Compat: fault on RO guest control buffer closes all received 
   ::close(p2[1]);
   ::close(sv[0]);
   ::close(sv[1]);
+}
+
+TEST_CASE("Socket32Compat: timestamps get 32-bit words") {
+  // The payload has one long for each word, with an upper half that the guest must not see.
+  constexpr int64_t Upper = 0x7654'3210LL << 32;
+  const auto Append = [](fextl::vector<uint8_t>& Buffer, int Level, int Type, size_t Words, size_t DataLen) {
+    const size_t Offset = Buffer.size();
+    Buffer.resize(Offset + CMSG_SPACE(Words * sizeof(int64_t)));
+    struct cmsghdr Hdr {};
+    Hdr.cmsg_len = CMSG_LEN(DataLen);
+    Hdr.cmsg_level = Level;
+    Hdr.cmsg_type = Type;
+    std::memcpy(Buffer.data() + Offset, &Hdr, sizeof(Hdr));
+    for (size_t i = 0; i < Words; ++i) {
+      const int64_t Value = Upper | static_cast<int64_t>(i + 1);
+      std::memcpy(Buffer.data() + Offset + CMSG_LEN(0) + i * sizeof(Value), &Value, sizeof(Value));
+    }
+  };
+  const auto Convert = [](fextl::vector<uint8_t>& HostBuf, size_t HostLen, uint8_t* Guest, size_t GuestCap, int32_t& Flags) {
+    struct msghdr Host {};
+    Host.msg_control = HostBuf.data();
+    Host.msg_controllen = HostLen;
+    return ConvertHostCmsgsToGuest(Host, Guest, GuestCap, Flags);
+  };
+
+  struct Kind {
+    int Type;
+    size_t Words;
+  };
+  for (const auto [Type, Words] : {Kind {29, 2}, Kind {35, 2}, Kind {37, 6}}) {
+    CAPTURE(Type);
+    fextl::vector<uint8_t> HostBuf;
+    Append(HostBuf, SOL_SOCKET, Type, Words, Words * sizeof(int64_t));
+    const size_t FullLen = sizeof(CmsgHdr32) + Words * sizeof(int32_t);
+    REQUIRE(ComputeHostRecvControlSize(FullLen) >= HostBuf.size());
+
+    for (size_t Cap = sizeof(CmsgHdr32); Cap <= FullLen + 8; ++Cap) {
+      CAPTURE(Cap);
+      std::array<uint8_t, 64> Guest;
+      Guest.fill(0xAA);
+      int32_t Flags = 0;
+      const size_t Used = Convert(HostBuf, HostBuf.size(), Guest.data(), Cap, Flags);
+      REQUIRE(Used == std::min(Cap, FullLen));
+      REQUIRE(((Flags & MSG_CTRUNC) != 0) == (Cap < FullLen));
+      CmsgHdr32 Hdr {};
+      std::memcpy(&Hdr, Guest.data(), sizeof(Hdr));
+      REQUIRE(Hdr.cmsg_len == Used);
+      REQUIRE(Hdr.cmsg_type == Type);
+      for (size_t i = 0; i < (Used - sizeof(Hdr)) / sizeof(int32_t); ++i) {
+        int32_t Value {};
+        std::memcpy(&Value, Guest.data() + sizeof(Hdr) + i * sizeof(Value), sizeof(Value));
+        REQUIRE(Value == static_cast<int32_t>(i + 1));
+      }
+      REQUIRE(Guest[Used] == 0xAA);
+    }
+  }
+
+  SECTION("A long that the host has cut keeps its lower half") {
+    fextl::vector<uint8_t> HostBuf;
+    Append(HostBuf, SOL_SOCKET, 29, 2, 12);
+    std::array<uint8_t, 64> Guest {};
+    int32_t Flags = MSG_CTRUNC;
+    REQUIRE(Convert(HostBuf, CMSG_LEN(12), Guest.data(), Guest.size(), Flags) == 20);
+    int32_t Value {};
+    std::memcpy(&Value, Guest.data() + 16, sizeof(Value));
+    REQUIRE(Value == 2);
+  }
+
+  SECTION("Both kinds in one message fit into the host buffer for the guest's size") {
+    fextl::vector<uint8_t> HostBuf;
+    Append(HostBuf, SOL_SOCKET, 29, 2, 16);
+    Append(HostBuf, SOL_SOCKET, 37, 6, 48);
+    REQUIRE(ComputeHostRecvControlSize(20 + 36) >= HostBuf.size());
+    std::array<uint8_t, 56> Guest {};
+    int32_t Flags = 0;
+    REQUIRE(Convert(HostBuf, HostBuf.size(), Guest.data(), Guest.size(), Flags) == 56);
+    REQUIRE((Flags & MSG_CTRUNC) == 0);
+  }
+
+  SECTION("The same number of another level, and 64-bit timestamps, stay as they are") {
+    for (const auto [Level, Type] : {std::pair<int, int> {IPPROTO_IP, 29}, {SOL_SOCKET, 63}, {SOL_SOCKET, 64}}) {
+      fextl::vector<uint8_t> HostBuf;
+      Append(HostBuf, Level, Type, 2, 16);
+      std::array<uint8_t, 64> Guest {};
+      int32_t Flags = 0;
+      REQUIRE(Convert(HostBuf, HostBuf.size(), Guest.data(), Guest.size(), Flags) == 28);
+      REQUIRE(std::memcmp(Guest.data() + sizeof(CmsgHdr32), HostBuf.data() + CMSG_LEN(0), 16) == 0);
+    }
+  }
 }
