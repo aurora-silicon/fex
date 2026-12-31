@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/IR/PassManager.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/IR/RegisterAllocationData.h"
+#include "Interface/IR/VectorShuffleHelper.h"
 
 #include <CodeEmitter/Emitter.h>
 
@@ -3407,6 +3408,38 @@ namespace {
           FoldToExisting(Replacement);
           CodeIt = NextIt;
           continue;
+        }
+      }
+
+      // 7b1. Same-source 128-bit VTBL2(X, X, SHUFPS[imm]) -> single-source 4-byte shuffle / VTBL1.
+      // Register forwarding can reveal identical VTBL2 sources (e.g. movaps xmmB, xmmA; shufps xmmB, xmmA, imm).
+      if (Op == OP_VTBL2 && IROp->Size == OpSize::i128Bit && CodeNode->GetUses() != 0) {
+        const auto* Tbl = IROp->C<IROp_VTBL2>();
+        if (!Tbl->VectorTable1.IsInvalid() && !Tbl->VectorTable1.IsImmediate() && Tbl->VectorTable1 == Tbl->VectorTable2 &&
+            !Tbl->VectorIndices.IsInvalid() && !Tbl->VectorIndices.IsImmediate()) {
+          Ref IdxNode = CurrentIR.GetNode(Tbl->VectorIndices);
+          const auto* IdxH = CurrentIR.GetOp<IROp_Header>(IdxNode);
+          if (IdxH->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+            const auto* NV = IdxH->C<IROp_LoadNamedVectorIndexedConstant>();
+            if (NV->Constant == IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_SHUFPS && (NV->Index & 15U) == 0 && (NV->Index / 16U) < 256U) {
+              const uint8_t Imm = static_cast<uint8_t>(NV->Index / 16U);
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref TableNode = CurrentIR.GetNode(Tbl->VectorTable1);
+              Ref Replacement = EmitSingle128Bit4ByteVectorShuffle(IREmit, TableNode, Imm, [&](uint32_t PshufdIdx) -> Ref {
+                return IREmit->_LoadNamedVectorIndexedConstant(OpSize::i128Bit, IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD, PshufdIdx);
+              });
+              CurrentIR = IREmit->ViewIR();
+              if (Replacement) {
+                EnsureNodeCapacity(CurrentIR.GetID(Replacement).Value + 16);
+                FoldToExisting(Replacement);
+                if (IdxNode->GetUses() == 0) {
+                  IREmit->Remove(IdxNode);
+                }
+              }
+              CodeIt = NextIt;
+              continue;
+            }
+          }
         }
       }
 
