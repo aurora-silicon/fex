@@ -11,6 +11,8 @@ $end_info$
 
 #include <FEXCore/Utils/LogManager.h>
 
+#include <array>
+#include <bit>
 #include <cstring>
 #include <linux/kcmp.h>
 #include <linux/seccomp.h>
@@ -32,6 +34,29 @@ $end_info$
 namespace FEX::HLE {
 using cap_user_header_t = void*;
 using cap_user_data_t = void*;
+
+// The word of PTRACE_PEEK* and PTRACE_POKE* has 4 bytes for a 32-bit program, but the host always transfers 8.
+static uint64_t PtraceWord32(int request, pid_t pid, uint64_t addr, void* data) {
+  // Take the 4 bytes after the word along, or those before it if the ones after it are in the next page. That one can be unmapped.
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  const size_t Index = (addr & (PageSize - 1)) > PageSize - sizeof(uint64_t) ? 1 : 0;
+  addr -= Index * sizeof(uint32_t);
+
+  std::array<uint32_t, 2> Words {};
+  uint64_t Result = ::syscall(SYSCALL_DEF(ptrace), PTRACE_PEEKDATA, pid, addr, Words.data());
+  if (Result == -1) {
+    return -errno;
+  }
+
+  if (request == PTRACE_PEEKTEXT || request == PTRACE_PEEKDATA) {
+    return FaultSafeUserMemAccess::TryCopyToUser(data, &Words[Index], sizeof(uint32_t)) ? 0 : -EFAULT;
+  }
+
+  // Not atomic. If another thread of the traced program writes the other 4 bytes in between, that is lost.
+  Words[Index] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data));
+  Result = ::syscall(SYSCALL_DEF(ptrace), PTRACE_POKEDATA, pid, addr, std::bit_cast<uint64_t>(Words));
+  SYSCALL_ERRNO();
+}
 
 void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL(uname, [](FEXCore::Core::CpuStateFrame* Frame, struct utsname* buf) -> uint64_t {
@@ -112,11 +137,15 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
       uint64_t Result {};
 
       switch (request) {
-      case PTRACE_TRACEME:
       case PTRACE_PEEKTEXT:
       case PTRACE_PEEKDATA:
       case PTRACE_POKETEXT:
       case PTRACE_POKEDATA:
+        if (!FEX::HLE::_SyscallHandler->Is64BitMode()) {
+          return PtraceWord32(request, pid, reinterpret_cast<uint64_t>(addr), data);
+        }
+        [[fallthrough]];
+      case PTRACE_TRACEME:
       case PTRACE_CONT:
       case PTRACE_ATTACH:
       case PTRACE_DETACH:
