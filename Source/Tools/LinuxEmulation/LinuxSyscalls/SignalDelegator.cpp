@@ -331,7 +331,9 @@ void SignalDelegator::LeaveBlock(FEXCore::Core::InternalThreadState* Thread, voi
 
 void SignalDelegator::LeaveBlockAtNextCheck(FEX::HLE::ThreadStateObject* Thread) {
   Thread->SignalInfo.LeaveBlock = true;
-  UpdateInterruptFaultPage(Thread);
+  // Other threads call this, too. They can't look at the deferred signals of this one, and mustn't make its page writable.
+  auto& Page = Thread->Thread->InterruptFaultPage;
+  mprotect(reinterpret_cast<void*>(&Page), sizeof(Page), PROT_NONE);
 }
 
 void SignalDelegator::ResetLeaveBlock(FEX::HLE::ThreadStateObject* Thread) {
@@ -340,6 +342,8 @@ void SignalDelegator::ResetLeaveBlock(FEX::HLE::ThreadStateObject* Thread) {
   // stack again. The function mustn't return to it, as the block's page isn't protected anymore. Empty all of it, because the stack pointer
   // doesn't show where the address is: leaving a block sets that to an older value.
   FEXCore::Allocator::VirtualDontNeed(Thread->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  // If another thread has invalidated the block, this one can just have put it back into its L1 cache.
+  CTX->SerializeThread(Thread->Thread, Thread->Thread->CurrentFrame->SeenCodeDrops);
 }
 
 ArchHelpers::Context::ContextBackup*
@@ -541,6 +545,10 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     if (!LookUpBlock) {
       // The thread goes on where it was. That can be dropped code, so it has to notice the drop again the next time it serializes.
       Frame->SeenCodeDrops = Context->SeenCodeDrops;
+      if (CodeDropped && (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT) && Context->InSyscallInfo == 0) {
+        // A loop would never do that, so leave it.
+        Context->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK;
+      }
     }
 
     if (LookUpBlock) {
@@ -1056,6 +1064,10 @@ void SignalDelegator::UpdateInterruptFaultPage(const FEX::HLE::ThreadStateObject
   auto& Page = ThreadObject->Thread->InterruptFaultPage;
   const bool Fault = ThreadObject->SignalInfo.LeaveBlock || HasDeliverableDeferredSignal(ThreadObject);
   mprotect(reinterpret_cast<void*>(&Page), sizeof(Page), Fault ? PROT_NONE : (PROT_READ | PROT_WRITE));
+  if (!Fault && ThreadObject->SignalInfo.LeaveBlock) {
+    // Another thread has just set it, and may have protected the page before this has made it writable.
+    mprotect(reinterpret_cast<void*>(&Page), sizeof(Page), PROT_NONE);
+  }
 }
 
 bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext) {
@@ -1226,10 +1238,17 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
           const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, CheckPC);
           if (InJIT || IsAddressInDispatcher(CheckPC)) {
             ResetLeaveBlock(ThreadObject);
-            // In the dispatcher the thread has left the block already, and a syscall or thunk doesn't go back to it either, so there is
-            // nothing left to do. If the page stayed protected, every check in the syscall's C++ code would fault for nothing.
-            if (InJIT && Thread->CurrentFrame->InSyscallInfo == 0) {
-              LeaveBlock(Thread, UContext, false);
+            // A syscall or thunk doesn't go back to the block, so there is nothing left to do. If the page stayed protected, every check in
+            // the syscall's C++ code would fault for nothing.
+            if (Thread->CurrentFrame->InSyscallInfo == 0) {
+              if (InJIT) {
+                LeaveBlock(Thread, UContext, false);
+              } else {
+                // The dispatcher has already looked up or translated the next block, and that can be the invalidated one. Look it up again.
+                // The guest state is all in the frame.
+                ArchHelpers::Context::SetPc(UContext, Config.AbsoluteLoopTopAddressFillSRA);
+                ArchHelpers::Context::SetFillSRASingleInst(UContext, false);
+              }
             }
           } else {
             // C++ code that the block has called. The block may go on after it, so leave this to its next check. Skip this one.

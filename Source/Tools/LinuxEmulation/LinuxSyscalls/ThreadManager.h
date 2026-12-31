@@ -101,8 +101,9 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     std::array<DeferredSignalState, MAX_DEFERRED_SIGNALS> DeferredSignalFrames {};
     size_t DeferredSignalFrameCount {};
 
-    // The guest code of the block that this thread is in may have changed. The next check for signals in JIT code leaves the block.
-    bool LeaveBlock {};
+    // The guest code of the block that this thread is in, or read-only memory that it uses, may have changed. The next check for signals in
+    // JIT code leaves the block. Other threads can set this, but only this one resets it.
+    std::atomic<bool> LeaveBlock {};
 
     // FEX's handlers need SIGSEGV and SIGBUS for faults, but the guest can also send these at any time. One that interrupts another handler
     // has to wait for the end of that, unless this is set. It's set while a handler accesses the guest's memory, and while guest code runs
@@ -357,6 +358,10 @@ public:
       CTX->CountCodeDrop();
     }
   }
+
+  // Makes all other threads leave the blocks that they are in, and waits until they have. Call it after invalidating these blocks, without
+  // any locks.
+  void LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* CallingThread);
 
   const fextl::vector<FEX::HLE::ThreadStateObject*>* GetThreads() const {
     return &Threads;

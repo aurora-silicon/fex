@@ -14,12 +14,14 @@
 #include <FEXCore/fextl/fmt.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <time.h>
 #include <git_version.h>
 #include <utility>
 
@@ -426,6 +428,42 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   if (ShouldDecrementIdle) {
     FEXCore::ScopedSignalMasker SignalMask {~0ULL};
     IdleWait.DecrementAndNotify();
+  }
+}
+
+void ThreadManager::LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* CallingThread) {
+  // In a system call or a thunk, the thread has left its block, or it does so afterwards without using anything from before. The dispatcher
+  // also marks a lookup like this, and the block that it finds starts with a check. ProcessorID only spills a part of the registers and
+  // stays in the block.
+  auto IsOutsideOfBlock = [](const FEX::HLE::ThreadStateObject* Thread) {
+    constexpr uint64_t ALL_GPRS_SPILLED = 0xFFFF;
+    const uint64_t Info = std::atomic_ref(Thread->Thread->CurrentFrame->InSyscallInfo).load();
+    return (Info & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0 || (Info & ALL_GPRS_SPILLED) == ALL_GPRS_SPILLED;
+  };
+
+  bool FirstTime = true;
+  while (true) {
+    {
+      auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(ThreadCreationMutex, CallingThread);
+      bool AllLeft = true;
+      for (auto& Thread : Threads) {
+        if (Thread->Thread == CallingThread) {
+          continue;
+        }
+        if (FirstTime) {
+          SignalDelegation->LeaveBlockAtNextCheck(Thread);
+        }
+        AllLeft &= !Thread->SignalInfo.LeaveBlock || IsOutsideOfBlock(Thread);
+      }
+      if (AllLeft) {
+        return;
+      }
+    }
+    FirstTime = false;
+
+    // Every loop has a check, so this is short. The other thread can need the lock or this processor to get there.
+    constexpr timespec Pause {.tv_sec = 0, .tv_nsec = 20'000};
+    ::nanosleep(&Pause, nullptr);
   }
 }
 

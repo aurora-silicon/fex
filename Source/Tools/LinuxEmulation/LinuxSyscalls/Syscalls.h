@@ -267,7 +267,11 @@ public:
 
   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+      const bool UsedReadOnly = RemoveReadOnlyRange(Base, Length);
       TM.InvalidateGuestCodeRange(Thread, Base, Length);
+      if (UsedReadOnly) {
+        TM.LeaveInvalidatedBlocks(Thread);
+      }
     }
     if (CheckPendingVMAResources && Thread) {
       auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
@@ -279,6 +283,7 @@ public:
                                              size_t OldSize, size_t NewSize) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       if (OldAddress != NewAddress) {
+        const bool UsedReadOnly = RemoveReadOnlyRange(OldAddress, OldSize) | RemoveReadOnlyRange(NewAddress, NewSize);
         TM.InvalidateGuestCodeRanges(Thread, [&](auto&& Invalidate) {
           if (OldSize != 0) {
             // This also handles the MREMAP_DONTUNMAP case
@@ -287,10 +292,13 @@ public:
           // MREMAP_FIXED replaces what was there, which can have been code.
           Invalidate(NewAddress, NewSize);
         });
+        if (UsedReadOnly) {
+          TM.LeaveInvalidatedBlocks(Thread);
+        }
       } else {
         // If mapping shrunk, flush the unmapped region
         if (OldSize > NewSize) {
-          TM.InvalidateGuestCodeRange(Thread, OldAddress + NewSize, OldSize - NewSize);
+          InvalidateCodeRangeIfNecessary(Thread, OldAddress + NewSize, OldSize - NewSize, false);
         }
       }
     }
@@ -445,8 +453,8 @@ private:
   // The same pages, but they stay here when a store makes them writable. FEX protects them again as soon as their code runs. Pages with
   // inline SMC checks aren't here, as they are never protected. Guarded by InlineSMCMutex.
   FEXCore::IntervalList<uint64_t> PagesWithCode;
-  // Non-executable read-only pages whose bytes were baked into translated blocks (e.g., switch jump tables in .rodata).
-  // Tracked so GuestMprotect invalidates dependent blocks if permissions ever change. Guarded by InlineSMCMutex.
+  // Read-only pages whose bytes were baked into translated blocks (e.g., switch jump tables in .rodata), or that a loop loads only once.
+  // Tracked so that dependent blocks are invalidated, and threads leave them, if the memory ever changes. Guarded by InlineSMCMutex.
   FEXCore::IntervalList<uint64_t> ReadOnlyTableIntervals;
   // All that were ever trapped are between these. The end is 0 as long as there was none, which is so for most programs.
   std::atomic<uint64_t> TrappedPagesBegin {~0ULL};
@@ -466,6 +474,8 @@ private:
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
   void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size);
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
+  // Returns whether translated blocks can depend on read-only memory in the range. Those have to be invalidated after this.
+  bool RemoveReadOnlyRange(uint64_t Base, uint64_t Size);
 
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};

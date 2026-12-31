@@ -489,9 +489,6 @@ void SyscallHandler::ClearInlineSMCState(uintptr_t Base, uintptr_t Size) {
     TrappedPages.Remove({Range.Base, Range.End});
     PagesWithCode.Remove({Range.Base, Range.End});
   }
-  if (!ReadOnlyTableIntervals.Empty()) {
-    ReadOnlyTableIntervals.Remove({Range.Base, Range.End});
-  }
   if (ActiveSMCFaultEntries != 0) {
     const uint64_t NumPages = Range.Size() / SMCPageSize;
     if (NumPages <= INLINE_SMC_FAULT_TABLE_SETS / 4) {
@@ -770,7 +767,11 @@ void SyscallHandler::ResumeSyscallAfterSignal(FEXCore::Core::CpuStateFrame* Fram
 }
 
 void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
-  InvalidateCodeRangeIfNecessary(Thread, Start, Length, false);
+  // The memory is the same as before. JIT code can call this, so it mustn't wait until other threads leave their blocks: one of them could
+  // wait here, too.
+  if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+    TM.InvalidateGuestCodeRange(Thread, Start, Length);
+  }
 }
 
 void SyscallHandler::InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
@@ -778,6 +779,20 @@ void SyscallHandler::InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState
   if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
     TM.InvalidateGuestCodeBlock(Thread, EntryRIP, FailingRIP, HostBlockBegin);
   }
+}
+
+bool SyscallHandler::RemoveReadOnlyRange(uint64_t Base, uint64_t Size) {
+  const auto Range = FEXCore::Utils::ComputeSMCHostPageRange(Base, Size, GetSMCPageSize());
+  if (Range.Empty()) {
+    return false;
+  }
+
+  std::unique_lock InlineLock(InlineSMCMutex);
+  if (ReadOnlyTableIntervals.Empty() || !ReadOnlyTableIntervals.Intersect({Range.Base, Range.End})) {
+    return false;
+  }
+  ReadOnlyTableIntervals.Remove({Range.Base, Range.End});
+  return true;
 }
 
 static FEXCore::ExecutableFileSectionInfo BuildSectionInfo(const VMATracking::MappedResource& Resource, uint64_t Base, uint64_t Size) {
@@ -836,7 +851,6 @@ bool SyscallHandler::IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Th
   }
 
   bool AllSameImage = CodeResource != nullptr;
-  bool HasNonExecPage = false;
   const uint64_t End = Address + Size;
   uint64_t Cur = Address;
 
@@ -849,9 +863,6 @@ bool SyscallHandler::IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Th
     if (!VMA.Prot.Readable || VMA.Prot.Writable || VMA.Flags.Shared) {
       return false;
     }
-    if (!VMA.Prot.Executable) {
-      HasNonExecPage = true;
-    }
     if (AllSameImage && (!VMA.Resource || VMA.Resource != CodeResource)) {
       AllSameImage = false;
     }
@@ -862,12 +873,10 @@ bool SyscallHandler::IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Th
     Cur = std::min(EntryEnd, End);
   }
 
-  if (HasNonExecPage) {
-    const auto PageRange = FEXCore::Utils::ComputeSMCHostPageRange(Address, Size, GetSMCPageSize());
-    if (!PageRange.Empty()) {
-      std::unique_lock InlineLock(InlineSMCMutex);
-      ReadOnlyTableIntervals.Insert({PageRange.Base, PageRange.End});
-    }
+  const auto PageRange = FEXCore::Utils::ComputeSMCHostPageRange(Address, Size, GetSMCPageSize());
+  if (!PageRange.Empty()) {
+    std::unique_lock InlineLock(InlineSMCMutex);
+    ReadOnlyTableIntervals.Insert({PageRange.Base, PageRange.End});
   }
 
   if (SameImageSection) {
@@ -1456,13 +1465,8 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
     if (!Invalidate) {
       const auto PageRange = FEXCore::Utils::ComputeSMCHostPageRange(Base, ChangedLen, SMCPageSize);
       if (!PageRange.Empty()) {
-        std::unique_lock InlineLock(InlineSMCMutex);
-        if (!ReadOnlyTableIntervals.Empty() && ReadOnlyTableIntervals.Intersect({PageRange.Base, PageRange.End})) {
-          Invalidate = true;
-          if ((prot & PROT_WRITE) || !(prot & PROT_READ)) {
-            ReadOnlyTableIntervals.Remove({PageRange.Base, PageRange.End});
-          }
-        }
+        std::shared_lock InlineLock(InlineSMCMutex);
+        Invalidate = !ReadOnlyTableIntervals.Empty() && ReadOnlyTableIntervals.Intersect({PageRange.Base, PageRange.End});
       }
     }
 
