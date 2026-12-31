@@ -1031,6 +1031,8 @@ namespace {
     fextl::vector<uint64_t> NodeKnownZero;
     fextl::vector<uint64_t> NodeKnownOne;
     fextl::vector<uint32_t> NodeCanonID; // Canonical SSA ID in current block for CSE
+    fextl::vector<uint32_t> NodeBlockOpIdx;
+    uint32_t CurBlockOpIdxBase {};
 
     // Per-block active state.
     std::array<SRAConstEntry, MaxSRAGPRs> CurSRAGPR {};
@@ -1058,6 +1060,7 @@ namespace {
         NodeKnownZero.resize(NewSize, 0);
         NodeKnownOne.resize(NewSize, 0);
         NodeCanonID.resize(NewSize, 0);
+        NodeBlockOpIdx.resize(NewSize, 0);
       }
     }
 
@@ -1628,6 +1631,11 @@ namespace {
 
     bool Changed = false;
     uint32_t OpIdx = 0;
+    CurBlockOpIdxBase += 0x10000U;
+    if (CurBlockOpIdxBase == 0) {
+      std::fill(NodeBlockOpIdx.begin(), NodeBlockOpIdx.end(), 0U);
+      CurBlockOpIdxBase = 0x10000U;
+    }
 
     auto CodeIt = CurrentIR.at(B.Header->Begin);
     while (CodeIt != BlockEnd) {
@@ -1646,6 +1654,7 @@ namespace {
 
       const IROps Op = IROp->Op;
       ++OpIdx;
+      NodeBlockOpIdx[NodeID] = CurBlockOpIdxBase + OpIdx;
 
       // Refresh view safely after any insertions in prior iterations.
       if (Op == OP_BEGINBLOCK || Op == OP_DUMMY) {
@@ -3407,6 +3416,123 @@ namespace {
           FoldToExisting(Replacement);
           CodeIt = NextIt;
           continue;
+        }
+      }
+
+      auto IsLiveLoadReg = [&](OrderedNodeWrapper W) -> bool {
+        if (W.IsInvalid() || W.IsImmediate()) {
+          return false;
+        }
+        const auto* H = CurrentIR.GetOp<IROp_Header>(W);
+        if (H->Op == OP_INLINECONSTANT) {
+          return false;
+        }
+        if (H->Op != OP_LOADREGISTER) {
+          return true;
+        }
+        const auto* LR = H->C<IROp_LoadRegister>();
+        Ref N = CurrentIR.GetNode(W);
+        if (LR->Class == RegClass::GPR) {
+          return LR->Reg < MaxSRAGPRs && SameBlockGPRVal[LR->Reg] == N;
+        }
+        if (LR->Class == RegClass::FPR) {
+          return LR->Reg < 32 && SameBlockFPRVal[LR->Reg] == N;
+        }
+        return false;
+      };
+
+      // 7b1. Fold VDupElement(VCastFromGPR(GPR), 0) -> single-insn VDupFromGPR(GPR)
+      // Replaces `fmov s/d, w/x; dup v.4s/2d, v.s/d[0]` with `dup v.4s/2d, w/x`
+      // whenever CastElemSize >= DupElemSize and GPR is still live at CodeNode.
+      if (Op == OP_VDUPELEMENT && IROp->Size == OpSize::i128Bit && CodeNode->GetUses() != 0 &&
+          (IROp->ElementSize == OpSize::i8Bit || IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit ||
+           IROp->ElementSize == OpSize::i64Bit)) {
+        const auto* Dup = IROp->C<IROp_VDupElement>();
+        if (Dup->Index == 0 && !Dup->Vector.IsInvalid() && !Dup->Vector.IsImmediate()) {
+          Ref CastNode = CurrentIR.GetNode(Dup->Vector);
+          const auto* CastH = CurrentIR.GetOp<IROp_Header>(CastNode);
+          if (CastH->Op == OP_VCASTFROMGPR && CastH->ElementSize >= IROp->ElementSize) {
+            const auto* Cast = CastH->C<IROp_VCastFromGPR>();
+            if (IsLiveLoadReg(Cast->Src) && (CastNode->GetUses() == 1U || CurrentIR.GetOp<IROp_Header>(Cast->Src)->Op == OP_LOADREGISTER)) {
+              Ref SrcNode = CurrentIR.GetNode(Cast->Src);
+              const OpSize DupElemSize = IROp->ElementSize;
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref DupGPR = IREmit->_VDupFromGPR(OpSize::i128Bit, DupElemSize, SrcNode);
+              CurrentIR = IREmit->ViewIR();
+              const uint32_t NewID = CurrentIR.GetID(DupGPR).Value;
+              EnsureNodeCapacity(NewID + 8);
+              NodeBlockOpIdx[NewID] = CurBlockOpIdxBase + OpIdx;
+              FoldToExisting(DupGPR);
+              CodeIt = NextIt;
+              continue;
+            }
+          }
+        }
+      }
+
+      // 7b1b. Fold VExtractToGPR(VExtr(VLo, VHi, Shift), Idx) -> direct VExtractToGPR(Src, NewIdx)
+      // Eliminates movi #0 + ext + fmov chains (e.g. PSRLDQ + MOVD/MOVQ/PEXTRW -> single umov/fmov).
+      if (Op == OP_VEXTRACTTOGPR && IROp->Size == IROp->ElementSize &&
+          (IROp->Size == OpSize::i8Bit || IROp->Size == OpSize::i16Bit || IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
+        auto* Ext = IROp->CW<IROp_VExtractToGPR>();
+        const uint32_t ExtractBytes = IR::OpSizeToSize(IROp->Size);
+        uint32_t CurByteOff = static_cast<uint32_t>(Ext->Index) * ExtractBytes;
+        if (CurByteOff + ExtractBytes <= 16U && !Ext->Vector.IsInvalid() && !Ext->Vector.IsImmediate()) {
+          OrderedNodeWrapper Cur = Ext->Vector;
+          const uint32_t FirstVExtrUses = CurrentIR.GetNode(Cur)->GetUses();
+          OrderedNodeWrapper BestSrc {};
+          uint32_t BestIdx = 0;
+          for (unsigned Depth = 0; Depth < 4; ++Depth) {
+            if (Cur.IsInvalid() || Cur.IsImmediate()) {
+              break;
+            }
+            const auto* CH = CurrentIR.GetOp<IROp_Header>(Cur);
+            if (CH->Op != OP_VEXTR || (CH->Size != OpSize::i128Bit && CH->Size != OpSize::i64Bit)) {
+              break;
+            }
+            const auto* VEx = CH->C<IROp_VExtr>();
+            const uint32_t RegBytes = IR::OpSizeToSize(CH->Size);
+            const uint32_t VExElemBytes = IR::OpSizeToSize(CH->ElementSize);
+            if (VEx->Index >= RegBytes || CurByteOff + ExtractBytes > RegBytes) {
+              break;
+            }
+            const uint32_t ShiftBytes = static_cast<uint32_t>(VEx->Index) * VExElemBytes;
+            if (ShiftBytes >= RegBytes) {
+              break;
+            }
+            const uint32_t NextByteOff = ShiftBytes + CurByteOff;
+            OrderedNodeWrapper NextSrc {};
+            uint32_t NextOff = 0;
+            if (NextByteOff + ExtractBytes <= RegBytes) {
+              // VExtr places VectorUpper in low bytes [0, RegBytes) and VectorLower in high bytes [RegBytes, 2*RegBytes).
+              NextSrc = VEx->VectorUpper;
+              NextOff = NextByteOff;
+            } else if (NextByteOff >= RegBytes && NextByteOff + ExtractBytes <= 2U * RegBytes) {
+              NextSrc = VEx->VectorLower;
+              NextOff = NextByteOff - RegBytes;
+            } else {
+              break;
+            }
+            Cur = NextSrc;
+            CurByteOff = NextOff;
+            if (CurByteOff % ExtractBytes == 0 && CurByteOff + ExtractBytes <= 16U && IsLiveLoadReg(Cur)) {
+              const auto* SrcH = CurrentIR.GetOp<IROp_Header>(Cur);
+              const uint32_t SrcNID = Cur.ID().Value;
+              const uint32_t CurOpNum = CurBlockOpIdxBase + OpIdx;
+              const bool SrcClose = (FirstVExtrUses == 1U) || (SrcH->Op == OP_LOADREGISTER) ||
+                                    (SrcNID < NodeBlockOpIdx.size() && NodeBlockOpIdx[SrcNID] >= CurBlockOpIdxBase &&
+                                     NodeBlockOpIdx[SrcNID] <= CurOpNum && (CurOpNum - NodeBlockOpIdx[SrcNID]) <= 16U);
+              if (SrcClose) {
+                BestSrc = Cur;
+                BestIdx = CurByteOff / ExtractBytes;
+              }
+            }
+          }
+          if (!BestSrc.IsInvalid()) {
+            ReplaceNodeArg(IREmit, CodeNode, IROp_VExtractToGPR::Vector_Index, CurrentIR.GetNode(BestSrc));
+            Ext->Index = static_cast<uint8_t>(BestIdx);
+            Changed = true;
+          }
         }
       }
 
