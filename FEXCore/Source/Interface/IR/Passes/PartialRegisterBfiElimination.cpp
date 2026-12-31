@@ -1810,6 +1810,11 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
   }
 }
 
+// Whether pattern 1 can match at a store of this op. It also does that for a Bfi or a Bfxil.
+bool IsShift(const IROp_Header* Op) {
+  return Op->Op == OP_LSHR || Op->Op == OP_LSHL;
+}
+
 // Whether a block has to be looked at because of this op. Dead code only goes away in blocks with such an op.
 bool IsCandidate(const IROp_Header* Op) {
   switch (Op->Op) {
@@ -2908,15 +2913,21 @@ PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNo
     }
   }
 
-  // No pattern can match before the first candidate.
+  // The first op that a pattern can match at. This can be before the first candidate: patterns also match at extracts of other bits than
+  // the lowest ones, and at stores of shifted values.
   auto First = View.at(Block->Begin);
-  while (true) {
-    const auto [CodeNode, IROp] = First();
+  bool FoundFirst = false;
+  for (auto It = First;; ++It) {
+    const auto [CodeNode, IROp] = It();
     const uint16_t Traits = OpTraits[IROp->Op];
+    if (!FoundFirst) {
+      FoundFirst = (Traits & TRAIT_PATTERN) || ((Traits & TRAIT_SRA_STORE) && IsShift(View.GetOp<IROp_Header>(IROp->Args[0])));
+      First = It;
+    }
     if ((Traits & TRAIT_PATTERN) && IsCandidate(IROp)) {
       break;
     }
-    if (AllowKnownZero && (Traits & TRAIT_SRA_STORE)) {
+    if (!FoundFirst && AllowKnownZero && (Traits & TRAIT_SRA_STORE)) {
       uint32_t Reg = 0;
       if (IsSRAGPRStore(CodeNode, IROp, Reg)) {
         uint32_t ValReg = MaxSRAGPRs;
@@ -2926,10 +2937,9 @@ PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNo
       }
     }
     HasDeadCode |= (Traits & TRAIT_PURE) && CodeNode->GetUses() == 0;
-    if (First == Last) {
+    if (It == Last) {
       return BlockWork::NoCandidate;
     }
-    ++First;
   }
 
   uint64_t* const Needed = NeededBits.data();
@@ -2982,7 +2992,7 @@ PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNo
           // Pattern 1
           return Finish(BlockWork::Rewrite);
         }
-        if (AllowKnownZero && (Overwritten & RegBit) && NeededOfReg[Reg] != 0ULL && (ValOp->Op == OP_LSHR || ValOp->Op == OP_LSHL)) {
+        if (AllowKnownZero && (Overwritten & RegBit) && NeededOfReg[Reg] != 0ULL && IsShift(ValOp)) {
           const unsigned ShiftEmitBits = (ValOp->Size == OpSize::i64Bit) ? 64U : 32U;
           uint64_t Amt = 0;
           if (TryGetConstValue(View, ValOp->Args[1], Amt) && Amt < ShiftEmitBits) {

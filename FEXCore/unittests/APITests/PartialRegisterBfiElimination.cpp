@@ -197,3 +197,37 @@ TEST_CASE("PartialRegisterBfi - a byte that is written twice is only inserted on
     CHECK(Result.Count(OP_BFI) == 2);
   }
 }
+
+// The pass only looks at blocks with an extension, a mask or an insertion. In these, it also has to find what it can change before the
+// first one of them. Builds with assertions check that. Nothing is known about the bits of a loaded value, so its extension stays.
+TEST_CASE("PartialRegisterBfi - an extract of a shifted value before the first extension") {
+  const auto Result = RunPass([](IREmitter& IREmit) {
+    Ref Value = LoadGPR(IREmit, 0);
+    Ref Loaded = IREmit._LoadMemGPR(OpSize::i64Bit, Value);
+    Ref Shifted = IREmit._Lshr(OpSize::i64Bit, Value, IREmit._InlineConstant(16));
+    // The emitter would merge the two, but other passes can also bring them together.
+    Ref Extract = IREmit._Sbfe(OpSize::i64Bit, 13, 3, Loaded);
+    IREmit.ReplaceNodeArgument(Extract, IROp_Sbfe::Src_Index, Shifted);
+    StoreGPR(IREmit, 1, Extract);
+    StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, Loaded));
+  });
+
+  CHECK(Result.Count(OP_LSHR) == 0);
+  CHECK(Result.Count(OP_SBFE) == 1);
+  CHECK(Result.Count(OP_BFE) == 1);
+}
+
+TEST_CASE("PartialRegisterBfi - an overwritten store of a shifted value before the first extension") {
+  const auto Result = RunPass([](IREmitter& IREmit) {
+    Ref Value = LoadGPR(IREmit, 0);
+    Ref Loaded = IREmit._LoadMemGPR(OpSize::i64Bit, Value);
+    StoreGPR(IREmit, 1, IREmit._Lshr(OpSize::i64Bit, Value, IREmit._InlineConstant(16)));
+    StoreGPR(IREmit, 2, IREmit._Sbfe(OpSize::i64Bit, 13, 3, LoadGPR(IREmit, 1)));
+    StoreGPR(IREmit, 1, IREmit._Bfe(OpSize::i64Bit, 8, 0, Loaded));
+  });
+
+  CHECK(Result.Count(OP_LSHR) == 0);
+  CHECK(Result.Count(OP_STOREREGISTER) == 2);
+  CHECK(Result.Count(OP_SBFE) == 1);
+  CHECK(Result.Count(OP_BFE) == 1);
+}
