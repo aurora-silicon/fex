@@ -1282,6 +1282,7 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
           // If we had a dispatch error then leave early
           if (HadDispatchError && TotalInstructions == 0) {
             // Couldn't handle any instruction in op dispatcher
+            Thread->FrontendDecoder->DelayedDisownBuffer();
             OpDisp->DelayedDisownBuffer();
             return {std::nullopt, 0, 0, 0, 0, false, {}, false, false, false};
           }
@@ -2275,6 +2276,13 @@ void ContextImpl::PrepareForProcessEnd() {
 }
 
 void ContextImpl::QueueRetireOldCodeBuffers() {
+  if (CodeCache.IsGeneratingCache) {
+    // Offline AOT cache generation (FEXOfflineCompiler) is single-threaded and does not
+    // install a frontend thread factory; retire replaced generations synchronously.
+    RetireOldCodeBuffers();
+    return;
+  }
+
   struct RetireWork final : WorkQueueThread::WorkItem {
     explicit RetireWork(ContextImpl* CTX)
       : CTX {CTX} {}
