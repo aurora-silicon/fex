@@ -91,7 +91,8 @@ union VMAProt {
 };
 
 struct VMAFlags {
-  bool Shared : 1;
+  bool Shared           : 1;
+  bool StackReservation : 1; // FEX's PROT_NONE mapping for the growth of the main stack, until the guest changes something there
 
   static VMAFlags fromFlags(int Flags);
 };

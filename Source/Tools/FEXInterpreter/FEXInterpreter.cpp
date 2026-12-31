@@ -710,7 +710,6 @@ int main(int argc, char** argv, char** const envp) {
   auto BRKInfo = Loader.GetBRKInfo();
 
   SyscallHandler->DefaultProgramBreak(BRKInfo.Base, BRKInfo.Size);
-  SyscallHandler->SetMainStack(Loader.GetStackReservation(), Loader.FULL_STACK_SIZE, Loader.StackSize());
 
   if (FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
     // Request code cache generation, from the FEXServer if there is one

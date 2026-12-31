@@ -543,38 +543,48 @@ void SyscallHandler::DefaultProgramBreak(uint64_t Base, uint64_t Size) {
   DataSpaceMappedSize = 0;
 }
 
-uint64_t SyscallHandler::GetMainStackSize(uint64_t MaxSize) {
+static uint64_t GetMainStackSize(uint64_t MaxSize) {
   // Programs got this much before FEX looked at the limit, so lower limits don't count.
   constexpr uint64_t MinSize = 8 * 1024 * 1024;
 
   struct rlimit Limit {};
   if (::getrlimit(RLIMIT_STACK, &Limit) != 0) {
-    return MinSize;
+    return std::min(MinSize, MaxSize);
   }
   const uint64_t Size = FEXCore::AlignDown(Limit.rlim_cur, FEXCore::Allocator::GetHostPageSize());
   return std::min(std::max(Size, MinSize), MaxSize);
 }
 
-void SyscallHandler::SetMainStack(uint64_t Reservation, uint64_t ReservedSize, uint64_t Size) {
-  MainStackReservation = Reservation;
-  MainStackEnd = Reservation + ReservedSize;
-  MainStackBegin = MainStackEnd - Size;
+void SyscallHandler::SetMainStack(FEXCore::Core::InternalThreadState* Thread, uint64_t GrowthLimit, uint64_t Begin, uint64_t End) {
+  auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
+  const auto Reservation = VMATracking.VMAs.find(GrowthLimit);
+  LOGMAN_THROW_A_FMT(Reservation != VMATracking.VMAs.end(), "The range for the stack isn't tracked");
+  Reservation->second.Flags.StackReservation = true;
+
+  MainStackGrowthLimit = GrowthLimit;
+  MainStackBegin = Begin;
+  MainStackEnd = End;
 }
 
 void SyscallHandler::GrowMainStack(FEXCore::Core::InternalThreadState* Thread) {
-  uint64_t Begin = MainStackEnd - GetMainStackSize(MainStackEnd - MainStackReservation);
+  if (MainStackEnd <= MainStackGrowthLimit) {
+    return;
+  }
+
+  uint64_t Begin = MainStackEnd - GetMainStackSize(MainStackEnd - MainStackGrowthLimit);
   uint64_t Size {};
 
   {
+    // GuestMmap, GuestMunmap, GuestMremap and GuestMprotect hold this lock over the call to the kernel and the tracking of it. So no other
+    // thread can map something between the check and the mprotect. brk takes MMapMutex before this lock, so don't take MMapMutex here.
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
     if (Begin >= MainStackBegin) {
       return;
     }
 
-    // Only what is left of the reservation can be used. The guest can have mapped something else there. Such a mapping has another offset.
+    // Only what is left of the reservation can be used. The guest can have mapped something else there, or changed its protection.
     const auto Free = VMATracking.FindVMAEntry(MainStackBegin - 1);
-    if (Free == VMATracking.VMAs.end() || Free->second.Resource || Free->second.Prot.All ||
-        Free->second.Offset != Free->first - MainStackReservation) {
+    if (Free == VMATracking.VMAs.end() || !Free->second.Flags.StackReservation) {
       return;
     }
     Begin = std::max(Begin, Free->first);
@@ -594,6 +604,27 @@ void SyscallHandler::GrowMainStack(FEXCore::Core::InternalThreadState* Thread) {
   }
 
   InvalidateCodeRangeIfNecessary(Thread, Begin, Size, false);
+}
+
+uint64_t SyscallHandler::FindMainStackMappingBegin(uint64_t Address) const {
+  if (Address < MainStackBegin || Address >= MainStackEnd) {
+    return Address;
+  }
+
+  const auto Stack = VMATracking.FindVMAEntry(Address);
+  if (Stack == VMATracking.VMAs.end()) {
+    return Address;
+  }
+
+  uint64_t Begin = Stack->first;
+  while (Begin > MainStackBegin) {
+    const auto Lower = VMATracking.FindVMAEntry(Begin - 1);
+    if (Lower == VMATracking.VMAs.end() || Lower->second.Resource || Lower->second.Prot.All != Stack->second.Prot.All) {
+      break;
+    }
+    Begin = Lower->first;
+  }
+  return std::max(Begin, MainStackBegin);
 }
 
 SyscallHandler::SyscallHandler(FEXCore::Context::Context* _CTX, FEX::HLE::SignalDelegator* _SignalDelegation, FEX::HLE::ThunkHandler* ThunkHandler)

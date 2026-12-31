@@ -1400,7 +1400,7 @@ static uint64_t FindPartialMprotectChangedEnd(const VMATracking::VMATracking& Tr
 }
 
 uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot) {
-  const auto Base = reinterpret_cast<uint64_t>(addr);
+  auto Base = reinterpret_cast<uint64_t>(addr);
   const int HostProt = HostProtection(prot);
 
   // The decoder reads guest code only from pages QueryGuestExecutableRange allows. A block covering any other page depends on
@@ -1421,6 +1421,15 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
     const int Result = ::mprotect(addr, len, HostProt);
     if (Result == -1) {
       Err = errno;
+    } else if ((prot & PROT_GROWSDOWN) && len != 0) {
+      // The kernel has changed everything from the begin of its mapping. The stack can have more than one, because the kernel doesn't merge
+      // what GrowMainStack adds in a forked process.
+      const uint64_t Begin = FindMainStackMappingBegin(Base);
+      if (Begin < Base && ::mprotect(reinterpret_cast<void*>(Begin), Base - Begin, HostProt & ~PROT_GROWSDOWN) == 0) {
+        len += Base - Begin;
+        Base = Begin;
+        addr = reinterpret_cast<void*>(Begin);
+      }
     }
 
     const size_t SMCPageSize = GetSMCPageSize();
@@ -1799,7 +1808,8 @@ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uin
 
   const auto OldResource = OldVMA->second.Resource;
   const auto OldOffset = OldVMA->second.Offset + OldAddress - OldVMA->first;
-  const auto OldFlags = OldVMA->second.Flags;
+  auto OldFlags = OldVMA->second.Flags;
+  OldFlags.StackReservation = false;
   const auto OldProt = OldVMA->second.Prot;
 
   if (OldSize == 0) {

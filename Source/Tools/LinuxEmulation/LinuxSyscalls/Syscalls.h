@@ -140,9 +140,8 @@ public:
 
   void DefaultProgramBreak(uint64_t Base, uint64_t Size);
 
-  // How much of the main thread's stack is usable with the current RLIMIT_STACK, if there is room for MaxSize
-  static uint64_t GetMainStackSize(uint64_t MaxSize);
-  void SetMainStack(uint64_t Reservation, uint64_t ReservedSize, uint64_t Size);
+  // The main thread's stack is [Begin, End). The range from GrowthLimit to Begin is one PROT_NONE mapping that is reserved for it.
+  void SetMainStack(FEXCore::Core::InternalThreadState* Thread, uint64_t GrowthLimit, uint64_t Begin, uint64_t End);
   // Makes more of the main thread's stack usable if RLIMIT_STACK is higher than before. Call after every change of the limit.
   void GrowMainStack(FEXCore::Core::InternalThreadState* Thread);
   void DeserializeSeccompFD(FEX::HLE::ThreadStateObject* Thread, int FD) {
@@ -473,9 +472,13 @@ private:
   void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size);
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
 
-  // The main thread's stack. Everything from the reservation to the begin is PROT_NONE, unless the guest has mapped something there.
-  // The begin is guarded by VMATracking.Mutex.
-  uint64_t MainStackReservation {};
+  // Where the mapping of the main thread's stack that has Address begins, or Address itself if it isn't in that stack.
+  // - VMATracking.Mutex must be locked before calling
+  uint64_t FindMainStackMappingBegin(uint64_t Address) const;
+
+  // The main thread's stack. What is free between the growth limit and the begin has VMAFlags::StackReservation. Below the limit is a guard
+  // page. The begin is guarded by VMATracking.Mutex, the others don't change after the start.
+  uint64_t MainStackGrowthLimit {};
   uint64_t MainStackBegin {};
   uint64_t MainStackEnd {};
 
