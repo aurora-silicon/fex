@@ -839,6 +839,8 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
   if (Child) {
     ThunkHandler->ThunksMutex.StealAndDropActiveLocks();
     InlineSMCMutex.StealAndDropActiveLocks();
+    // The threads that were invalidating these are gone.
+    ReadOnlyInvalidations.clear();
     VMATracking.Mutex.StealAndDropActiveLocks();
     CodeCachePatchingMutex.StealAndDropActiveLocks();
     SignalDelegation->GuestDelegatorMutex.StealAndDropActiveLocks();

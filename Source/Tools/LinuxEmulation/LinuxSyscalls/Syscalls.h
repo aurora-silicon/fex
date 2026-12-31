@@ -267,11 +267,7 @@ public:
 
   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
-      const bool UsedReadOnly = RemoveReadOnlyRange(Base, Length);
-      TM.InvalidateGuestCodeRange(Thread, Base, Length);
-      if (UsedReadOnly) {
-        TM.LeaveInvalidatedBlocks(Thread);
-      }
+      InvalidateChangedRanges(Thread, {{{Base, Length}, {}}}, [&] { TM.InvalidateGuestCodeRange(Thread, Base, Length); });
     }
     if (CheckPendingVMAResources && Thread) {
       auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
@@ -283,18 +279,16 @@ public:
                                              size_t OldSize, size_t NewSize) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       if (OldAddress != NewAddress) {
-        const bool UsedReadOnly = RemoveReadOnlyRange(OldAddress, OldSize) | RemoveReadOnlyRange(NewAddress, NewSize);
-        TM.InvalidateGuestCodeRanges(Thread, [&](auto&& Invalidate) {
-          if (OldSize != 0) {
-            // This also handles the MREMAP_DONTUNMAP case
-            Invalidate(OldAddress, OldSize);
-          }
-          // MREMAP_FIXED replaces what was there, which can have been code.
-          Invalidate(NewAddress, NewSize);
+        InvalidateChangedRanges(Thread, {{{OldAddress, OldSize}, {NewAddress, NewSize}}}, [&] {
+          TM.InvalidateGuestCodeRanges(Thread, [&](auto&& Invalidate) {
+            if (OldSize != 0) {
+              // This also handles the MREMAP_DONTUNMAP case
+              Invalidate(OldAddress, OldSize);
+            }
+            // MREMAP_FIXED replaces what was there, which can have been code.
+            Invalidate(NewAddress, NewSize);
+          });
         });
-        if (UsedReadOnly) {
-          TM.LeaveInvalidatedBlocks(Thread);
-        }
       } else {
         // If mapping shrunk, flush the unmapped region
         if (OldSize > NewSize) {
@@ -456,6 +450,9 @@ private:
   // Read-only pages whose bytes were baked into translated blocks (e.g., switch jump tables in .rodata), or that a loop loads only once.
   // Tracked so that dependent blocks are invalidated, and threads leave them, if the memory ever changes. Guarded by InlineSMCMutex.
   FEXCore::IntervalList<uint64_t> ReadOnlyTableIntervals;
+  // What threads have taken out of ReadOnlyTableIntervals, until no thread uses the old memory anymore. If another thread changes the same
+  // memory meanwhile, it has to wait, too. Ranges can be in here more than once. Guarded by InlineSMCMutex.
+  fextl::vector<FEXCore::IntervalList<uint64_t>::Interval> ReadOnlyInvalidations;
   // All that were ever trapped are between these. The end is 0 as long as there was none, which is so for most programs.
   std::atomic<uint64_t> TrappedPagesBegin {~0ULL};
   std::atomic<uint64_t> TrappedPagesEnd {};
@@ -474,8 +471,38 @@ private:
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
   void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size);
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
-  // Returns whether translated blocks can depend on read-only memory in the range. Those have to be invalidated after this.
-  bool RemoveReadOnlyRange(uint64_t Base, uint64_t Size);
+
+  struct ChangedRange {
+    uint64_t Base;
+    uint64_t Size;
+  };
+  // At most two, for mremap. The size of an unused one is 0.
+  using ChangedRanges = std::array<ChangedRange, 2>;
+
+  // Whether translated blocks, or threads that are still in invalidated ones, can depend on read-only memory in the range.
+  bool IsReadOnlyRangeUsedLocked(uint64_t Begin, uint64_t End) const;
+  // If this returns true, the caller has to invalidate the blocks, wait until all threads have left them, and call EndReadOnlyInvalidation.
+  bool BeginReadOnlyInvalidation(FEXCore::Core::InternalThreadState* Thread, const ChangedRanges& Ranges);
+  void EndReadOnlyInvalidation(FEXCore::Core::InternalThreadState* Thread, const ChangedRanges& Ranges);
+
+  // Call this after the memory has changed. Invalidate has to invalidate the code of the ranges.
+  void InvalidateChangedRanges(FEXCore::Core::InternalThreadState* Thread, const ChangedRanges& Ranges, auto&& Invalidate) {
+    // A guest signal handler has to wait until the end. It could jump out of this, and the ranges would stay in ReadOnlyInvalidations.
+    std::optional<FEXCore::DeferredSignalRefCountGuard> DeferSignals;
+    std::optional<FEXCore::ScopedSignalMasker> MaskSignals;
+    if (Thread) {
+      DeferSignals.emplace(Thread);
+    } else {
+      MaskSignals.emplace(~0ULL);
+    }
+
+    const bool UsedReadOnly = BeginReadOnlyInvalidation(Thread, Ranges);
+    Invalidate();
+    if (UsedReadOnly) {
+      TM.LeaveInvalidatedBlocks(Thread);
+      EndReadOnlyInvalidation(Thread, Ranges);
+    }
+  }
 
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};

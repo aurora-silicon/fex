@@ -432,14 +432,7 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
 }
 
 void ThreadManager::LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* CallingThread) {
-  // In a system call or a thunk, the thread has left its block, or it does so afterwards without using anything from before. The dispatcher
-  // also marks a lookup like this, and the block that it finds starts with a check. ProcessorID only spills a part of the registers and
-  // stays in the block.
-  auto IsOutsideOfBlock = [](const FEX::HLE::ThreadStateObject* Thread) {
-    constexpr uint64_t ALL_GPRS_SPILLED = 0xFFFF;
-    const uint64_t Info = std::atomic_ref(Thread->Thread->CurrentFrame->InSyscallInfo).load();
-    return (Info & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0 || (Info & ALL_GPRS_SPILLED) == ALL_GPRS_SPILLED;
-  };
+  const uint32_t CallingTID = FHU::Syscalls::gettid();
 
   bool FirstTime = true;
   while (true) {
@@ -447,13 +440,15 @@ void ThreadManager::LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* C
       auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(ThreadCreationMutex, CallingThread);
       bool AllLeft = true;
       for (auto& Thread : Threads) {
-        if (Thread->Thread == CallingThread) {
+        // A thread that can't handle a fault yet, or anymore, isn't in a block. Its next check would end the process.
+        if (Thread->Thread == CallingThread || Thread->ThreadInfo.TID == CallingTID || !Thread->SignalInfo.CanHandleFaults) {
           continue;
         }
         if (FirstTime) {
           SignalDelegation->LeaveBlockAtNextCheck(Thread);
         }
-        AllLeft &= !Thread->SignalInfo.LeaveBlock || IsOutsideOfBlock(Thread);
+        // A paused thread can sleep for as long as a debugger wants. It leaves the block at its first check after that.
+        AllLeft &= !Thread->SignalInfo.LeaveBlock || Thread->IsOutsideOfBlock() || Thread->ThreadSleeping;
       }
       if (AllLeft) {
         return;

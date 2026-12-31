@@ -12,6 +12,7 @@ $end_info$
 #include "Common/FEXServerClient.h"
 #include "Common/FileMappingBaseAddress.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstring>
@@ -781,18 +782,42 @@ void SyscallHandler::InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState
   }
 }
 
-bool SyscallHandler::RemoveReadOnlyRange(uint64_t Base, uint64_t Size) {
-  const auto Range = FEXCore::Utils::ComputeSMCHostPageRange(Base, Size, GetSMCPageSize());
-  if (Range.Empty()) {
+bool SyscallHandler::IsReadOnlyRangeUsedLocked(uint64_t Begin, uint64_t End) const {
+  return (!ReadOnlyTableIntervals.Empty() && ReadOnlyTableIntervals.Intersect({Begin, End})) ||
+         std::ranges::any_of(ReadOnlyInvalidations, [&](const auto& Other) { return Other.Offset < End && Begin < Other.End; });
+}
+
+bool SyscallHandler::BeginReadOnlyInvalidation(FEXCore::Core::InternalThreadState* Thread, const ChangedRanges& Ranges) {
+  auto InlineLock = FEXCore::GuardSignalDeferringSectionWithFallback(InlineSMCMutex, Thread);
+  const auto IsUsed = [this](const ChangedRange& Changed) {
+    const auto Range = FEXCore::Utils::ComputeSMCHostPageRange(Changed.Base, Changed.Size, GetSMCPageSize());
+    return !Range.Empty() && IsReadOnlyRangeUsedLocked(Range.Base, Range.End);
+  };
+  if (std::ranges::none_of(Ranges, IsUsed)) {
     return false;
   }
 
-  std::unique_lock InlineLock(InlineSMCMutex);
-  if (ReadOnlyTableIntervals.Empty() || !ReadOnlyTableIntervals.Intersect({Range.Base, Range.End})) {
-    return false;
+  for (const auto& Changed : Ranges) {
+    const auto Range = FEXCore::Utils::ComputeSMCHostPageRange(Changed.Base, Changed.Size, GetSMCPageSize());
+    if (!Range.Empty()) {
+      ReadOnlyTableIntervals.Remove({Range.Base, Range.End});
+      ReadOnlyInvalidations.emplace_back(Range.Base, Range.End);
+    }
   }
-  ReadOnlyTableIntervals.Remove({Range.Base, Range.End});
   return true;
+}
+
+void SyscallHandler::EndReadOnlyInvalidation(FEXCore::Core::InternalThreadState* Thread, const ChangedRanges& Ranges) {
+  auto InlineLock = FEXCore::GuardSignalDeferringSectionWithFallback(InlineSMCMutex, Thread);
+  for (const auto& Changed : Ranges) {
+    const auto Range = FEXCore::Utils::ComputeSMCHostPageRange(Changed.Base, Changed.Size, GetSMCPageSize());
+    // Another thread can have added the same range. It doesn't matter which one of these goes.
+    const auto It =
+      std::ranges::find_if(ReadOnlyInvalidations, [&](const auto& Other) { return Other.Offset == Range.Base && Other.End == Range.End; });
+    if (!Range.Empty() && It != ReadOnlyInvalidations.end()) {
+      ReadOnlyInvalidations.erase(It);
+    }
+  }
 }
 
 static FEXCore::ExecutableFileSectionInfo BuildSectionInfo(const VMATracking::MappedResource& Resource, uint64_t Base, uint64_t Size) {
@@ -874,7 +899,8 @@ bool SyscallHandler::IsGuestRangeReadOnly(FEXCore::Core::InternalThreadState* Th
   }
 
   const auto PageRange = FEXCore::Utils::ComputeSMCHostPageRange(Address, Size, GetSMCPageSize());
-  if (!PageRange.Empty()) {
+  // Without SMC checks nothing is invalidated, so nothing would ever take the pages out again.
+  if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE && !PageRange.Empty()) {
     std::unique_lock InlineLock(InlineSMCMutex);
     ReadOnlyTableIntervals.Insert({PageRange.Base, PageRange.End});
   }
@@ -1466,7 +1492,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
       const auto PageRange = FEXCore::Utils::ComputeSMCHostPageRange(Base, ChangedLen, SMCPageSize);
       if (!PageRange.Empty()) {
         std::shared_lock InlineLock(InlineSMCMutex);
-        Invalidate = !ReadOnlyTableIntervals.Empty() && ReadOnlyTableIntervals.Intersect({PageRange.Base, PageRange.End});
+        Invalidate = IsReadOnlyRangeUsedLocked(PageRange.Base, PageRange.End);
       }
     }
 

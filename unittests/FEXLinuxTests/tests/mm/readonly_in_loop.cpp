@@ -6,17 +6,19 @@
 #include <atomic>
 #include <csignal>
 #include <cstdint>
+#include <functional>
 #include <sched.h>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 
 namespace {
-// The host can have pages of 16 KiB.
-constexpr size_t PageSize = 16384;
-struct alignas(PageSize) Page {
+// The size of a page is only known at runtime. Arm64 has at most 64 KiB, and the variables need fixed addresses on pages of their own.
+constexpr size_t MaxPageSize = 65536;
+struct alignas(MaxPageSize) Page {
   volatile uint32_t Value;
 };
+const size_t PageSize = sysconf(_SC_PAGESIZE);
 // Not in .bss, so that all pages are of the same mapping.
 Page Data {1};
 Page Ready {1};
@@ -26,10 +28,10 @@ Page Faulting {1};
 constexpr int WarmUp = 2000;
 // Only ends a loop that misses the change. That takes a second or two.
 constexpr uint32_t Limit = 1U << 30;
-constexpr int Rounds = 10;
 
 void Protect(Page& P, int Prot) {
-  REQUIRE(mprotect(&P, sizeof(P), Prot) == 0);
+  REQUIRE(PageSize <= MaxPageSize);
+  REQUIRE(mprotect(&P, PageSize, Prot) == 0);
 }
 
 // FEX only moves a load out of a loop that starts after the entry of its translated code, and leaving a loop can make it translate the start
@@ -100,7 +102,11 @@ __attribute__((noinline)) uint32_t WaitChange(uint32_t Old, uint32_t Count) {
   return Count;
 }
 
-void TestReady(uint32_t (*Wait)(uint32_t), int Prot) {
+void MakeDataWritable() {
+  mprotect(&Data, PageSize, PROT_READ | PROT_WRITE);
+}
+
+void TestReady(uint32_t (*Wait)(uint32_t), int Prot, uint32_t Rounds = 10, const std::function<void()>& MakeWritable = MakeDataWritable) {
   for (uint32_t i = 1; i <= Rounds; ++i) {
     Protect(Data, PROT_READ | PROT_WRITE);
     Data.Value = i;
@@ -120,9 +126,9 @@ void TestReady(uint32_t (*Wait)(uint32_t), int Prot) {
       sched_yield();
     }
     usleep(2000);
-    mprotect(&Data, sizeof(Data), PROT_READ | PROT_WRITE);
+    MakeWritable();
     Data.Value = i + 1;
-    mprotect(&Data, sizeof(Data), Prot);
+    mprotect(&Data, PageSize, Prot);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     Ready.Value = 1;
     Reader.join();
@@ -155,10 +161,10 @@ uint32_t WaitChangeWhile(auto&& Change) {
 }
 
 void ChangeInHandler(int) {
-  mprotect(&Data, sizeof(Data), PROT_READ | PROT_WRITE);
+  mprotect(&Data, PageSize, PROT_READ | PROT_WRITE);
   Data.Value = 2;
-  mprotect(&Data, sizeof(Data), PROT_READ);
-  mprotect(&Faulting, sizeof(Faulting), PROT_READ | PROT_WRITE);
+  mprotect(&Data, PageSize, PROT_READ);
+  mprotect(&Faulting, PageSize, PROT_READ | PROT_WRITE);
 }
 } // namespace
 
@@ -187,9 +193,36 @@ TEST_CASE("read-only memory in a loop: both threads on one processor") {
   REQUIRE(sched_setaffinity(0, sizeof(Old), &Old) == 0);
 }
 
+// The one that comes second has to wait for the reader, too.
+TEST_CASE("read-only memory in a loop: two threads make it writable") {
+  constexpr int Rounds = 100;
+  std::atomic<int> Started {};
+  std::atomic<int> Finished {};
+  std::thread Other {[&] {
+    for (int i = 1; i <= Rounds; ++i) {
+      while (Started != i) {
+        sched_yield();
+      }
+      MakeDataWritable();
+      Finished = i;
+    }
+  }};
+  TestReady(WaitReadyXMM<7>, PROT_READ, Rounds, [&] {
+    const int Round = Started + 1;
+    while (Finished != Round - 1) {
+      sched_yield();
+    }
+    Started = Round;
+    // So that each of them is the first one sometimes.
+    for (volatile int i = 0; i < Round * 20; i = i + 1) {}
+    MakeDataWritable();
+  });
+  Other.join();
+}
+
 TEST_CASE("read-only memory in a loop: made writable and changed") {
   CHECK(WaitChangeWhile<4>([] {
-          mprotect(&Data, sizeof(Data), PROT_READ | PROT_WRITE);
+          mprotect(&Data, PageSize, PROT_READ | PROT_WRITE);
           Data.Value = 2;
         }) != 0);
 }
@@ -198,7 +231,7 @@ TEST_CASE("read-only memory in a loop: replaced by another mapping") {
   auto New = static_cast<uint32_t*>(mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   REQUIRE(New != MAP_FAILED);
   *New = 2;
-  CHECK(WaitChangeWhile<5>([&] { mremap(New, PageSize, PageSize, MREMAP_MAYMOVE | MREMAP_FIXED, &Data); }) != 0);
+  CHECK(WaitChangeWhile<5>([&] { CHECK(mremap(New, PageSize, PageSize, MREMAP_MAYMOVE | MREMAP_FIXED, &Data) == &Data); }) != 0);
 }
 
 TEST_CASE("read-only memory in a loop: changed by the handler of a fault in the loop") {
@@ -209,9 +242,12 @@ TEST_CASE("read-only memory in a loop: changed by the handler of a fault in the 
     WaitChange<6>(1, 1);
   }
 
-  struct sigaction Act {};
+  struct sigaction Act {}, Old {};
   Act.sa_handler = ChangeInHandler;
-  REQUIRE(sigaction(SIGSEGV, &Act, nullptr) == 0);
-  Protect(Faulting, PROT_NONE);
-  CHECK(WaitChange<6>(1, Limit) != 0);
+  REQUIRE(sigaction(SIGSEGV, &Act, &Old) == 0);
+  const bool Protected = mprotect(&Faulting, PageSize, PROT_NONE) == 0;
+  const uint32_t Left = WaitChange<6>(1, Limit);
+  REQUIRE(sigaction(SIGSEGV, &Old, nullptr) == 0);
+  CHECK(Protected);
+  CHECK(Left != 0);
 }

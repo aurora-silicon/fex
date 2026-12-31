@@ -105,6 +105,10 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     // JIT code leaves the block. Other threads can set this, but only this one resets it.
     std::atomic<bool> LeaveBlock {};
 
+    // Set while the thread can handle a fault: from the end of SignalDelegator::RegisterTLSState to the start of UninstallTLSState. It only
+    // runs translated code in between. Other threads read this.
+    std::atomic<bool> CanHandleFaults {};
+
     // FEX's handlers need SIGSEGV and SIGBUS for faults, but the guest can also send these at any time. One that interrupts another handler
     // has to wait for the end of that, unless this is set. It's set while a handler accesses the guest's memory, and while guest code runs
     // on the stack for signals, which it does after a fault in a handler.
@@ -151,6 +155,15 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     int Signal {};
   };
   std::optional<GdbInfoStruct> GdbInfo;
+
+  // In a system call or a thunk, the thread has left its block, or it does so afterwards without using anything from before. The dispatcher
+  // also marks a lookup like this, and the block that it finds starts with a check. ProcessorID only spills a part of the registers and
+  // stays in the block.
+  bool IsOutsideOfBlock() const {
+    constexpr uint64_t ALL_GPRS_SPILLED = 0xFFFF;
+    const uint64_t Info = std::atomic_ref(Thread->CurrentFrame->InSyscallInfo).load();
+    return (Info & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0 || (Info & ALL_GPRS_SPILLED) == ALL_GPRS_SPILLED;
+  }
 
   int StatusCode {};
   // The thread has called SYS_exit. Guarded by ThreadCreationMutex.
@@ -360,7 +373,7 @@ public:
   }
 
   // Makes all other threads leave the blocks that they are in, and waits until they have. Call it after invalidating these blocks, without
-  // any locks.
+  // any locks. CallingThread can be nullptr, also if a guest thread calls this.
   void LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* CallingThread);
 
   const fextl::vector<FEX::HLE::ThreadStateObject*>* GetThreads() const {

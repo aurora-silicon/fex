@@ -1236,10 +1236,10 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
         if (ThreadObject->SignalInfo.LeaveBlock) {
           const uint64_t CheckPC = ArchHelpers::Context::GetPc(UContext);
           const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, CheckPC);
-          if (InJIT || IsAddressInDispatcher(CheckPC)) {
+          if (InJIT || IsAddressInDispatcher(CheckPC) || ThreadObject->IsOutsideOfBlock()) {
             ResetLeaveBlock(ThreadObject);
-            // A syscall or thunk doesn't go back to the block, so there is nothing left to do. If the page stayed protected, every check in
-            // the syscall's C++ code would fault for nothing.
+            // A syscall or thunk doesn't go back to the block, so there is nothing left to do, also if this is a check in its C++ code. If
+            // the page stayed protected, every later one there would fault for nothing.
             if (Thread->CurrentFrame->InSyscallInfo == 0) {
               if (InJIT) {
                 LeaveBlock(Thread, UContext, false);
@@ -1839,9 +1839,13 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
 
   // Get the current host signal mask
   ::syscall(SYS_rt_sigprocmask, 0, nullptr, &Thread->SignalInfo.CurrentSignalMask.Val, 8);
+
+  Thread->SignalInfo.CanHandleFaults = true;
 }
 
 void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
+  Thread->SignalInfo.CanHandleFaults = false;
+
   stack_t altstack {};
   altstack.ss_flags = SS_DISABLE;
 
