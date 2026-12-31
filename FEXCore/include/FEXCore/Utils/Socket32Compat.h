@@ -42,13 +42,14 @@ constexpr size_t MaxIovCount = 1024; // Linux UIO_MAXIOV
 // (4-byte larger cmsghdr + up to 4 bytes of 8-byte alignment padding), plus up
 // to 4 bytes of trailing slack for an unaligned final 32-bit cmsg.
 // SO_TIMESTAMPING is the exception. It grows from 36 to 64 bytes, 4 more than
-// the 8 for each 12 bytes cover. A message has at most one of these.
+// the 8 for each 12 bytes cover. The guest can also get a part of its last word,
+// so this starts with the first byte of that. A message has at most one of these.
 [[nodiscard]] inline size_t ComputeHostRecvControlSize(size_t GuestControlLen) {
   if (GuestControlLen < sizeof(CmsgHdr32)) {
     return 0;
   }
-  constexpr size_t TimestampingCmsgLen = sizeof(CmsgHdr32) + 6 * sizeof(int32_t);
-  const size_t TrailingSlack = GuestControlLen >= TimestampingCmsgLen ? 8 : 4;
+  constexpr size_t TimestampingLastWord = sizeof(CmsgHdr32) + 5 * sizeof(int32_t);
+  const size_t TrailingSlack = GuestControlLen > TimestampingLastWord ? 8 : 4;
   const size_t MaxCmsgs = GuestControlLen / sizeof(CmsgHdr32);
   if (GuestControlLen > std::numeric_limits<size_t>::max() - TrailingSlack ||
       MaxCmsgs > (std::numeric_limits<size_t>::max() - GuestControlLen - TrailingSlack) / 8) {
@@ -281,6 +282,10 @@ inline void CloseGuestScmRightsFDs(const uint8_t* GuestBuf, size_t GuestLen) {
 
 // SO_TIMESTAMP, SO_TIMESTAMPNS and SO_TIMESTAMPING have a time_t and a long for each time, which are 32-bit for the guest.
 // The variants for 64-bit time_t have other numbers and the same layout everywhere.
+// The libc's SCM_TIMESTAMP* depend on feature macros and on the size of time_t, so these are the kernel's numbers.
+constexpr int ScmTimestampOld = 29;    // SO_TIMESTAMP_OLD
+constexpr int ScmTimestampNsOld = 35;  // SO_TIMESTAMPNS_OLD
+constexpr int ScmTimestampingOld = 37; // SO_TIMESTAMPING_OLD
 constexpr size_t MaxTimestampWords = 6;
 
 // Returns how many longs the payload of a complete host cmsg has, or 0 if it isn't one of these timestamps.
@@ -289,9 +294,9 @@ constexpr size_t MaxTimestampWords = 6;
     return 0;
   }
   switch (Cmsg.cmsg_type) {
-  case SCM_TIMESTAMP:
-  case SCM_TIMESTAMPNS: return 2;
-  case SCM_TIMESTAMPING: return MaxTimestampWords;
+  case ScmTimestampOld:
+  case ScmTimestampNsOld: return 2;
+  case ScmTimestampingOld: return MaxTimestampWords;
   default: return 0;
   }
 }
@@ -323,13 +328,15 @@ constexpr size_t MaxTimestampWords = 6;
 
     int32_t Timestamp[MaxTimestampWords] {};
     if (const size_t Words = GetTimestampWords(*Cmsg)) {
-      // The host may have cut the last long. Its lower half is all that the guest gets.
-      const size_t Available = std::min(Words, (DataLen + sizeof(int32_t)) / sizeof(int64_t));
-      for (size_t i = 0; i < Available; ++i) {
-        std::memcpy(&Timestamp[i], DataPtr + i * sizeof(int64_t), sizeof(int32_t));
+      // The guest gets the lower half of each long. The host may have cut the last one, also inside of that half.
+      size_t GuestDataLen = 0;
+      for (size_t i = 0; i < Words && i * sizeof(int64_t) < DataLen; ++i) {
+        const size_t Size = std::min(sizeof(int32_t), DataLen - i * sizeof(int64_t));
+        std::memcpy(&Timestamp[i], DataPtr + i * sizeof(int64_t), Size);
+        GuestDataLen += Size;
       }
       DataPtr = reinterpret_cast<const uint8_t*>(Timestamp);
-      DataLen = Available * sizeof(int32_t);
+      DataLen = GuestDataLen;
     }
 
     const bool IsScmRights = (Cmsg->cmsg_level == SOL_SOCKET && Cmsg->cmsg_type == SCM_RIGHTS);

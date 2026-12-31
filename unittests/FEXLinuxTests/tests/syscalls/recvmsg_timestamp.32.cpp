@@ -20,9 +20,9 @@ constexpr int TIMESTAMPING = 37; // SO_TIMESTAMPING_OLD
 constexpr int RX_SOFTWARE_AND_SOFTWARE = (1 << 3) | (1 << 4);
 constexpr size_t HEADER = 12;
 
-int64_t Now() {
+int64_t Now(clockid_t Clock = CLOCK_REALTIME) {
   timespec Time;
-  REQUIRE(clock_gettime(CLOCK_REALTIME, &Time) == 0);
+  REQUIRE(clock_gettime(Clock, &Time) == 0);
   return Time.tv_sec * 1'000'000'000LL + Time.tv_nsec;
 }
 
@@ -30,7 +30,7 @@ struct Cmsg {
   uint32_t Len;
   int32_t Level;
   int32_t Type;
-  std::vector<int32_t> Data;
+  std::vector<int32_t> Data; // If the last word is cut, its other bytes are 0
 };
 
 struct Result {
@@ -70,6 +70,21 @@ struct Sockets {
     REQUIRE(syscall(SYS_setsockopt, RX, SOL_SOCKET, Option, &Value, sizeof(Value)) == 0);
   }
 
+  // The kernel turns these timestamps on in the background, and packets before that have none. Only a packet shows when
+  // it is done, so this waits in real time. The limit is for a kernel that never does it.
+  void EnableTimestamping() {
+    Enable(TIMESTAMPING, RX_SOFTWARE_AND_SOFTWARE);
+    const int64_t Deadline = Now(CLOCK_MONOTONIC) + 30'000'000'000LL;
+    for (;;) {
+      const auto R = Receive(128);
+      if (!R.Cmsgs.empty() && R.Cmsgs.back().Type == TIMESTAMPING) {
+        return;
+      }
+      REQUIRE(Now(CLOCK_MONOTONIC) < Deadline);
+      sched_yield();
+    }
+  }
+
   // Sends a byte to itself and receives it with a control buffer of this size
   Result Receive(size_t Size, Call How = Call::RecvMsg) {
     Result Out {};
@@ -101,11 +116,15 @@ struct Sockets {
     REQUIRE(Out.ControlLen <= Size);
     for (size_t Offset = 0; Offset + HEADER <= Out.ControlLen;) {
       Cmsg Entry {};
-      memcpy(&Entry, Control + Offset, HEADER);
+      memcpy(&Entry.Len, Control + Offset, 4);
+      memcpy(&Entry.Level, Control + Offset + 4, 4);
+      memcpy(&Entry.Type, Control + Offset + 8, 4);
       REQUIRE(Entry.Len >= HEADER);
       REQUIRE(Offset + Entry.Len <= Out.ControlLen);
-      Entry.Data.resize((Entry.Len - HEADER) / 4);
-      memcpy(Entry.Data.data(), Control + Offset + HEADER, Entry.Data.size() * 4);
+      Entry.Data.resize((Entry.Len - HEADER + 3) / 4);
+      if (!Entry.Data.empty()) {
+        memcpy(Entry.Data.data(), Control + Offset + HEADER, Entry.Len - HEADER);
+      }
       Offset += (Entry.Len + 3) & ~3U;
       Out.Cmsgs.push_back(Entry);
     }
@@ -140,13 +159,8 @@ TEST_CASE("SO_TIMESTAMPING: three pairs of 32-bit words") {
   for (size_t Size : {36, 128}) {
     CAPTURE(Size);
     Sockets S;
-    S.Enable(TIMESTAMPING, RX_SOFTWARE_AND_SOFTWARE);
-    // The kernel turns the timestamps on in the background. Packets before that have none.
-    auto R = S.Receive(Size);
-    while (R.ControlLen == 0) {
-      sched_yield();
-      R = S.Receive(Size);
-    }
+    S.EnableTimestamping();
+    const auto R = S.Receive(Size);
     CHECK_FALSE(R.Truncated);
     CHECK_FALSE(R.Overrun);
     CHECK(R.ControlLen == 36);
@@ -161,7 +175,7 @@ TEST_CASE("SO_TIMESTAMPING: three pairs of 32-bit words") {
 TEST_CASE("Both kinds fit into a buffer of exactly their size") {
   Sockets S;
   S.Enable(TIMESTAMP);
-  S.Enable(TIMESTAMPING, RX_SOFTWARE_AND_SOFTWARE);
+  S.EnableTimestamping();
   const auto R = S.Receive(20 + 36);
   CHECK_FALSE(R.Truncated);
   CHECK_FALSE(R.Overrun);
@@ -174,15 +188,33 @@ TEST_CASE("Both kinds fit into a buffer of exactly their size") {
 }
 
 TEST_CASE("A buffer that is too small gets the first part") {
-  for (size_t Size = HEADER; Size < 20; ++Size) {
-    CAPTURE(Size);
+  struct Kind {
+    int Option;
+    size_t FullSize;
+  };
+  for (const auto [Option, FullSize] : {Kind {TIMESTAMP, 20}, Kind {TIMESTAMPNS, 20}, Kind {TIMESTAMPING, 36}}) {
     Sockets S;
-    S.Enable(TIMESTAMP);
-    const auto R = S.Receive(Size);
-    CHECK(R.Truncated);
-    CHECK_FALSE(R.Overrun);
-    CHECK(R.ControlLen == Size);
-    REQUIRE(R.Cmsgs.size() == 1);
-    CHECK(R.Cmsgs[0].Len == Size);
+    if (Option == TIMESTAMPING) {
+      S.EnableTimestamping();
+    } else {
+      S.Enable(Option);
+    }
+    for (size_t Size = HEADER; Size < FullSize; ++Size) {
+      CAPTURE(Option, Size);
+      const auto R = S.Receive(Size);
+      CHECK(R.Truncated);
+      CHECK_FALSE(R.Overrun);
+      CHECK(R.ControlLen == Size);
+      REQUIRE(R.Cmsgs.size() == 1);
+      CHECK(R.Cmsgs[0].Len == Size);
+      CHECK(R.Cmsgs[0].Type == Option);
+      const auto& Data = R.Cmsgs[0].Data;
+      if (Size >= HEADER + 4) {
+        CHECK(Data[0] >= R.Before / 1'000'000'000);
+        CHECK(Data[0] <= R.After / 1'000'000'000);
+      }
+      // The other two times of SO_TIMESTAMPING are 0
+      CHECK(std::all_of(Data.begin() + std::min<size_t>(2, Data.size()), Data.end(), [](int32_t Value) { return Value == 0; }));
+    }
   }
 }
