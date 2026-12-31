@@ -1068,6 +1068,12 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
       if (Result == -1) {
         return -errno;
       }
+      // Like in GuestMunmap, the allocator has to know which addresses are free again: all old ones after a move, the end after a shrink.
+      const uint64_t OldAddress = reinterpret_cast<uint64_t>(old_address);
+      const uint64_t KeptSize = Result == OldAddress ? AlignedNewSize : 0;
+      if (OldAddress < 0x1'0000'0000ULL && KeptSize < AlignedOldSize && !(flags & MREMAP_DONTUNMAP)) {
+        Get32BitAllocator()->MarkUnmapped(reinterpret_cast<void*>(OldAddress + KeptSize), AlignedOldSize - KeptSize);
+      }
     } else {
       Result = reinterpret_cast<uint64_t>(Get32BitAllocator()->Mremap(old_address, old_size, new_size, flags, new_address));
       if (FEX::HLE::HasSyscallError(Result)) {
