@@ -1856,11 +1856,7 @@ uint64_t SyscallHandler::TrackShmdt(FEXCore::Core::InternalThreadState* Thread, 
 }
 
 void SyscallHandler::TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice) {
-  Size = FEXCore::Utils::AlignUpSMCPageSize(Size, GetSMCPageSize());
-  {
-    auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
-    // TODO
-  }
+  // Currently a no-op: avoid acquiring exclusive VMATracking.Mutex on hot allocator madvise storms.
 }
 
 } // namespace FEX::HLE
