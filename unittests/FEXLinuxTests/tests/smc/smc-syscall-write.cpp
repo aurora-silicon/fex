@@ -626,7 +626,7 @@ static bool SharedFutex2(uint8_t* Memory, const RunCode& Run) {
 }
 
 #ifdef __x86_64__
-// Reads a file. The kernel stores a key in the request. In 32 bit FEX doesn't convert the array of requests.
+// Reads a file. The kernel stores a key in the request. FEX has no aio for 32-bit programs.
 static bool SubmitRequest(struct iocb* Request, char* Buffer, const RunCode& Run) {
   aio_context_t Context {};
   if (syscall(SYS_io_setup, 1, &Context) != 0) {
