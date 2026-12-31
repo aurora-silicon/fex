@@ -234,11 +234,11 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(sched_getaffinity, Elements32(3, 2));
   SET(sched_rr_get_interval, Bytes(2, TIMESPEC));
   SET(sched_rr_get_interval_time64, Bytes(2, TIMESPEC64));
-  // In 32 bit this would have 2 bytes for each, but the host's call stores 4
-  SET(getgroups, Elements32(2, 1, 4));
+  // In 32 bit these three have 16-bit IDs, and FEX stores them
+  SET_X64(getgroups, Elements32(2, 1, 4));
+  SET_X64(getresuid, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
+  SET_X64(getresgid, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
   SET(getgroups32, Elements32(2, 1, 4));
-  SET(getresuid, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
-  SET(getresgid, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
   SET(getresuid32, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
   SET(getresgid32, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
   SET(capget, Bytes(1, 8), Bytes(2, 24));

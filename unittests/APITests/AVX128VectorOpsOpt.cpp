@@ -288,6 +288,7 @@ struct OptEnv {
       std::memcpy(&Frame->State.xmm.sse.data[i][0], In.YMM[i].data(), 16);
       std::memcpy(&Frame->State.avx_high[i][0], In.YMM[i].data() + 16, 16);
     }
+    Frame->AvxHighDirtyMask = 0xFFFF;
   }
 
   MachineState ReadOutputState() const {
@@ -879,7 +880,7 @@ TEST_CASE("AVX128 variable shifts, ALU folds, and SameHalves compute-once execut
   // Adversarial SameHalves guards:
   // 1) vinserti128 ymm2, ymm0, xmm2, 1 sets Low=xmm0 and High=xmm2 in the same op (must NOT treat ymm2 as SameHalves).
   // 2) vinserti128 ymm2, ymm2, xmm2, 1 followed by vinserti128 ymm2, ymm2, xmm0, 0 invalidates SameHalves.
-  // 3) Modifying xmm2 before vinserti128 ymm2, ymm2, xmm2, 1 DOES satisfy LastDefIndex[Low] < LastDefIndex[High].
+  // 3) Modifying xmm2 before vinserti128 ymm2, ymm2, xmm2, 1 is still SameHalves, as High gets the new value.
   {
     MachineState GuardIn {};
     GuardIn.YMM[0] = PackU32({1, 2, 3, 4, 100, 200, 300, 400});
@@ -912,7 +913,7 @@ TEST_CASE("AVX128 variable shifts, ALU folds, and SameHalves compute-once execut
     {
       fextl::vector<uint8_t> Code;
       EmitVPAddD(Code, false, 2, 0, 1);  // xmm2 = xmm0 + xmm1 (writes Low2)
-      EmitVInsertI128(Code, 2, 2, 2, 1); // ymm2 = [xmm2, xmm2] (LastDefIndex[Low2] < LastDefIndex[High2])
+      EmitVInsertI128(Code, 2, 2, 2, 1); // ymm2 = [xmm2, xmm2]
       EmitVPAddD(Code, true, 3, 2, 2);   // ymm3 = [2*(xmm0+xmm1), 2*(xmm0+xmm1)]
       EmitRet(Code);
       const auto Out = Env.ExecuteX86(Code, GuardIn);

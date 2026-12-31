@@ -988,6 +988,25 @@
           "Offset % 64 == 0",
           "Size % 64 == 0"
         ]
+      },
+      "ClearAvxHigh u16:$Mask": {
+        "Desc": [
+          "Zeros the State.avx_high[i] slots selected by Mask when !HostSupportsAVX256,",
+          "eliding the stores when AvxHighDirtyMask proves those slots are already zero"
+        ],
+        "HasSideEffects": true,
+        "EmitValidation": [
+          "Mask != 0"
+        ]
+      },
+      "MarkAvxHighDirty u16:$Mask": {
+        "Desc": [
+          "Marks the State.avx_high[i] slots selected by Mask as potentially non-zero in AvxHighDirtyMask"
+        ],
+        "HasSideEffects": true,
+        "EmitValidation": [
+          "Mask != 0"
+        ]
       }
     },
     "Atomic": {

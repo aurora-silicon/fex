@@ -365,6 +365,27 @@ DEF_OP(ExitFunction) {
           PtrOffset = FastMemSetOffset;
           break;
         }
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastFmodF:
+          PtrOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafFmodF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastExp2F:
+          PtrOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafExp2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastExpF:
+          PtrOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafExpF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastSinF:
+          PtrOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafSinF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastCosF:
+          PtrOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafCosF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastLog2F:
+          PtrOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafLog2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastAtan2F:
+          PtrOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafAtan2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          break;
         default:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
           break;

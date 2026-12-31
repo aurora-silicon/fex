@@ -28,6 +28,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -288,6 +289,7 @@ struct TestEnv {
   void SetYMM(unsigned Idx, std::array<uint8_t, 32> Val) {
     std::memcpy(Thread->CurrentFrame->State.xmm.sse.data[Idx], Val.data(), 16);
     std::memcpy(Thread->CurrentFrame->State.avx_high[Idx], Val.data() + 16, 16);
+    Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Idx);
   }
 
   std::array<uint8_t, 32> GetYMM(unsigned Idx) const {
@@ -340,6 +342,15 @@ void AppendVex3RMemRsi(fextl::vector<uint8_t>& Out, uint8_t Map, uint8_t PP, boo
 
 void AppendVpxor(fextl::vector<uint8_t>& Out, bool L256, uint8_t Dst, uint8_t Src1, uint8_t Src2) {
   AppendVex3RR(Out, 1, 1, L256, 0xEF, Dst, Src1, Src2);
+}
+
+void AppendVpaddd(fextl::vector<uint8_t>& Out, bool L256, uint8_t Dst, uint8_t Src1, uint8_t Src2) {
+  AppendVex3RR(Out, 1, 1, L256, 0xFE, Dst, Src1, Src2);
+}
+
+void AppendVpalignr(fextl::vector<uint8_t>& Out, bool L256, uint8_t Dst, uint8_t Src1, uint8_t Src2, uint8_t Imm8) {
+  AppendVex3RR(Out, 3, 1, L256, 0x0F, Dst, Src1, Src2);
+  Out.push_back(Imm8);
 }
 
 void AppendVmovdqa(fextl::vector<uint8_t>& Out, bool L256, uint8_t Dst, uint8_t Src) {
@@ -877,7 +888,19 @@ TEST_CASE("Crypto: AVX128 128-bit and 256-bit VAES round fusion disassembly", "[
     CHECK(CountContaining(Lines, "aese ") == 2);
     CHECK(CountContaining(Lines, "aesmc ") == 1);
     CHECK(CountContaining(Lines, "eor ") == 1);
-    CHECK(CountContaining(Lines, "movi ") == 0);
+    // Out-of-line ClearAvxHigh cold stub uses `movi vN.2d, #0x0; str/stp qN, [x28, #avx_high]`.
+    size_t HotMovi = 0;
+    for (size_t i = 0; i < Lines.size(); ++i) {
+      if (Lines[i].find("movi ") != fextl::string::npos) {
+        const bool IsAvxHighColdStub = i + 1 < Lines.size() &&
+                                       (Lines[i + 1].find("str q") != fextl::string::npos || Lines[i + 1].find("stp q") != fextl::string::npos) &&
+                                       Lines[i + 1].find("[x28, #") != fextl::string::npos;
+        if (!IsAvxHighColdStub) {
+          ++HotMovi;
+        }
+      }
+    }
+    CHECK(HotMovi == 0);
   }
 
   SECTION("256-bit vpxor + vaesenc + vaesenclast fuses both low and high 128-bit halves") {
@@ -906,6 +929,68 @@ TEST_CASE("Crypto: AVX128 128-bit and 256-bit VAES round fusion disassembly", "[
     CHECK(CountContaining(Lines, "aesimc ") == 2);
     CHECK(CountContaining(Lines, "eor ") == 2);
     CHECK(CountContaining(Lines, "movi ") == 0);
+  }
+
+  SECTION("256-bit vaesenc into a register with an unused vpxor fuses both halves") {
+    fextl::vector<uint8_t> Code;
+    AppendVpxor(Code, true, 6, 1, 3);
+    AppendVpxor(Code, true, 1, 6, 2);
+    AppendVaes(Code, true, 0xDC, 1, 6, 5);
+    Code.push_back(0xC3);
+
+    const auto& Lines = Env.CompileDisasm(Code, 3);
+    CHECK(CountContaining(Lines, "aese ") == 2);
+    CHECK(CountContaining(Lines, "movi ") == 0);
+  }
+
+  SECTION("256-bit vaesenc rounds merge a key whose source register was written before them") {
+    fextl::vector<uint8_t> Code;
+    AppendVinsertf128High(Code, 6, 5, 5);
+    AppendVmovdqa(Code, false, 5, 4);
+    AppendVaes(Code, true, 0xDC, 1, 0, 6);
+    AppendVaes(Code, true, 0xDC, 0, 1, 7);
+    AppendVaes(Code, true, 0xDC, 1, 0, 6);
+    Code.push_back(0xC3);
+
+    const auto& Lines = Env.CompileDisasm(Code, 5);
+    CHECK(CountContaining(Lines, "aese ") == 6);
+    CHECK(CountContaining(Lines, "eor ") == 4);
+  }
+
+  SECTION("AND/ANDN/OR merges if the upper half of a YMM register has one of the operands") {
+    fextl::vector<uint8_t> Code;
+    AppendVpxor(Code, true, 1, 1, 5);
+    AppendVpxor(Code, true, 3, 3, 5);
+    AppendVpxor(Code, true, 4, 4, 5);
+    AppendVex3RR(Code, 1, 1, true, 0xDB, 6, 1, 3); // vpand ymm6, ymm1, ymm3
+    AppendVex3RR(Code, 1, 1, true, 0xDF, 7, 1, 4); // vpandn ymm7, ymm1, ymm4
+    AppendVextractf128High(Code, 0, 6);
+    AppendVmovdqa(Code, true, 6, 1);
+    AppendVextractf128High(Code, 2, 7);
+    AppendLegacySseRR(Code, true, 0, 0xEB, 0, 2); // por xmm0, xmm2
+    AppendMovdqa(Code, 2, 5);
+    Code.push_back(0xC3);
+
+    const auto& Lines = Env.CompileDisasm(Code, 10);
+    CHECK(CountContaining(Lines, "bit ") + CountContaining(Lines, "bif ") + CountContaining(Lines, "bsl ") == 1);
+  }
+
+  SECTION("AND/ANDN/OR merges if both halves of the overwritten register have the AND") {
+    for (bool Is256 : {false, true}) {
+      CAPTURE(Is256);
+      fextl::vector<uint8_t> Code;
+      for (uint8_t Reg : {1, 2, 3}) {
+        AppendVex3RR(Code, 2, 1, true, 0x58, Reg, 0, Reg); // vpbroadcastd ymm, xmm
+      }
+      AppendVex3RR(Code, 1, 1, true, 0xDB, 4, 1, 2); // vpand ymm4, ymm1, ymm2
+      AppendVex3RR(Code, 1, 1, true, 0xDF, 5, 1, 3); // vpandn ymm5, ymm1, ymm3
+      AppendVinsertf128High(Code, 5, 5, 5);
+      AppendVex3RR(Code, 1, 1, Is256, 0xEB, 4, 4, 5); // vpor xmm4/ymm4, xmm4/ymm4, xmm5/ymm5
+      Code.push_back(0xC3);
+
+      const auto& Lines = Env.CompileDisasm(Code, 7);
+      CHECK(CountContaining(Lines, "bit ") + CountContaining(Lines, "bif ") + CountContaining(Lines, "bsl ") == 1);
+    }
   }
 
   SECTION("256-bit non-fusable memory key stays fault-safe (unfused)") {
@@ -2145,3 +2230,207 @@ TEST_CASE("Crypto: SHA256RNDS2 doesn't take a state that the guest rearranged fo
   CHECK(Env.GetXMM32(3) == RefSha256Rnds2(High[3], First, {Key[2], Key[3], Key[0], Key[0]}));
 }
 } // namespace Sha256Rounds
+
+// The register cache keeps the upper halves of YMM registers until the end of the block, so an instruction can get a value from there that
+// is older than the last write of the register that it was loaded from.
+TEST_CASE("Crypto: Merged instructions keep the values that upper halves of YMM registers have", "[StringCryptoArm64][Crypto][Exec]") {
+  using Half = std::array<uint32_t, 4>;
+  using YMM = std::array<Half, 2>;
+  TestEnv Env;
+  std::mt19937 Random {1};
+  std::array<YMM, 8> Regs;
+  for (size_t i = 0; i < Regs.size(); ++i) {
+    for (Half& Words : Regs[i]) {
+      std::generate(Words.begin(), Words.end(), [&] { return static_cast<uint32_t>(Random()); });
+    }
+    Env.SetYMM(i, std::bit_cast<std::array<uint8_t, 32>>(Regs[i]));
+  }
+  const auto Run = [&](fextl::vector<uint8_t> Code) {
+    Code.push_back(0xC3);
+    Env.LoadCode(Code);
+    Env.Run();
+  };
+  const auto RequireSHA = [&] {
+    if (!Env.Features.SupportsSHA) {
+      SKIP("Host CPU lacks FEAT_SHA2");
+    }
+  };
+  const auto RequireAES = [&] {
+    if (!Env.Features.SupportsAES) {
+      SKIP("Host CPU lacks FEAT_AES");
+    }
+  };
+  const auto High = [&](size_t Reg) {
+    return std::bit_cast<YMM>(Env.GetYMM(Reg))[1];
+  };
+  const auto Combine = [](const Half& A, const Half& B, auto Function) {
+    Half Result;
+    std::transform(A.begin(), A.end(), B.begin(), Result.begin(), Function);
+    return Result;
+  };
+  const auto Round = [](const Half& State, const Half& Key) {
+    return std::bit_cast<Half>(RefAesEnc(std::bit_cast<std::array<uint8_t, 16>>(State), std::bit_cast<std::array<uint8_t, 16>>(Key)));
+  };
+
+  fextl::vector<uint8_t> Code;
+  // The upper half of YMM6 is the sum that SHA256MSG2 gets.
+  const auto AppendSum = [&] {
+    AppendVpalignr(Code, false, 2, 3, 4, 4);
+    AppendVinsertf128High(Code, 1, 1, 2);
+    AppendVinsertf128High(Code, 7, 7, 0);
+    AppendVpaddd(Code, true, 6, 7, 1);
+  };
+  const Half Sum = Combine(Regs[0][0], Half {Regs[4][0][1], Regs[4][0][2], Regs[4][0][3], Regs[3][0][0]}, std::plus {});
+
+  SECTION("The sum before SHA256MSG2") {
+    RequireSHA();
+    AppendSum();
+    AppendVextractf128High(Code, 0, 6);
+    AppendSha256Msg2(Code, 0, 3);
+    Run(Code);
+    CHECK(High(6) == Sum);
+    CHECK(Env.GetXMM32(0) == RefSha256Msg2(Sum, Regs[3][0]));
+  }
+  SECTION("An older sum for SHA256MSG2") {
+    RequireSHA();
+    AppendSum();
+    AppendMovdqa(Code, 0, 5);
+    AppendVextractf128High(Code, 0, 6);
+    AppendVmovdqa(Code, true, 6, 5);
+    AppendSha256Msg2(Code, 0, 3);
+    Run(Code);
+    CHECK(Env.GetXMM32(0) == RefSha256Msg2(Sum, Regs[3][0]));
+  }
+  SECTION("The operands of SHA1MSG2") {
+    RequireSHA();
+    AppendSha1Msg1(Code, 4, 3);
+    AppendVinsertf128High(Code, 1, 1, 4);
+    AppendVinsertf128High(Code, 2, 2, 0);
+    AppendVpxor(Code, true, 6, 1, 2);
+    AppendVextractf128High(Code, 4, 6);
+    AppendSha1Msg2(Code, 4, 5);
+    Run(Code);
+    const Half Msg1 = Combine(Regs[4][0], Half {Regs[3][0][2], Regs[3][0][3], Regs[4][0][0], Regs[4][0][1]}, std::bit_xor {});
+    CHECK(High(1) == Msg1);
+    CHECK(Env.GetXMM32(4) == RefSha1Msg2(Combine(Msg1, Regs[0][0], std::bit_xor {}), Regs[5][0]));
+  }
+  SECTION("A sum for SHA1MSG2 without the result of SHA1MSG1") {
+    RequireSHA();
+    // YMM6 gets what SHA1MSG1 does to XMM0 and XMM1, and YMM5 gets the XOR of the older XMM0 with XMM2.
+    AppendVinsertf128High(Code, 4, 4, 0);
+    AppendVinsertf128High(Code, 5, 5, 1);
+    AppendVpalignr(Code, true, 6, 4, 5, 8);
+    AppendVpxor(Code, true, 6, 4, 6);
+    AppendVinsertf128High(Code, 7, 7, 2);
+    AppendVinsertf128High(Code, 5, 5, 0);
+    AppendVpxor(Code, true, 5, 5, 7);
+    AppendVextractf128High(Code, 0, 6);
+    AppendVmovdqa(Code, true, 6, 1);
+    AppendVextractf128High(Code, 0, 5);
+    AppendVmovdqa(Code, true, 5, 1);
+    AppendSha1Msg2(Code, 0, 3);
+    Run(Code);
+    CHECK(Env.GetXMM32(0) == RefSha1Msg2(Combine(Regs[0][0], Regs[2][0], std::bit_xor {}), Regs[3][0]));
+  }
+  SECTION("An older value for SHA1NEXTE") {
+    RequireSHA();
+    AppendVinsertf128High(Code, 1, 1, 2);
+    AppendPshufd(Code, 2, 3, 0x1B);
+    AppendVextractf128High(Code, 0, 1);
+    AppendSha1Nexte(Code, 0, 4);
+    Run(Code);
+    Half Expected = Regs[4][0];
+    Expected[3] += std::rotl(Regs[2][0][3], 30);
+    CHECK(Env.GetXMM32(0) == Expected);
+  }
+  SECTION("The AND before an OR") {
+    AppendVpxor(Code, true, 1, 1, 5);
+    AppendVpxor(Code, true, 3, 3, 5);
+    AppendVpxor(Code, true, 4, 4, 5);
+    AppendVex3RR(Code, 1, 1, true, 0xDB, 6, 1, 3); // vpand ymm6, ymm1, ymm3
+    AppendVex3RR(Code, 1, 1, true, 0xDF, 7, 1, 4); // vpandn ymm7, ymm1, ymm4
+    AppendVextractf128High(Code, 0, 6);
+    AppendVextractf128High(Code, 2, 7);
+    AppendLegacySseRR(Code, true, 0, 0xEB, 0, 2); // por xmm0, xmm2
+    Run(Code);
+    const Half A = Combine(Regs[1][1], Regs[5][1], std::bit_xor {});
+    const Half B = Combine(Regs[3][1], Regs[5][1], std::bit_xor {});
+    const Half C = Combine(Regs[4][1], Regs[5][1], std::bit_xor {});
+    const Half And = Combine(A, B, std::bit_and {});
+    CHECK(High(6) == And);
+    CHECK(Env.GetXMM32(0) == Combine(And, Combine(A, C, [](uint32_t Mask, uint32_t Value) { return ~Mask & Value; }), std::bit_or {}));
+  }
+  SECTION("The AES round before another one") {
+    RequireAES();
+    AppendVaes(Code, true, 0xDC, 5, 5, 2);
+    AppendVpaddd(Code, true, 6, 5, 7);
+    AppendVextractf128High(Code, 1, 5);
+    AppendVpxor(Code, true, 5, 0, 2);
+    AppendVaes(Code, false, 0xDC, 3, 1, 4);
+    AppendVaes(Code, false, 0xDC, 1, 3, 4);
+    Run(Code);
+    const Half First = Round(Regs[5][1], Regs[2][1]);
+    CHECK(High(6) == Combine(First, Regs[7][1], std::plus {}));
+    CHECK(Env.GetXMM32(1) == Round(Round(First, Regs[4][0]), Regs[4][0]));
+  }
+  SECTION("An older operand for AES") {
+    RequireAES();
+    AppendVinsertf128High(Code, 1, 1, 2);
+    AppendMovdqa(Code, 2, 5);
+    SECTION("XOR in the same register") {
+      AppendVpxor(Code, true, 3, 1, 4);
+      AppendVextractf128High(Code, 6, 3);
+      AppendVmovdqa(Code, true, 3, 1);
+      AppendLegacySseRR(Code, true, 0x38, 0xDC, 6, 7); // aesenc xmm6, xmm7
+      Run(Code);
+      CHECK(Env.GetXMM32(6) == Round(Combine(Regs[2][0], Regs[4][1], std::bit_xor {}), Regs[7][0]));
+    }
+    SECTION("XOR in another register") {
+      AppendVpxor(Code, true, 3, 1, 4);
+      AppendVextractf128High(Code, 6, 3);
+      AppendVmovdqa(Code, true, 3, 1);
+      AppendVaes(Code, false, 0xDC, 2, 6, 7);
+      Run(Code);
+      CHECK(Env.GetXMM32(2) == Round(Combine(Regs[2][0], Regs[4][1], std::bit_xor {}), Regs[7][0]));
+    }
+    SECTION("Key") {
+      AppendVaes(Code, true, 0xDC, 3, 4, 1);
+      AppendVextractf128High(Code, 6, 3);
+      AppendVmovdqa(Code, true, 3, 4);
+      AppendLegacySseRR(Code, true, 0x38, 0xDC, 6, 7); // aesenc xmm6, xmm7
+      Run(Code);
+      CHECK(Env.GetXMM32(6) == Round(Round(Regs[4][1], Regs[2][0]), Regs[7][0]));
+    }
+  }
+  SECTION("An older operand for PCLMULQDQ") {
+    if (!Env.Features.SupportsPMULL_128Bit) {
+      SKIP("Host CPU lacks FEAT_PMULL");
+    }
+    AppendVinsertf128High(Code, 1, 1, 2);
+    AppendVpshufd256(Code, 3, 1, 0x4E);
+    AppendMovdqa(Code, 2, 5);
+    AppendVextractf128High(Code, 4, 3);
+    AppendLegacySseRR(Code, true, 0x3A, 0x44, 6, 4, 0x10); // pclmulqdq xmm6, xmm4, 0x10
+    Run(Code);
+    const uint64_t A = std::bit_cast<std::array<uint64_t, 2>>(Regs[6][0])[0];
+    const uint64_t B = std::bit_cast<std::array<uint64_t, 2>>(Regs[2][0])[0];
+    std::array<uint64_t, 2> Product {};
+    for (int i = 0; i < 64; ++i) {
+      if ((B >> i) & 1) {
+        Product[0] ^= A << i;
+        Product[1] ^= i ? A >> (64 - i) : 0;
+      }
+    }
+    CHECK(Env.GetXMM32(6) == std::bit_cast<Half>(Product));
+  }
+  SECTION("Halves that were loaded from the same register at different times") {
+    AppendVinsertf128High(Code, 1, 1, 2);
+    AppendMovdqa(Code, 2, 5);
+    AppendVex3RR(Code, 3, 1, true, 0x06, 2, 2, 1); // vperm2f128 ymm2, ymm2, ymm1, 0x30
+    Code.push_back(0x30);
+    AppendVpaddd(Code, true, 3, 2, 2);
+    Run(Code);
+    CHECK(Env.GetXMM32(3) == Combine(Regs[5][0], Regs[5][0], std::plus {}));
+    CHECK(High(3) == Combine(Regs[2][0], Regs[2][0], std::plus {}));
+  }
+}

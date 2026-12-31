@@ -347,7 +347,7 @@ private:
   SlotMask ComputeZeroAtRegionEntry(uint32_t Header, const fextl::vector<TailSplitCandidate>* TailSplits = nullptr) const;
   SlotMask TraceZeroOut(const BlockInfo& Block, fextl::vector<uint8_t>& ZeroValues);
   void ComputeZeroIn(bool TraceStores = false);
-  void ComputeDeadIn();
+  void ComputeDeadIn(SlotMask Slots = AllSlots);
   void RemoveRedundantZeroes();
   void RemoveDeadStores();
   void NarrowRedundantContextClears();
@@ -1342,25 +1342,34 @@ void AVXHighPromotion::RemoveRedundantZeroes() {
   }
 }
 
-void AVXHighPromotion::ComputeDeadIn() {
-  for (const uint32_t ID : Layout) {
-    Blocks[ID].DeadIn = AllSlots;
+// Slots: Only computes it for these upper halves, and leaves it as it is for the others.
+void AVXHighPromotion::ComputeDeadIn(SlotMask Slots) {
+  for (auto& Block : Blocks) {
+    Block.DeadIn |= Slots;
   }
+
+  const auto Update = [&](BlockInfo& Block) -> bool {
+    // Everything is live when leaving the multiblock.
+    SlotMask Out = Block.NumSuccs == 0 ? 0 : AllSlots;
+    for (const uint32_t Succ : SuccsOf(Block)) {
+      Out &= Blocks[Succ].DeadIn;
+    }
+
+    const SlotMask In = (((Out & Block.DeadKeep) | Block.DeadGen) & Slots) | (Block.DeadIn & ~Slots);
+    const bool Changed = In != Block.DeadIn;
+    Block.DeadOut = (Out & Slots) | (Block.DeadOut & ~Slots);
+    Block.DeadIn = In;
+    return Changed;
+  };
 
   for (bool Changed = true; Changed;) {
     Changed = false;
+    // The blocks that the pass created aren't in the layout, and have the highest IDs.
+    for (uint32_t ID = Blocks.size(); ID-- > Layout.size();) {
+      Changed |= Update(Blocks[ID]);
+    }
     for (auto It = Layout.rbegin(); It != Layout.rend(); ++It) {
-      auto& Block = Blocks[*It];
-      // Everything is live when leaving the multiblock.
-      SlotMask Out = Block.NumSuccs == 0 ? 0 : AllSlots;
-      for (const uint32_t Succ : SuccsOf(Block)) {
-        Out &= Blocks[Succ].DeadIn;
-      }
-
-      const SlotMask In = (Out & Block.DeadKeep) | Block.DeadGen;
-      Changed |= In != Block.DeadIn;
-      Block.DeadOut = Out;
-      Block.DeadIn = In;
+      Changed |= Update(Blocks[*It]);
     }
   }
 }
@@ -1596,6 +1605,8 @@ void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopP
   SuccTargets.push_back(Header);
   Blocks[Entry].NumSuccs = 1;
   Blocks[Entry].HasFallthrough = true;
+  Blocks[Entry].DeadKeep = static_cast<SlotMask>(~Pins.Slots);
+  Blocks[Entry].DeadGen = EmitClear;
   Blocks[Entry].DeadIn = static_cast<SlotMask>((Blocks[Header].DeadIn & ~Pins.Slots) | EmitClear);
   Blocks[Entry].DeadOut = Blocks[Header].DeadIn;
   // Synthesized entry blocks only zero Clear slots and load/zero-init host pinned FPRs without
@@ -2441,7 +2452,9 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
     }
   }
 
+  SlotMask NeededZeroes {};
   for (size_t i = 0; i < Headers.size(); ++i) {
+    NeededZeroes |= Clear & HeaderZeroAtEntry[i];
     if (Pins.Count || (Clear & ~HeaderZeroAtEntry[i])) {
       AddLoopEntry(Headers[i], Clear, Pins, HeaderZeroAtEntry[i]);
     }
@@ -2453,6 +2466,11 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
   RemoveUnusedValues();
   for (const uint32_t ID : Loop) {
     Summarize(Blocks[ID]);
+  }
+  if (NeededZeroes) {
+    // The loop doesn't clear these anymore, because the context already has their zeroes on the way in. That makes them live there,
+    // so a region that gets pinned before the loop has to write them back.
+    ComputeDeadIn(NeededZeroes);
   }
   ZeroInValid = false;
   return Inner;

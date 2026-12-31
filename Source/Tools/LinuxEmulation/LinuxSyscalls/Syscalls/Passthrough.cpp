@@ -10,12 +10,16 @@ $end_info$
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
+#include "LinuxSyscalls/x32/Types.h"
+
+#include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <errno.h>
+#include <limits.h>
 #include <linux/io_uring.h>
 #include <linux/perf_event.h>
 #include <linux/userfaultfd.h>
@@ -368,20 +372,19 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(flock, 2);
   REGISTER_PASSTHROUGH_COMMON(fsync, 1);
   REGISTER_PASSTHROUGH_COMMON(fdatasync, 1);
-  REGISTER_PASSTHROUGH_COMMON(truncate, 2);
   REGISTER_PASSTHROUGH_COMMON(getcwd, 2);
   REGISTER_PASSTHROUGH_COMMON(chdir, 1);
   REGISTER_PASSTHROUGH_COMMON(fchdir, 1);
   REGISTER_PASSTHROUGH_COMMON(fchmod, 2);
-  REGISTER_PASSTHROUGH_COMMON(fchown, 3);
+  REGISTER_PASSTHROUGH_X64(fchown, 3);
   REGISTER_PASSTHROUGH_COMMON(umask, 1);
-  REGISTER_PASSTHROUGH_COMMON(getuid, 0);
+  REGISTER_PASSTHROUGH_X64(getuid, 0);
   REGISTER_PASSTHROUGH_COMMON(syslog, 3);
-  REGISTER_PASSTHROUGH_COMMON(getgid, 0);
-  REGISTER_SYSCALL_IMPL(setuid, RightsChange1<SYSCALL_DEF(setuid)>);
-  REGISTER_SYSCALL_IMPL(setgid, RightsChange1<SYSCALL_DEF(setgid)>);
-  REGISTER_PASSTHROUGH_COMMON(geteuid, 0);
-  REGISTER_PASSTHROUGH_COMMON(getegid, 0);
+  REGISTER_PASSTHROUGH_X64(getgid, 0);
+  REGISTER_SYSCALL_IMPL_X64(setuid, RightsChange1<SYSCALL_DEF(setuid)>);
+  REGISTER_SYSCALL_IMPL_X64(setgid, RightsChange1<SYSCALL_DEF(setgid)>);
+  REGISTER_PASSTHROUGH_X64(geteuid, 0);
+  REGISTER_PASSTHROUGH_X64(getegid, 0);
   // posix_spawn(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP) does setsid()
   // then setpgid(0, 0). The kernel returns EPERM because the process is
   // already a session leader, even when the requested group is already in
@@ -402,17 +405,17 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   });
   REGISTER_PASSTHROUGH_COMMON(getppid, 0);
   REGISTER_PASSTHROUGH_COMMON(setsid, 0);
-  REGISTER_SYSCALL_IMPL(setreuid, RightsChange2<SYSCALL_DEF(setreuid)>);
-  REGISTER_SYSCALL_IMPL(setregid, RightsChange2<SYSCALL_DEF(setregid)>);
-  REGISTER_PASSTHROUGH_COMMON(getgroups, 2);
-  REGISTER_SYSCALL_IMPL(setgroups, RightsChange2<SYSCALL_DEF(setgroups)>);
-  REGISTER_SYSCALL_IMPL(setresuid, RightsChange3<SYSCALL_DEF(setresuid)>);
-  REGISTER_PASSTHROUGH_COMMON(getresuid, 3);
-  REGISTER_SYSCALL_IMPL(setresgid, RightsChange3<SYSCALL_DEF(setresgid)>);
-  REGISTER_PASSTHROUGH_COMMON(getresgid, 3);
+  REGISTER_SYSCALL_IMPL_X64(setreuid, RightsChange2<SYSCALL_DEF(setreuid)>);
+  REGISTER_SYSCALL_IMPL_X64(setregid, RightsChange2<SYSCALL_DEF(setregid)>);
+  REGISTER_PASSTHROUGH_X64(getgroups, 2);
+  REGISTER_SYSCALL_IMPL_X64(setgroups, RightsChange2<SYSCALL_DEF(setgroups)>);
+  REGISTER_SYSCALL_IMPL_X64(setresuid, RightsChange3<SYSCALL_DEF(setresuid)>);
+  REGISTER_PASSTHROUGH_X64(getresuid, 3);
+  REGISTER_SYSCALL_IMPL_X64(setresgid, RightsChange3<SYSCALL_DEF(setresgid)>);
+  REGISTER_PASSTHROUGH_X64(getresgid, 3);
   REGISTER_PASSTHROUGH_COMMON(getpgid, 1);
-  REGISTER_SYSCALL_IMPL(setfsuid, RightsChange1<SYSCALL_DEF(setfsuid)>);
-  REGISTER_SYSCALL_IMPL(setfsgid, RightsChange1<SYSCALL_DEF(setfsgid)>);
+  REGISTER_SYSCALL_IMPL_X64(setfsuid, RightsChange1<SYSCALL_DEF(setfsuid)>);
+  REGISTER_SYSCALL_IMPL_X64(setfsgid, RightsChange1<SYSCALL_DEF(setfsgid)>);
   REGISTER_PASSTHROUGH_COMMON(getsid, 1);
   REGISTER_PASSTHROUGH_COMMON(capget, 2);
   REGISTER_SYSCALL_IMPL(capset, RightsChange2<SYSCALL_DEF(capset)>);
@@ -478,7 +481,6 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(epoll_create1, 1);
   REGISTER_PASSTHROUGH_COMMON(inotify_init1, 1);
   REGISTER_PASSTHROUGH_COMMON(fanotify_init, 2);
-  REGISTER_PASSTHROUGH_COMMON(fanotify_mark, 5);
   REGISTER_PASSTHROUGH_COMMON(prlimit_64, 4);
   REGISTER_PASSTHROUGH_COMMON(name_to_handle_at, 5);
   REGISTER_PASSTHROUGH_COMMON(open_by_handle_at, 3);
@@ -566,6 +568,7 @@ namespace x64 {
 #endif
       REGISTER_PASSTHROUGH_X64(io_uring_enter, 6);
     }
+    REGISTER_PASSTHROUGH_X64(truncate, 2);
     REGISTER_PASSTHROUGH_X64(ftruncate, 2);
     FEX::HLE::x64::RegisterSyscall(
       Handler, x64::SYSCALL_x64_ioctl, "ioctl",
@@ -661,6 +664,7 @@ namespace x64 {
     REGISTER_PASSTHROUGH_X64(fallocate, 4);
     REGISTER_PASSTHROUGH_X64(timerfd_settime, 4);
     REGISTER_PASSTHROUGH_X64(timerfd_gettime, 2);
+    REGISTER_PASSTHROUGH_X64(fanotify_mark, 5);
     FEX::HLE::x64::RegisterSyscall(
       Handler, x64::SYSCALL_x64_preadv, "preadv",
       [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec* iov, unsigned long iovcnt, unsigned long pos_l,
@@ -725,8 +729,95 @@ namespace x64 {
 #undef REGISTER_PASSTHROUGH_X64
 
 namespace x32 {
+  // The calls without "32" in the name have 16-bit IDs
+  template<int syscall_num>
+  static uint64_t GetID16(FEXCore::Core::CpuStateFrame* Frame) {
+    return ToID16(SyscallPassthrough0<syscall_num>(Frame));
+  }
+
+  template<int syscall_num>
+  static uint64_t GetResID16(FEXCore::Core::CpuStateFrame* Frame, compat_uid_t* real, compat_uid_t* effective, compat_uid_t* saved) {
+    std::array<uint32_t, 3> IDs {};
+    const uint64_t Result = LastSyscallRaw(Frame, syscall_num, reinterpret_cast<uint64_t>(&IDs[0]), reinterpret_cast<uint64_t>(&IDs[1]),
+                                           reinterpret_cast<uint64_t>(&IDs[2]));
+    if (Result != 0) {
+      return Result;
+    }
+    const std::array<compat_uid_t*, 3> Guest {real, effective, saved};
+    for (size_t i = 0; i < IDs.size(); ++i) {
+      const compat_uid_t ID = ToID16(IDs[i]);
+      if (!FaultSafeUserMemAccess::TryCopyToUser(Guest[i], &ID, sizeof(ID))) {
+        return -EFAULT;
+      }
+    }
+    return 0;
+  }
+
+  template<int syscall_num>
+  static uint64_t SetID16(FEXCore::Core::CpuStateFrame* Frame, uint64_t id) {
+    return RightsChange1<syscall_num>(Frame, FromID16(id));
+  }
+
+  template<int syscall_num>
+  static uint64_t SetReID16(FEXCore::Core::CpuStateFrame* Frame, uint64_t real, uint64_t effective) {
+    return RightsChange2<syscall_num>(Frame, FromID16(real), FromID16(effective));
+  }
+
+  template<int syscall_num>
+  static uint64_t SetResID16(FEXCore::Core::CpuStateFrame* Frame, uint64_t real, uint64_t effective, uint64_t saved) {
+    return RightsChange3<syscall_num>(Frame, FromID16(real), FromID16(effective), FromID16(saved));
+  }
+
+  static uint64_t FChown16(FEXCore::Core::CpuStateFrame* Frame, uint64_t fd, uint64_t owner, uint64_t group) {
+    return SyscallPassthrough3<SYSCALL_DEF(fchown)>(Frame, fd, FromID16(owner), FromID16(group));
+  }
+
+  static uint64_t GetGroups16(FEXCore::Core::CpuStateFrame* Frame, int size, compat_gid_t* list) {
+    // The host refuses a negative size. It never stores more than NGROUPS_MAX.
+    fextl::vector<gid_t> Groups(std::clamp(size, 0, NGROUPS_MAX));
+    const uint64_t Result = LastSyscallRaw(Frame, SYSCALL_DEF(getgroups), size, reinterpret_cast<uint64_t>(Groups.data()));
+    if (size == 0 || Result > -4096ULL) {
+      return Result;
+    }
+    fextl::vector<compat_gid_t> Groups16(Result);
+    std::transform(Groups.begin(), Groups.begin() + Result, Groups16.begin(), ToID16);
+    return FaultSafeUserMemAccess::TryCopyToUser(list, Groups16.data(), Result * sizeof(compat_gid_t)) ? Result : -EFAULT;
+  }
+
+  static uint64_t SetGroups16(FEXCore::Core::CpuStateFrame* Frame, uint32_t size, const compat_gid_t* list) {
+    // The host checks the rights first. So it also gets the calls that fail, with an address that is never valid.
+    uint64_t HostList = ~0ULL;
+    fextl::vector<gid_t> Groups;
+    if (size <= NGROUPS_MAX) {
+      fextl::vector<compat_gid_t> Groups16(size);
+      if (FaultSafeUserMemAccess::TryCopyFromUser(Groups16.data(), list, size * sizeof(compat_gid_t))) {
+        Groups.resize(size);
+        std::transform(Groups16.begin(), Groups16.end(), Groups.begin(), FromID16);
+        HostList = reinterpret_cast<uint64_t>(Groups.data());
+      }
+    }
+    return RightsChange2<SYSCALL_DEF(setgroups)>(Frame, size, HostList);
+  }
+
   void RegisterPassthrough(FEX::HLE::SyscallHandler* Handler) {
     RegisterCommon(Handler);
+    REGISTER_SYSCALL_IMPL_X32(getuid, GetID16<SYSCALL_DEF(getuid)>);
+    REGISTER_SYSCALL_IMPL_X32(getgid, GetID16<SYSCALL_DEF(getgid)>);
+    REGISTER_SYSCALL_IMPL_X32(geteuid, GetID16<SYSCALL_DEF(geteuid)>);
+    REGISTER_SYSCALL_IMPL_X32(getegid, GetID16<SYSCALL_DEF(getegid)>);
+    REGISTER_SYSCALL_IMPL_X32(getresuid, GetResID16<SYSCALL_DEF(getresuid)>);
+    REGISTER_SYSCALL_IMPL_X32(getresgid, GetResID16<SYSCALL_DEF(getresgid)>);
+    REGISTER_SYSCALL_IMPL_X32(setuid, SetID16<SYSCALL_DEF(setuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setgid, SetID16<SYSCALL_DEF(setgid)>);
+    REGISTER_SYSCALL_IMPL_X32(setfsuid, SetID16<SYSCALL_DEF(setfsuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setfsgid, SetID16<SYSCALL_DEF(setfsgid)>);
+    REGISTER_SYSCALL_IMPL_X32(setreuid, SetReID16<SYSCALL_DEF(setreuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setregid, SetReID16<SYSCALL_DEF(setregid)>);
+    REGISTER_SYSCALL_IMPL_X32(setresuid, SetResID16<SYSCALL_DEF(setresuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setresgid, SetResID16<SYSCALL_DEF(setresgid)>);
+    REGISTER_SYSCALL_IMPL_X32(getgroups, GetGroups16);
+    REGISTER_SYSCALL_IMPL_X32(setgroups, SetGroups16);
+    REGISTER_SYSCALL_IMPL_X32(fchown, FChown16);
     // 32-bit guests: iovec, msghdr and pointer-sized fields in the requests differ from arm64's.
     REGISTER_SYSCALL_IMPL_X32(io_uring_setup, UnimplementedSyscallSafe);
     REGISTER_SYSCALL_IMPL_X32(io_uring_enter, UnimplementedSyscallSafe);

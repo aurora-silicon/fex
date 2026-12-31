@@ -59,7 +59,6 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_FLOAT_F64TOIWITHMODE:
   case OP_FLOAT_FTOF:
   case OP_FLOAT_FROMGPR_S:
-  case OP_FLOAT_TOGPR_ZS:
   case OP_PUSHROUNDINGMODE:
   case OP_VBFCVTN:
   case OP_VBFCVTN2:
@@ -68,7 +67,6 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_VECTOR_FTOFINTERLEAVED:
   case OP_VECTOR_FTOI:
   case OP_VECTOR_FTOISIZED:
-  case OP_VECTOR_FTOZS:
   case OP_VECTOR_STOF:
   case OP_VFABS:
   case OP_VFADD:
@@ -274,9 +272,15 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
     } else {
       for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
         const auto Op = LazyAFPOps[IROp->Op];
-        if (Op.Effect != Effect::None) {
-          Block.First = Block.First == Effect::None ? Op.Effect : Block.First;
-          Block.Last = Op.Effect;
+        auto Eff = Op.Effect;
+        // Packed 64/128-bit NEON fcvtzs writes all lanes without FPCR.AH/NEP dependence;
+        // retain Effect::Needs for scalar-in-vector (FPCR.NEP=1) and unverified SVE256 forms.
+        if (IROp->Op == IR::OP_VECTOR_FTOZS && (IROp->Size == IROp->ElementSize || IROp->Size == IR::OpSize::i256Bit)) {
+          Eff = Effect::Needs;
+        }
+        if (Eff != Effect::None) {
+          Block.First = Block.First == Effect::None ? Eff : Block.First;
+          Block.Last = Eff;
         } else if (Op.IsJump) {
           RecordJump(IROp);
         }

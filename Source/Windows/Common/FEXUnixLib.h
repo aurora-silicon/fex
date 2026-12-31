@@ -51,6 +51,7 @@ void DeleteSHMStatsFile();
 
 void* MapFile(HANDLE FileHandle, uint64_t MapSize);
 void UnmapFile(void* Address, uint64_t MapSize);
+void AdviseRandomAccess(void* Address, uint64_t MapSize);
 
 // Returns the process pid when unixlib is available.
 // Or returns the process ID otherwise.

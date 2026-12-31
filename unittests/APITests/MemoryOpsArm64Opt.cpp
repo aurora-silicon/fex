@@ -329,6 +329,7 @@ struct MemOptEnv {
       State.xmm.sse.data[Reg][1] = Vals[1];
       State.avx_high[Reg][0] = Vals[2];
       State.avx_high[Reg][1] = Vals[3];
+      Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Reg);
     }
   }
 

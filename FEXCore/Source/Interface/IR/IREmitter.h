@@ -415,6 +415,7 @@ public:
 
   void ReplaceNodeArgument(Ref Node, uint8_t Arg, Ref NewArg);
 
+  // Also moves the write cursor to the node before, if it is at Node.
   void Remove(Ref Node);
   void RemovePostRA(Ref Node) {
     Node->Unlink(DualListData.ListBegin());

@@ -11,6 +11,13 @@ target_include_directories(wow64fex PRIVATE
   "${CMAKE_SOURCE_DIR}/Source/Windows/"
   "${CMAKE_SOURCE_DIR}/Source/")
 
+# Windows ntdll!RtlUnwind / Wow64KiUserCallbackDispatcher -> NtCallbackReturn
+# unwinds directly through HandleSyscallImpl -> SEHFrameTrampoline1Args.
+# Root CMakeLists disables async unwind tables globally on Clang >= 22.1 MinGW
+# for preserve_all fallbacks in FEXCore, which strips .pdata from Module.cpp
+# and breaks 32-bit WoW64 GUI callback unwinding.
+target_compile_options(wow64fex PRIVATE -fasynchronous-unwind-tables)
+
 target_link_libraries(wow64fex PRIVATE
   FEXCore_Base
   Common

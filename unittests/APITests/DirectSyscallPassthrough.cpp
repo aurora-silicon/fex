@@ -250,8 +250,13 @@ TEST_CASE("SyscallOutputs_32Bit") {
   CHECK(GetOutputs<false>({SYSCALL_x86__newselect, 33, 0x1000, 0x2000, 0x3000, 0x4000}) ==
         Outputs {{0x1000, 8, true}, {0x2000, 8, true}, {0x3000, 8, true}, {0x4000, 8, true}});
 
+  // FEX stores the 16-bit IDs of the old calls itself
+  CHECK(GetOutputs<false>({SYSCALL_x86_getgroups32, 10, 0x1000}) == Outputs {{0x1000, 40, true}});
+  CHECK(GetOutputs<false>({SYSCALL_x86_getgroups, 10, 0x1000}).empty());
+  CHECK(GetOutputs<false>({SYSCALL_x86_getresuid, 0x1000, 0x2000, 0x3000}).empty());
+  CHECK(GetOutputs<false>({SYSCALL_x86_getresgid, 0x1000, 0x2000, 0x3000}).empty());
+
   // These are the host's calls, which have other sizes than a 32-bit kernel
-  CHECK(GetOutputs<false>({SYSCALL_x86_getgroups, 10, 0x1000}) == Outputs {{0x1000, 40, true}});
   CHECK(GetOutputs<false>({SYSCALL_x86_msgrcv, 3, 0x1000, 100}) == Outputs {{0x1000, 100, true}, {0x1064, 8, true}});
   CHECK(GetOutputs<false>({SYSCALL_x86_get_mempolicy, 0x1000, 0x2000, 65}) == Outputs {{0x1000, 4, true}, {0x2000, 16, true}});
 

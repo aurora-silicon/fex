@@ -631,7 +631,7 @@ int main(int argc, char** argv, char** const envp) {
     if (Address != nullptr && UnmapSize != 0) {
       FEXCore::Allocator::munmap(Address, UnmapSize);
     }
-  });
+  }, [](void* Address, uint64_t Size) { ::madvise(Address, Size, MADV_RANDOM); });
 
   auto MemoryRegions = FEX::Allocator::InitMemoryRegions(Loader.Is64BitMode());
   auto Allocator = FEX::Allocator::InitAllocator(Loader.Is64BitMode());

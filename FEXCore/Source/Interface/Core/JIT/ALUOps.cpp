@@ -5189,7 +5189,8 @@ DEF_OP(VExtractToGPR) {
 }
 
 DEF_OP(Float_ToGPR_ZS) {
-  EnsureAFPActive();
+  // FP -> GPR fcvtzs writes a GPR (unaffected by FPCR.NEP) and produces identical
+  // values and FPSR flags under FPCR.AH=0/1.
   auto Op = IROp->C<IR::IROp_Float_ToGPR_ZS>();
 
   ARMEmitter::Register Dst = GetReg(Node);

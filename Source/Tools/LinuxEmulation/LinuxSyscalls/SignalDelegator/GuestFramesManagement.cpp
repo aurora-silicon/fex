@@ -161,6 +161,7 @@ static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
 void SignalDelegator::ResetFPUState(FEXCore::Core::CpuStateFrame* Frame) {
   memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm));
   memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
+  Frame->AvxHighDirtyMask = 0;
   memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
   Frame->State.FCW = 0x37F;
   Frame->State.AbridgedFTW = 0;

@@ -288,6 +288,7 @@ struct JITEnv {
       State.xmm.sse.data[Reg][1] = Val[1];
       State.avx_high[Reg][0] = Val[2];
       State.avx_high[Reg][1] = Val[3];
+      Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Reg);
     }
   }
 
@@ -745,7 +746,40 @@ TEST_CASE("AdvSIMDVPermVTest - split VPERMD and VPERMPS use repeated or zero hal
       Check(ReplaceLow, {Replacement[0], Replacement[1], Index[0], Index[1]}, Table, 2, false);
       Repeat.insert(Repeat.end(), {0xC4, 0xE3, 0x75, 0x38, 0xCC, 0x01}); // VINSERTI128 ymm1, ymm1, xmm4, 1
       Check(Repeat, {Index[0], Index[1], Replacement[0], Replacement[1]}, Table, 2, false);
+
+      // VINSERTI128 ymm1, ymm1, xmm1, 1. The upper half is a load of the same register, until that is written.
+      Repeat = {0xC4, 0xE3, 0x75, 0x38, 0xC9, 0x01};
+      Check(Repeat, {Index[0], Index[1], Index[0], Index[1]}, Table, 1, false);
+      Repeat.insert(Repeat.end(), {0x0F, 0x28, 0xCC}); // MOVAPS xmm1, xmm4
+      Check(Repeat, {Replacement[0], Replacement[1], Index[0], Index[1]}, Table, 2, false);
     }
+  }
+
+  // Both halves of the table are the same zero, but that is only known for the lower one. The halves of the indices are zero and all-ones.
+  for (bool IsPS : {false, true}) {
+    CAPTURE(IsPS);
+    fextl::vector<uint8_t> Code {
+      0xC5, 0xC5, 0xEF, 0xFF,             // VPXOR ymm7, ymm7, ymm7
+      0xC5, 0xCD, 0x76, 0xF6,             // VPCMPEQD ymm6, ymm6, ymm6
+      0xC4, 0xE3, 0x45, 0x46, 0xFE, 0x30, // VPERM2I128 ymm7, ymm7, ymm6, 0x30
+      0xC5, 0xE9, 0xEF, 0xD2,             // VPXOR xmm2, xmm2, xmm2
+      0xC4, 0xE3, 0x55, 0x38, 0xEA, 0x01, // VINSERTI128 ymm5, ymm5, xmm2, 1
+      0xC4, 0xE3, 0x7D, 0x39, 0xE9, 0x01, // VEXTRACTI128 xmm1, ymm5, 1
+      0xC5, 0xF9, 0x6F, 0xD3,             // VMOVDQA xmm2, xmm3
+      0xC4, 0xE3, 0x75, 0x46, 0xCD, 0x30, // VPERM2I128 ymm1, ymm1, ymm5, 0x30
+    };
+    if (IsPS) {
+      AppendVPermPSReg(Code, 4, 7, 1);
+    } else {
+      AppendVPermDReg(Code, 4, 7, 1);
+    }
+    Code.push_back(0xC3);
+    Env.LoadCode(Code);
+    Env.ResetRunState();
+    Env.SetYmm(3, Table);
+    Env.SetYmm(4, Table);
+    Env.Execute();
+    CHECK(Env.GetYmm(4) == YmmVal {});
   }
 
   // The final fixed XMM register can form a wrapping table pair with the first scratch register.

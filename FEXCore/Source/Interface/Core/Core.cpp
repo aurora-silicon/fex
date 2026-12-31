@@ -266,6 +266,7 @@ void ContextImpl::SpillPinnedVectorState(FEXCore::Core::InternalThreadState* Thr
   if (const auto* Range = FindPinnedVectorRange(GetBlockInfoFromHostPC(Thread, HostPC), HostPC)) {
     for (uint32_t i = 0; i < Range->Count; ++i) {
       memcpy(&Thread->CurrentFrame->State.avx_high[Range->Slot[i]][0], &HostFPRs[Range->VReg[i]], sizeof(__uint128_t));
+      Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Range->Slot[i]);
     }
   }
 }
@@ -396,6 +397,7 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
       ///< Matches what FEX wants with non-converged registers
       memcpy(Thread->CurrentFrame->State.xmm.sse.data, XMM_Low, MaximumRegisters * sizeof(__uint128_t));
       memcpy(Thread->CurrentFrame->State.avx_high, YMM_High, MaximumRegisters * sizeof(__uint128_t));
+      Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFF;
     }
   } else {
     // Only support SSE, no AVX here, even if requested.
@@ -636,6 +638,7 @@ void ContextImpl::ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, 
   Frame->SignalHandlerRefCounter = 0;
   Frame->HasSeccompFilter = 0;
   Frame->AFPActive = 0;
+  Frame->AvxHighDirtyMask = 0xFFFF;
 #ifdef _WIN32
   Frame->SuspendDoorbell = 0;
 #else
@@ -861,7 +864,7 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
       const bool HasInlinedLeaves = !BlockInfo->InlinedLeaves.empty();
       const uint64_t LastFoldedBranch = BlockInfo->LastFoldedBranch;
       const bool HardwareTSO = SupportsHardwareTSO;
-      const bool HasForceTSOInsts = !HardwareTSO && !ForceTSOInstructions.empty();
+      const bool HasForceTSOValidRanges = !HardwareTSO && !ForceTSOValidRanges.Empty();
       IR::ForceTSOMode CurrentForceTSO = IR::ForceTSOMode::NoOverride;
       OpDisp->SetForceTSO(IR::ForceTSOMode::NoOverride);
 
@@ -892,10 +895,10 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
 
         bool BlockInForceTSOValidRange = false;
         auto InstForceTSOIt = ForceTSOInstructions.end();
-        if (HasForceTSOInsts && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) [[unlikely]] {
+        if (HasForceTSOValidRanges && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) [[unlikely]] {
+          BlockInForceTSOValidRange = true;
           if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
             InstForceTSOIt = It;
-            BlockInForceTSOValidRange = true;
           }
         }
 
@@ -1069,7 +1072,7 @@ ContextImpl::GenerateIRResult ContextImpl::GenerateIR(FEXCore::Core::InternalThr
 
                     if (!HardwareTSO) {
                       IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
-                      if (HasForceTSOInsts && ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                      if (HasForceTSOValidRanges && ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
                         LeafForceTSO =
                           ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
                       } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
@@ -2151,6 +2154,20 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     offsetof(FEXCore::Core::InternalThreadState, FastLeafMemMove) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   constexpr size_t FastLeafMemSetOffset =
     offsetof(FEXCore::Core::InternalThreadState, FastLeafMemSet) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafFmodFOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafFmodF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafExp2FOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafExp2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafExpFOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafExpF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafSinFOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafSinF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafCosFOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafCosF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafLog2FOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafLog2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafAtan2FOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafAtan2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");
   static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760 && FastLeafTlsGetValueOffset % 8 == 0 &&
                   FastLeafTlsGetValueOffset <= 32760 && FastLeafGetCurrentThreadIdOffset % 8 == 0 &&
@@ -2161,8 +2178,8 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
                   FastLeafGetCurrentProcessOffset <= 32760 && FastLeafGetProcessHeapOffset % 8 == 0 && FastLeafGetProcessHeapOffset <= 32760,
                 "FastLeaf TEB/TLS offsets must fit scaled ldr immediate");
   static_assert(FastLeafMemMoveOffset % 8 == 0 && FastLeafMemMoveOffset <= 32760 && FastLeafMemSetOffset % 8 == 0 &&
-                  FastLeafMemSetOffset <= 32760,
-                "FastLeafMemMove/MemSet offsets must fit scaled ldr immediate");
+                  FastLeafMemSetOffset <= 32760 && FastLeafAtan2FOffset % 8 == 0 && FastLeafAtan2FOffset <= 32760,
+                "FastLeaf CRT offsets must fit scaled ldr immediate");
   constexpr size_t ExitECFusedBaseOffset =
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECFused) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECFusedBaseOffset % 8 == 0 && (ExitECFusedBaseOffset + (FEXCore::ARM64EC_FUSED_ENTRY_COUNT - 1) * sizeof(uint64_t)) <= 32760,
@@ -2204,6 +2221,13 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     .FastLeafGetProcessHeap = FastLeafGetProcessHeapOffset,
     .FastLeafMemMove = FastLeafMemMoveOffset,
     .FastLeafMemSet = FastLeafMemSetOffset,
+    .FastLeafFmodF = FastLeafFmodFOffset,
+    .FastLeafExp2F = FastLeafExp2FOffset,
+    .FastLeafExpF = FastLeafExpFOffset,
+    .FastLeafSinF = FastLeafSinFOffset,
+    .FastLeafCosF = FastLeafCosFOffset,
+    .FastLeafLog2F = FastLeafLog2FOffset,
+    .FastLeafAtan2F = FastLeafAtan2FOffset,
   };
   return CacheArm64ECNativeTrampolineWithOffsets(Frame, NativeECAddr, Offsets, &Frame->Thread->LastUncacheableNativeEC);
 }

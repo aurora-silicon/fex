@@ -235,6 +235,20 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
         offsetof(FEXCore::Core::InternalThreadState, FastLeafMemMove) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
       .FastLeafMemSet =
         offsetof(FEXCore::Core::InternalThreadState, FastLeafMemSet) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafFmodF =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafFmodF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafExp2F =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafExp2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafExpF =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafExpF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafSinF =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafSinF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafCosF =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafCosF) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafLog2F =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafLog2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafAtan2F =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafAtan2F) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
     };
     ARMEmitter::Emitter Emit(Ptr, Arm64ECTrampolineLayout::TotalAlignedSize);
     ReservedHeaderBytes = EmitArm64ECTrampolineIsland(Emit, Offsets);

@@ -802,13 +802,17 @@ DEF_OP(Vector_SToF) {
 }
 
 DEF_OP(Vector_FToZS) {
-  EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToZS>();
   const auto OpSize = IROp->Size;
 
   const auto ElementSize = Op->Header.ElementSize;
   const auto SubEmitSize = ConvertSubRegSize248(IROp);
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+  // Packed 64/128-bit NEON fcvtzs writes all lanes and does not depend on FPCR.AH/NEP.
+  // Retain the AFP guard for scalar-in-vector (FPCR.NEP=1) and unverified SVE256 forms.
+  if (OpSize == ElementSize || Is256Bit) {
+    EnsureAFPActive();
+  }
   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
 
   const auto Dst = GetVReg(Node);

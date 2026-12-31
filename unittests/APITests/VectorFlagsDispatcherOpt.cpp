@@ -276,6 +276,7 @@ struct JITEnv {
       State.xmm.sse.data[Reg][1] = Val[1];
       State.avx_high[Reg][0] = Val[2];
       State.avx_high[Reg][1] = Val[3];
+      Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFF;
     }
   }
 

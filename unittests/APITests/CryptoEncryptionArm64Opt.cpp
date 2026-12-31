@@ -290,6 +290,7 @@ struct TestEnv {
   void SetYMM(unsigned Idx, std::array<uint8_t, 32> Val) {
     std::memcpy(Thread->CurrentFrame->State.xmm.sse.data[Idx], Val.data(), 16);
     std::memcpy(Thread->CurrentFrame->State.avx_high[Idx], Val.data() + 16, 16);
+    Thread->CurrentFrame->AvxHighDirtyMask = 0xFFFF;
   }
 
   std::array<uint8_t, 32> GetYMM(unsigned Idx) const {
@@ -718,7 +719,7 @@ fextl::vector<uint8_t> BuildSha256Compress64Rounds() {
       EmitPalignr(C, 9, M2, 4);
       EmitPaddd(C, M0, 9);
       if (q == 5) {
-        // Overwrite TmpXMM (xmm9) before sha256msg2 to exercise PrevDef[TmpIndex] + dead palignr elision
+        // Overwrite xmm9 before sha256msg2, so the merge has to use its older value and removes the dead palignr
         EmitMovdqa(C, 9, 8);
       }
       EmitSha256Msg2(C, M0, M3);

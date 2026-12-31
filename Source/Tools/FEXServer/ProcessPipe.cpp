@@ -113,6 +113,9 @@ static void GetMaxFDs() {
 }
 
 static void CheckRaiseFDLimit() {
+  if (MaxFDs.rlim_cur == 0) {
+    GetMaxFDs();
+  }
   if (MaxFDs.rlim_cur == RLIM_INFINITY || MaxFDs.rlim_cur == 0) {
     return;
   }
@@ -122,11 +125,20 @@ static void CheckRaiseFDLimit() {
     return;
   }
 
+  // Re-sync actual open FD count lazily only when near the soft limit so closed FDs are accounted for.
+  GetMaxFDs();
+  if (MaxFDs.rlim_cur == RLIM_INFINITY || MaxFDs.rlim_cur == 0) {
+    return;
+  }
+  if (MaxFDs.rlim_cur > MAX_FD_DISTANCE && NumFilesOpened < (MaxFDs.rlim_cur - MAX_FD_DISTANCE)) {
+    return;
+  }
+
   if (MaxFDs.rlim_cur >= MaxFDs.rlim_max) {
     fprintf(stderr, "[FEXMountDaemon] Our open FD limit is already set to max and we are wanting to increase it\n");
     fprintf(stderr, "[FEXMountDaemon] FEXMountDaemon will now no longer be able to track new instances of FEX\n");
     fprintf(stderr, "[FEXMountDaemon] Current limit is %" PRIuMAX "(hard %" PRIuMAX ") FDs and we are at %zu\n", (uintmax_t)MaxFDs.rlim_cur,
-            (uintmax_t)MaxFDs.rlim_max, GetNumFilesOpen());
+            (uintmax_t)MaxFDs.rlim_max, NumFilesOpened.load());
     fprintf(stderr, "[FEXMountDaemon] Ask your administrator to raise your kernel's hard limit on open FDs\n");
     return;
   }
@@ -244,6 +256,9 @@ bool InitializeServerPipe() {
     return false;
   }
 
+  // Query initial FD limit and open FD count once at startup instead of walking /proc/self/fd per packet.
+  GetMaxFDs();
+
   return true;
 }
 
@@ -296,6 +311,8 @@ bool InitializeServerSocket(bool abstract) {
     }
 
     ++NumClients;
+    ++NumFilesOpened;
+    CheckRaiseFDLimit();
     Reactor.bind_handler(
       pollfd {
         .fd = FD,
@@ -540,9 +557,6 @@ static int RunOfflineCompiler(const char* CodeMap) {
 
 static bool HandleSocketData(fasio::tcp_socket& Socket) {
   std::vector<uint8_t> Data(1500);
-
-  // Get the current number of FDs of the process before we start handling sockets.
-  GetMaxFDs();
 
   int inFD = -1;
   fasio::mutable_buffer buffer = {std::as_writable_bytes(std::span(Data)), nullptr, &inFD};

@@ -411,6 +411,17 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     SYSCALL_ERRNO();
   });
 
+  // These two have 16-bit IDs
+  REGISTER_SYSCALL_IMPL_X32(chown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uint32_t owner, uint32_t group) -> uint64_t {
+    uint64_t Result = ::chown(pathname, FromID16(owner), FromID16(group));
+    SYSCALL_ERRNO();
+  });
+
+  REGISTER_SYSCALL_IMPL_X32(lchown, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uint32_t owner, uint32_t group) -> uint64_t {
+    uint64_t Result = ::lchown(pathname, FromID16(owner), FromID16(group));
+    SYSCALL_ERRNO();
+  });
+
   REGISTER_SYSCALL_IMPL_X32(chown32, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
     uint64_t Result = ::chown(pathname, owner, group);
     SYSCALL_ERRNO();
@@ -805,7 +816,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(
     fadvise64, [](FEXCore::Core::CpuStateFrame* Frame, int32_t fd, uint32_t offset_low, uint32_t offset_high, uint32_t len, int advice) -> uint64_t {
       uint64_t Offset = (uint64_t(offset_high) << 32) | offset_low;
-      uint64_t Result = ::posix_fadvise64(fd, Offset, len, advice);
+      uint64_t Result = ::syscall(SYSCALL_DEF(fadvise64), fd, Offset, static_cast<uint64_t>(len), advice);
       SYSCALL_ERRNO();
     });
 
@@ -814,7 +825,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                uint32_t len_high, int advice) -> uint64_t {
                               uint64_t Offset = (uint64_t(offset_high) << 32) | offset_low;
                               uint64_t Len = (uint64_t(len_high) << 32) | len_low;
-                              uint64_t Result = ::posix_fadvise64(fd, Offset, Len, advice);
+                              uint64_t Result = ::syscall(SYSCALL_DEF(fadvise64), fd, Offset, Len, advice);
                               SYSCALL_ERRNO();
                             });
 
@@ -950,6 +961,14 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                               SYSCALL_ERRNO();
                             });
 
+  REGISTER_SYSCALL_IMPL_X32(fanotify_mark,
+                            [](FEXCore::Core::CpuStateFrame* Frame, int fanotify_fd, uint32_t flags, uint32_t mask_low, uint32_t mask_high,
+                               int dirfd, const char* pathname) -> uint64_t {
+                              uint64_t Mask = (uint64_t(mask_high) << 32) | mask_low;
+                              uint64_t Result = ::syscall(SYSCALL_DEF(fanotify_mark), fanotify_fd, flags, Mask, dirfd, pathname);
+                              SYSCALL_ERRNO();
+                            });
+
   REGISTER_SYSCALL_IMPL_X32(
     vmsplice, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, unsigned long nr_segs, unsigned int flags) -> uint64_t {
       fextl::vector<iovec> Host_iovec;
@@ -959,6 +978,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       uint64_t Result = ::vmsplice(fd, Host_iovec.data(), nr_segs, flags);
       SYSCALL_ERRNO();
     });
+
+  REGISTER_SYSCALL_IMPL_X32(truncate, [](FEXCore::Core::CpuStateFrame* Frame, const char* path, compat_off_t length) -> uint64_t {
+    uint64_t Result = ::syscall(SYSCALL_DEF(truncate), path, static_cast<int64_t>(static_cast<int32_t>(length)));
+    SYSCALL_ERRNO();
+  });
 
   REGISTER_SYSCALL_IMPL_X32(ftruncate, [](FEXCore::Core::CpuStateFrame* Frame, int fd, compat_off_t length) -> uint64_t {
     uint64_t Result = ::syscall(SYSCALL_DEF(ftruncate), fd, static_cast<int64_t>(static_cast<int32_t>(length)));

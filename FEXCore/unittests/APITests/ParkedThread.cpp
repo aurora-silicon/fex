@@ -389,6 +389,7 @@ TEST_CASE("ParkedThread - gets the same state as a new thread") {
   Frame->HasSeccompFilter = 1;
   Frame->AFPActive = 1;
   Frame->SUDMode = 1;
+  Frame->AvxHighDirtyMask = 0;
   Frame->SUDOffset = 1;
   Frame->SUDLength = 1;
   Frame->L1VictimOffset = 16;
@@ -403,8 +404,8 @@ TEST_CASE("ParkedThread - gets the same state as a new thread") {
 
   // If this doesn't compile, CpuStateFrame has a new member. See if ResetParkedThread has to reset it, and check it here.
   const auto& [NewState, ReturningStackLocation, InSyscallInfo, SynchronousFaultData, SignalHandlerRefCounter, HasSeccompFilter, NewThread,
-               Pointers, AFPActive, SUDMode, SUDOffset, SUDLength, L1VictimOffset, SeenCodeDrops, CodeDropsPointer, DispatcherSerialize,
-               CompileHotBlock, UnlinkedExit] = *NewFrame;
+               Pointers, AFPActive, SUDMode, AvxHighDirtyMask, SUDOffset, SUDLength, L1VictimOffset, SeenCodeDrops, CodeDropsPointer,
+               DispatcherSerialize, CompileHotBlock, UnlinkedExit] = *NewFrame;
 
   CHECK(NewThread == New);
   CHECK(Frame->Thread == Env.Thread);
@@ -425,6 +426,7 @@ TEST_CASE("ParkedThread - gets the same state as a new thread") {
   CHECK(Frame->HasSeccompFilter == HasSeccompFilter);
   CHECK(Frame->AFPActive == AFPActive);
   CHECK(Frame->SUDMode == SUDMode);
+  CHECK(Frame->AvxHighDirtyMask == AvxHighDirtyMask);
   CHECK(Frame->SUDOffset == SUDOffset);
   CHECK(Frame->SUDLength == SUDLength);
   CHECK(Frame->L1VictimOffset == L1VictimOffset);

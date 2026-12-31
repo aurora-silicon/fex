@@ -214,6 +214,7 @@ struct MulAddTestEnv {
     auto& State = Thread->CurrentFrame->State;
     std::memcpy(&State.xmm.sse.data[Reg][0], Lanes.data(), 16);
     std::memcpy(&State.avx_high[Reg][0], Lanes.data() + 4, 16);
+    Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Reg);
   }
 
   std::array<uint32_t, 8> GetYMM32(size_t Reg) const {

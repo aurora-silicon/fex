@@ -310,12 +310,43 @@ DEF_OP(LoadContextPair) {
   }
 }
 
+static uint16_t AvxHighSlotMaskForRange(uint32_t Offset, uint32_t AccessBytes) {
+  constexpr uint32_t AvxHighStart = offsetof(FEXCore::Core::CPUState, avx_high);
+  constexpr uint32_t AvxHighEnd = AvxHighStart + sizeof(FEXCore::Core::CPUState::avx_high);
+  if (AccessBytes == 0 || Offset >= AvxHighEnd || Offset + AccessBytes <= AvxHighStart) {
+    return 0;
+  }
+  const uint32_t Begin = std::max(Offset, AvxHighStart) - AvxHighStart;
+  const uint32_t End = std::min(Offset + AccessBytes, AvxHighEnd) - AvxHighStart;
+  const uint32_t FirstSlot = Begin / 16U;
+  const uint32_t LastSlot = (End - 1U) / 16U;
+  uint16_t Mask = 0;
+  for (uint32_t Slot = FirstSlot; Slot <= LastSlot; ++Slot) {
+    Mask |= static_cast<uint16_t>(1U << Slot);
+  }
+  return Mask;
+}
+
 DEF_OP(StoreContext) {
   if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
     return;
   }
   const auto Op = IROp->C<IR::IROp_StoreContext>();
   const auto OpSize = IROp->Size;
+
+  if (!HostSupportsAVX256) {
+    const uint16_t SlotMask = AvxHighSlotMaskForRange(Op->Offset, IR::OpSizeToSize(OpSize));
+    if (SlotMask != 0) {
+      bool KnownZero = false;
+      if (Op->Class == IR::RegClass::GPR) {
+        uint64_t Const {};
+        KnownZero = IsInlineConstant(Op->Value, &Const) && Const == 0;
+      }
+      if (!KnownZero) {
+        MarkAvxHighDirty(SlotMask);
+      }
+    }
+  }
 
   if (Op->Class == IR::RegClass::GPR) {
     auto Src = GetZeroableReg(Op->Value);
@@ -346,11 +377,33 @@ DEF_OP(StoreContext) {
 }
 
 DEF_OP(StoreContextPair) {
+  const auto Op = IROp->C<IR::IROp_StoreContextPair>();
+  const auto OpSize = IROp->Size;
+
+  if (!HostSupportsAVX256) {
+    const uint32_t ElemBytes = IR::OpSizeToSize(OpSize);
+    auto IsKnownZero = [&](IR::OrderedNodeWrapper Val) -> bool {
+      if (Op->Class == IR::RegClass::GPR) {
+        uint64_t Const {};
+        return IsInlineConstant(Val, &Const) && Const == 0;
+      }
+      return false;
+    };
+    uint16_t SlotMask = 0;
+    if (!IsKnownZero(Op->Value1)) {
+      SlotMask |= AvxHighSlotMaskForRange(Op->Offset, ElemBytes);
+    }
+    if (!IsKnownZero(Op->Value2)) {
+      SlotMask |= AvxHighSlotMaskForRange(Op->Offset + ElemBytes, ElemBytes);
+    }
+    if (SlotMask != 0) {
+      MarkAvxHighDirty(SlotMask);
+    }
+  }
+
   if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantALUOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
     return;
   }
-  const auto Op = IROp->C<IR::IROp_StoreContextPair>();
-  const auto OpSize = IROp->Size;
 
   if (Op->Class == IR::RegClass::GPR) {
     auto Src1 = GetZeroableReg(Op->Value1);
@@ -545,6 +598,14 @@ DEF_OP(StoreContextIndexed) {
   }
   const auto Op = IROp->C<IR::IROp_StoreContextIndexed>();
   const auto OpSize = IROp->Size;
+
+  if (!HostSupportsAVX256) {
+    constexpr uint32_t AvxHighStart = offsetof(FEXCore::Core::CPUState, avx_high);
+    constexpr uint32_t AvxHighEnd = AvxHighStart + sizeof(FEXCore::Core::CPUState::avx_high);
+    if (Op->BaseOffset >= AvxHighStart && Op->BaseOffset < AvxHighEnd) {
+      MarkAvxHighDirty(0xFFFFU);
+    }
+  }
 
   const auto Index = GetReg(Op->Index);
 
@@ -995,20 +1056,25 @@ DEF_OP(LoadDF) {
 
 DEF_OP(ContextClear) {
   auto Op = IROp->C<IR::IROp_ContextClear>();
-  if (CTX->HostFeatures.PreferZVAForVZero) {
-    // We can use CLZero directly when hardware supports it.
-    // Provides a fairly generous speed-up on Ampere1A hardware.
-    // TODO: When FEAT_MOPS hardware ships, test memset using MOPS.
-    for (size_t i = 0; i < Op->Size; i += 64) {
-      add(ARMEmitter::Size::i64Bit, TMP1, STATE.R(), Op->Offset + i);
-      dc(ARMEmitter::DataCacheOperation::ZVA, TMP1);
-    }
-  } else {
-    movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
-    for (size_t i = 0; i < Op->Size; i += 32) {
-      stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP1.Q(), STATE.R(), Op->Offset + i);
+  if (!HostSupportsAVX256) {
+    constexpr uint32_t AvxHighStart = offsetof(FEXCore::Core::CPUState, avx_high);
+    constexpr uint32_t AvxHighEnd = AvxHighStart + sizeof(FEXCore::Core::CPUState::avx_high);
+    if (Op->Offset >= AvxHighStart && Op->Offset + Op->Size <= AvxHighEnd) {
+      EmitClearAvxHigh(AvxHighSlotMaskForRange(Op->Offset, Op->Size));
+      return;
     }
   }
+  EmitContextClearStores(Op->Offset, Op->Size);
+}
+
+DEF_OP(ClearAvxHigh) {
+  const auto Op = IROp->C<IR::IROp_ClearAvxHigh>();
+  EmitClearAvxHigh(Op->Mask);
+}
+
+DEF_OP(MarkAvxHighDirty) {
+  const auto Op = IROp->C<IR::IROp_MarkAvxHighDirty>();
+  MarkAvxHighDirty(Op->Mask);
 }
 
 ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
@@ -1306,10 +1372,9 @@ DEF_OP(LoadMemTSO) {
     }
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
     }
-    if (CTX->IsVectorAtomicTSOEnabled()) {
-      // Half-barrier.
-      dmb(ARMEmitter::BarrierScope::ISHLD);
-    }
+    // OP_LOADMEMTSO is only emitted when FPR TSO is required (either VectorTSOEnabled
+    // or an explicit ForceEnabled volatile access). Always emit the acquire half-barrier.
+    dmb(ARMEmitter::BarrierScope::ISHLD);
   }
 }
 
@@ -3353,10 +3418,9 @@ DEF_OP(StoreMemTSO) {
       }
     }
   } else {
-    if (CTX->IsVectorAtomicTSOEnabled()) {
-      // Half-Barrier.
-      dmb(ARMEmitter::BarrierScope::ISH);
-    }
+    // OP_STOREMEMTSO is only emitted when FPR TSO is required (either VectorTSOEnabled
+    // or an explicit ForceEnabled volatile access). Always emit the release half-barrier.
+    dmb(ARMEmitter::BarrierScope::ISH);
     const auto Src = GetVReg(Op->Value);
     const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
     switch (OpSize) {

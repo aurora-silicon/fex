@@ -1781,6 +1781,13 @@ struct Arm64ECFastLeafAddresses {
   uint64_t FastLeafMemSet {};
   uint64_t FastLeafMemSetFaultStart {};
   uint64_t FastLeafMemSetFaultEnd {};
+  uint64_t FastLeafFmodF {};
+  uint64_t FastLeafExp2F {};
+  uint64_t FastLeafExpF {};
+  uint64_t FastLeafSinF {};
+  uint64_t FastLeafCosF {};
+  uint64_t FastLeafLog2F {};
+  uint64_t FastLeafAtan2F {};
   uint64_t LeafFallbackEC {};
   uint64_t LeafSavedArgsFaultFallbackEC {};
   uint64_t DirectLeafFallbackEC {};
