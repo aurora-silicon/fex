@@ -600,7 +600,8 @@ void Dispatcher::EmitDispatcher() {
 
       // Mark InSyscallInfo so Pause/Stop/GDB signals know GPRs are already in Frame->State
       // while static FPRs (v16..v31) remain live in hardware registers / ucontext.
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0xFFFFULL | FEXCore::Core::CpuStateFrame::SRA_FPR_UNSPILLED);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1,
+                   0xFFFFULL | FEXCore::Core::CpuStateFrame::SRA_FPR_UNSPILLED | FEXCore::Core::CpuStateFrame::IN_BLOCK_LOOKUP);
       str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
 
       ldr(ARMEmitter::XReg::x0, &l_CTX);
