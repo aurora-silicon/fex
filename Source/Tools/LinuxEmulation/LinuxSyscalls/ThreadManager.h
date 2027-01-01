@@ -105,8 +105,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     // JIT code leaves the block. Other threads can set this, but only this one resets it.
     std::atomic<bool> LeaveBlock {};
 
-    // Set while the thread can handle a fault: from the end of SignalDelegator::RegisterTLSState to the start of UninstallTLSState. It only
-    // runs translated code in between. Other threads read this.
+    // Set while other threads can make this one leave its block, which needs a signal stack: from the end of
+    // SignalDelegator::RegisterTLSState until ThreadManager::EndLeaveRequests. The thread only runs translated code in between.
     std::atomic<bool> CanHandleFaults {};
 
     // FEX's handlers need SIGSEGV and SIGBUS for faults, but the guest can also send these at any time. One that interrupts another handler
@@ -163,6 +163,12 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     constexpr uint64_t ALL_GPRS_SPILLED = 0xFFFF;
     const uint64_t Info = std::atomic_ref(Thread->CurrentFrame->InSyscallInfo).load();
     return (Info & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0 || (Info & ALL_GPRS_SPILLED) == ALL_GPRS_SPILLED;
+  }
+
+  // The same without the lookup. That can return a block which has just been invalidated, so the thread still has to handle LeaveBlock
+  // after it.
+  bool IsInSyscallOrThunk() const {
+    return IsOutsideOfBlock() && (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_BLOCK_LOOKUP) == 0;
   }
 
   int StatusCode {};
@@ -375,6 +381,10 @@ public:
   // Makes all other threads leave the blocks that they are in, and waits until they have. Call it after invalidating these blocks, without
   // any locks. CallingThread can be nullptr, also if a guest thread calls this.
   void LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* CallingThread);
+
+  // From here on, LeaveInvalidatedBlocks leaves the calling thread alone. An ending thread calls this before it blocks SIGSEGV or gives up
+  // its signal stack, because it can't handle the fault of a check after that.
+  void EndLeaveRequests(FEX::HLE::ThreadStateObject* Thread);
 
   const fextl::vector<FEX::HLE::ThreadStateObject*>* GetThreads() const {
     return &Threads;

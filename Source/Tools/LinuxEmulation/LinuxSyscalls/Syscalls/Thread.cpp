@@ -133,6 +133,7 @@ static void* ThreadHandler(void* Data) {
   Handler->StartRunningResponse.NotifyOne();
 
   CTX->ExecuteThread(Thread->Thread);
+  FEX::HLE::_SyscallHandler->TM.EndLeaveRequests(Thread);
   // Mask all signals before uninstalling TLS and unmapping the signal altstack so an
   // asynchronous signal cannot enter SignalHandlerThunk and fault in GetThreadFromAltStack.
   constexpr uint64_t AllSignals = ~0ULL;
@@ -584,6 +585,8 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     if (FEX::HLE::_SyscallHandler->TM.ExitThread(ThreadObject)) {
       ExitProcess(Frame, status);
     }
+
+    FEX::HLE::_SyscallHandler->TM.EndLeaveRequests(ThreadObject);
 
     // Mask all signals on the host as well before uninstalling TLS and unmapping the signal altstack so an
     // asynchronous signal cannot enter SignalHandlerThunk and fault in GetThreadFromAltStack.

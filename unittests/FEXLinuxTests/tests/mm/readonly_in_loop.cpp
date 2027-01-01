@@ -106,8 +106,11 @@ void MakeDataWritable() {
   mprotect(&Data, PageSize, PROT_READ | PROT_WRITE);
 }
 
-void TestReady(uint32_t (*Wait)(uint32_t), int Prot, uint32_t Rounds = 10, const std::function<void()>& MakeWritable = MakeDataWritable) {
+void TestReady(
+  uint32_t (*Wait)(uint32_t), int Prot, uint32_t Rounds = 10, const std::function<void()>& MakeWritable = MakeDataWritable,
+  const std::function<void()>& BeforeRound = [] {}) {
   for (uint32_t i = 1; i <= Rounds; ++i) {
+    BeforeRound();
     Protect(Data, PROT_READ | PROT_WRITE);
     Data.Value = i;
     Protect(Data, Prot);
@@ -182,15 +185,24 @@ TEST_CASE("read-only memory in a loop: executable") {
 
 // The kernel often stops the reader in the middle of a round here, and lets the writer do everything before the reader goes on.
 TEST_CASE("read-only memory in a loop: both threads on one processor") {
-  cpu_set_t Old, One;
-  REQUIRE(sched_getaffinity(0, sizeof(Old), &Old) == 0);
+  struct Affinity {
+    cpu_set_t Old;
+    Affinity() {
+      REQUIRE(sched_getaffinity(0, sizeof(Old), &Old) == 0);
+    }
+    // Also if a check in the test ends it early.
+    ~Affinity() {
+      sched_setaffinity(0, sizeof(Old), &Old);
+    }
+  } Restore;
+
+  cpu_set_t One;
   CPU_ZERO(&One);
   CPU_SET(sched_getcpu(), &One);
   REQUIRE(sched_setaffinity(0, sizeof(One), &One) == 0);
   for (int i = 0; i < 5; ++i) {
     TestReady(WaitReadyXMM<3>, PROT_READ);
   }
-  REQUIRE(sched_setaffinity(0, sizeof(Old), &Old) == 0);
 }
 
 // The one that comes second has to wait for the reader, too.
@@ -198,26 +210,33 @@ TEST_CASE("read-only memory in a loop: two threads make it writable") {
   constexpr int Rounds = 100;
   std::atomic<int> Started {};
   std::atomic<int> Finished {};
-  std::thread Other {[&] {
+  // Stops and joins by itself, also if a check in TestReady ends the test early.
+  std::jthread Other {[&](std::stop_token Stop) {
     for (int i = 1; i <= Rounds; ++i) {
       while (Started != i) {
+        if (Stop.stop_requested()) {
+          return;
+        }
         sched_yield();
       }
       MakeDataWritable();
       Finished = i;
     }
   }};
-  TestReady(WaitReadyXMM<7>, PROT_READ, Rounds, [&] {
-    const int Round = Started + 1;
-    while (Finished != Round - 1) {
-      sched_yield();
-    }
-    Started = Round;
-    // So that each of them is the first one sometimes.
-    for (volatile int i = 0; i < Round * 20; i = i + 1) {}
-    MakeDataWritable();
-  });
-  Other.join();
+  TestReady(
+    WaitReadyXMM<7>, PROT_READ, Rounds,
+    [&] {
+      const int Round = ++Started;
+      // So that each of them is the first one sometimes.
+      for (volatile int i = 0; i < Round * 20; i = i + 1) {}
+      MakeDataWritable();
+    },
+    [&] {
+      // The other one can still be at it from the last round. It mustn't make the page writable after this round has protected it.
+      while (Finished != Started) {
+        sched_yield();
+      }
+    });
 }
 
 TEST_CASE("read-only memory in a loop: made writable and changed") {

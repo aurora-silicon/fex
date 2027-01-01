@@ -544,6 +544,7 @@ struct CpuStateFrame {
    *
    * Nonzero while in a syscall or a host call, where signals are taken right away.
    * ARM64:
+   *  - Bit 19: The dispatcher looks up a block, the thread isn't in a syscall or thunk (IN_BLOCK_LOOKUP)
    *  - Bit 18: The host syscall that finishes the guest's one has been started (SYSCALL_LAST_STEP)
    *  - Bit 17: Static FPRs (v16..v31) remain live in hardware registers / ucontext (SRA_FPR_UNSPILLED)
    *  - Bit 16: In a thunk call (IN_THUNK_CALL)
@@ -553,6 +554,7 @@ struct CpuStateFrame {
   static constexpr uint64_t IN_THUNK_CALL = 1ULL << 16;
   static constexpr uint64_t SRA_FPR_UNSPILLED = 1ULL << 17;
   static constexpr uint64_t SYSCALL_LAST_STEP = 1ULL << 18;
+  static constexpr uint64_t IN_BLOCK_LOOKUP = 1ULL << 19;
 
   struct SynchronousFaultDataStruct {
     bool FaultToTopAndGeneratedException {};

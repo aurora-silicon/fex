@@ -1236,7 +1236,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
         if (ThreadObject->SignalInfo.LeaveBlock) {
           const uint64_t CheckPC = ArchHelpers::Context::GetPc(UContext);
           const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, CheckPC);
-          if (InJIT || IsAddressInDispatcher(CheckPC) || ThreadObject->IsOutsideOfBlock()) {
+          if (InJIT || IsAddressInDispatcher(CheckPC) || ThreadObject->IsInSyscallOrThunk()) {
             ResetLeaveBlock(ThreadObject);
             // A syscall or thunk doesn't go back to the block, so there is nothing left to do, also if this is a check in its C++ code. If
             // the page stayed protected, every later one there would fault for nothing.
@@ -1251,7 +1251,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
               }
             }
           } else {
-            // C++ code that the block has called. The block may go on after it, so leave this to its next check. Skip this one.
+            // C++ code that the block has called, or that looks up or translates the next block. The thread goes on in a block that can be
+            // the invalidated one, so leave this to the next check there. Skip this one.
             UpdateInterruptFaultPage(ThreadObject);
             ArchHelpers::Context::SetPc(UContext, CheckPC + 4);
           }
@@ -1844,8 +1845,6 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
 }
 
 void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
-  Thread->SignalInfo.CanHandleFaults = false;
-
   stack_t altstack {};
   altstack.ss_flags = SS_DISABLE;
 

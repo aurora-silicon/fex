@@ -462,6 +462,15 @@ void ThreadManager::LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* C
   }
 }
 
+void ThreadManager::EndLeaveRequests(FEX::HLE::ThreadStateObject* Thread) {
+  // LeaveInvalidatedBlocks checks CanHandleFaults and protects the page with this lock held.
+  auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
+  Thread->SignalInfo.CanHandleFaults = false;
+  // There can be a request from before. The thread doesn't go back to any block.
+  Thread->SignalInfo.LeaveBlock = false;
+  SignalDelegation->UpdateInterruptFaultPage(Thread);
+}
+
 void ThreadManager::NotifyPause() {
   // Tell all the threads that they should pause
   std::lock_guard lk(ThreadCreationMutex);

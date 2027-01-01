@@ -734,6 +734,7 @@ int main(int argc, char** argv, char** const envp) {
 
   FEX::VDSO::UnloadVDSOMapping(ParentThread->Thread, SyscallHandler.get(), VDSOMapping);
 
+  SyscallHandler->TM.EndLeaveRequests(ParentThread);
   SignalDelegation->UninstallTLSState(ParentThread);
   SyscallHandler->TM.DestroyThread(ParentThread);
 
