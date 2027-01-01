@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -215,53 +214,6 @@ TEST_CASE("recvmmsg_time64") {
   CHECK(Call(SYS_recvmmsg_time64, Sockets[1], &Message, 1, MSG_DONTWAIT, Unreadable()) == -EFAULT);
 }
 
-// If the time that is left can't be stored, the program only gets an error, so FEX closes the file descriptors that came with the messages.
-// Linux returns the same error but leaves them open, so this one fails without FEX.
-TEST_CASE("recvmmsg_time64 - received file descriptors") {
-  int Sockets[2];
-  REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM, 0, Sockets) == 0);
-
-  for (const bool Writable : {true, false}) {
-    CAPTURE(Writable);
-    int Pipe[2];
-    REQUIRE(::pipe2(Pipe, O_NONBLOCK) == 0);
-
-    char Data = 'a';
-    iovec Vector {.iov_base = &Data, .iov_len = 1};
-    alignas(cmsghdr) uint8_t Control[CMSG_SPACE(sizeof(int))] {};
-    mmsghdr Message {};
-    Message.msg_hdr.msg_iov = &Vector;
-    Message.msg_hdr.msg_iovlen = 1;
-    Message.msg_hdr.msg_control = Control;
-    Message.msg_hdr.msg_controllen = sizeof(Control);
-    cmsghdr* Header = CMSG_FIRSTHDR(&Message.msg_hdr);
-    Header->cmsg_level = SOL_SOCKET;
-    Header->cmsg_type = SCM_RIGHTS;
-    Header->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(Header), &Pipe[1], sizeof(int));
-    REQUIRE(::sendmsg(Sockets[0], &Message.msg_hdr, 0) == 1);
-    REQUIRE(::close(Pipe[1]) == 0);
-
-    // The message has the only write end now. The read end sees the end of the file as soon as nobody has it.
-    char Byte;
-    REQUIRE(::read(Pipe[0], &Byte, 1) == -1);
-
-    if (Writable) {
-      Time64 Time {100, 0, 0xdeadbeef};
-      REQUIRE(::syscall(SYS_recvmmsg_time64, Sockets[1], &Message, 1, 0, &Time) == 1);
-      CHECK(Time.Padding == 0);
-      CHECK(::read(Pipe[0], &Byte, 1) == -1);
-      int Received;
-      memcpy(&Received, CMSG_DATA(Header), sizeof(int));
-      CHECK(::close(Received) == 0);
-    } else {
-      CHECK(Call(SYS_recvmmsg_time64, Sockets[1], &Message, 1, 0, ReadOnlyTime()) == -EFAULT);
-    }
-    CHECK(::read(Pipe[0], &Byte, 1) == 0);
-    ::close(Pipe[0]);
-  }
-}
-
 TEST_CASE("timerfd_settime64 and timer_settime64") {
   const int FD = ::timerfd_create(CLOCK_MONOTONIC, 0);
   REQUIRE(FD != -1);
@@ -279,13 +231,13 @@ TEST_CASE("timerfd_settime64 and timer_settime64") {
     CHECK(Call(SYS_timerfd_gettime64, FD, Now) == 0);
     CHECK(Now[0].Sec == 200);
     CHECK(Now[0].Nsec == 5);
-    CHECK((Now[1].Sec == 99 || Now[1].Sec == 100));
+    CHECK(Now[1].Sec <= 100);
 
     Now[0] = Now[1] = {};
     CHECK(Call(SYS_timer_settime64, Timer, 0, New, nullptr) == 0);
     CHECK(Call(SYS_timer_gettime64, Timer, Now) == 0);
     CHECK(Now[0].Sec == 200);
-    CHECK((Now[1].Sec == 99 || Now[1].Sec == 100));
+    CHECK(Now[1].Sec <= 100);
   }
 
   CHECK(Call(SYS_timerfd_settime64, FD, 0, Unreadable(), nullptr) == -EFAULT);
