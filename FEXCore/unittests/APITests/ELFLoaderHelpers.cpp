@@ -144,6 +144,53 @@ TEST_CASE("ELFLoader - PlanSegmentFileMap and PlanSegmentBss handle pure-BSS and
   REQUIRE(NormalBssPlan->AnonSize == 0x4000);
 }
 
+TEST_CASE("ELFLoader - CalculateDynElfBias puts the first segment at the start of the reservation") {
+  // The layout of a Go PIE
+  const std::array<Elf64_Phdr, 3> Headers {
+    Elf64_Phdr {.p_type = PT_PHDR, .p_offset = 0x40, .p_vaddr = 0x400040, .p_filesz = 0x268, .p_memsz = 0x268},
+    Elf64_Phdr {.p_type = PT_LOAD, .p_offset = 0, .p_vaddr = 0x400000, .p_filesz = 0x7dfd0, .p_memsz = 0x7dfd0},
+    Elf64_Phdr {.p_type = PT_LOAD, .p_offset = 0x7e000, .p_vaddr = 0x47e000, .p_filesz = 0x7520, .p_memsz = 0x3cd08},
+  };
+  REQUIRE(CalculateDynElfSpan(Headers, 4096) == 0xbb000);
+
+  // The second reservation is below the first address of the file, so the bias wraps.
+  for (const uintptr_t Reservation : {uintptr_t {0x555555554000}, uintptr_t {0x10000}}) {
+    CAPTURE(Reservation);
+    const uintptr_t Bias = CalculateDynElfBias(Reservation, Headers, 4096);
+
+    const auto First = PlanSegmentFileMap(Bias, Headers[1], 4096);
+    REQUIRE(First.has_value());
+    CHECK(First->Addr == Reservation);
+    CHECK(First->Size == 0x7e000);
+
+    const auto Last = PlanSegmentFileMap(Bias, Headers[2], 4096);
+    REQUIRE(Last.has_value());
+    CHECK(Last->Addr == Reservation + 0x7e000);
+    CHECK(Last->Size == 0x8000);
+
+    const auto LastBss = PlanSegmentBss(Bias, Headers[2], 4096);
+    REQUIRE(LastBss.has_value());
+    CHECK(LastBss->ClearAddr == Reservation + 0x85520);
+    CHECK(LastBss->AnonAddr == Reservation + 0x86000);
+    CHECK(LastBss->AnonAddr + LastBss->AnonSize == Reservation + 0xbb000);
+
+    CHECK(ComputeElfFileBase(Bias, 0x40, Headers) == Reservation);
+  }
+
+  // A file that starts at 0 has the reservation as its bias.
+  const std::array<Elf64_Phdr, 1> AtZero {Elf64_Phdr {.p_type = PT_LOAD, .p_vaddr = 0x200, .p_filesz = 0x100, .p_memsz = 0x100}};
+  CHECK(CalculateDynElfBias(0x555555554000, AtZero, 4096) == 0x555555554000);
+
+  // Without a PT_LOAD header there is no first segment to subtract.
+  CHECK(CalculateDynElfBias(0x555555554000, {}, 4096) == 0x555555554000);
+  CHECK(CalculateDynElfBias(0x555555554000, std::span {Headers}.first(1), 4096) == 0x555555554000);
+
+  // A segment that would go over the end of the address space is still rejected.
+  const Elf64_Phdr Wraps {.p_type = PT_LOAD, .p_vaddr = 0x1000, .p_filesz = 0x2000, .p_memsz = 0x3000};
+  CHECK_FALSE(PlanSegmentFileMap(static_cast<uintptr_t>(-0x2000), Wraps, 4096).has_value());
+  CHECK_FALSE(PlanSegmentBss(static_cast<uintptr_t>(-0x2000), Wraps, 4096).has_value());
+}
+
 TEST_CASE("ELFLoader - ComputeElfFileBase handles non-PT_LOAD first header and empty phdrs") {
   // Empty phdrs must return nullopt rather than crashing on phdrs.front().
   REQUIRE_FALSE(ComputeElfFileBase(0x555500000000ULL, 64, {}).has_value());

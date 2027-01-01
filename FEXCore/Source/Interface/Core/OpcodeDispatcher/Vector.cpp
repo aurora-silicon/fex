@@ -4135,47 +4135,49 @@ Ref OpDispatchBuilder::XSaveBase(X86Tables::DecodedOp Op) {
   return MakeSegmentAddress(Op, Op->Dest);
 }
 
-void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
+template<typename F>
+void OpDispatchBuilder::IfXStateRequested(uint32_t BitIndex, F&& fn, uint32_t FieldSize) {
   // NOTE: Mask should be EAX and EDX concatenated, but we only need to test
   //       for features that are in the lower 32 bits, so EAX only is sufficient.
+  Ref Mask = LoadGPRRegister(X86State::REG_RAX);
+  Ref BitFlag = _Bfe(GetGPROpSize(), FieldSize, BitIndex, Mask);
+  auto CondJump_ = CondJump(BitFlag, CondClass::NEQ);
+
+  auto RequestedBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
+  SetTrueJumpTarget(CondJump_, RequestedBlock);
+  SetCurrentCodeBlock(RequestedBlock);
+  StartNewBlock();
+  { fn(); }
+  auto Jump_ = Jump();
+  auto NextJumpTarget = CreateNewCodeBlockAfter(GetCurrentBlock());
+  SetJumpTarget(Jump_, NextJumpTarget);
+  SetFalseJumpTarget(CondJump_, NextJumpTarget);
+  SetCurrentCodeBlock(NextJumpTarget);
+  StartNewBlock();
+}
+
+void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
   const auto OpSize = GetGPROpSize();
 
   // This doesn't need LeaveBlockAtOnce. All stores are in IR blocks that begin in here. The jumps to them have written earlier state to the
   // context, and the first store in each marks the instruction again, without PendingState.
-  const auto StoreIfFlagSet = [this, OpSize](uint32_t BitIndex, auto fn, uint32_t FieldSize = 1) {
-    Ref Mask = LoadGPRRegister(X86State::REG_RAX);
-    Ref BitFlag = _Bfe(OpSize, FieldSize, BitIndex, Mask);
-    auto CondJump_ = CondJump(BitFlag, CondClass::NEQ);
-
-    auto StoreBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetTrueJumpTarget(CondJump_, StoreBlock);
-    SetCurrentCodeBlock(StoreBlock);
-    StartNewBlock();
-    { fn(); }
-    auto Jump_ = Jump();
-    auto NextJumpTarget = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetJumpTarget(Jump_, NextJumpTarget);
-    SetFalseJumpTarget(CondJump_, NextJumpTarget);
-    SetCurrentCodeBlock(NextJumpTarget);
-    StartNewBlock();
-  };
 
   // x87
   {
-    StoreIfFlagSet(0, [this, Op] { SaveX87State(Op, XSaveBase(Op)); });
+    IfXStateRequested(0, [this, Op] { SaveX87State(Op, XSaveBase(Op)); });
   }
   // SSE
   {
-    StoreIfFlagSet(1, [this, Op] { SaveSSEState(XSaveBase(Op)); });
+    IfXStateRequested(1, [this, Op] { SaveSSEState(XSaveBase(Op)); });
   }
   // AVX
   if (CTX->HostFeatures.SupportsAVX()) {
-    StoreIfFlagSet(2, [this, Op] { std::invoke(SaveAVXStateFunc, this, XSaveBase(Op)); });
+    IfXStateRequested(2, [this, Op] { std::invoke(SaveAVXStateFunc, this, XSaveBase(Op)); });
   }
 
   // We need to save MXCSR and MXCSR_MASK if either SSE or AVX are requested to be saved
   {
-    StoreIfFlagSet(1, [this, Op] { SaveMXCSRState(XSaveBase(Op)); }, 2);
+    IfXStateRequested(1, [this, Op] { SaveMXCSRState(XSaveBase(Op)); }, 2);
   }
 
   // Update XSTATE_BV region of the XSAVE header
@@ -4186,9 +4188,9 @@ void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
     Ref Mask = LoadGPRRegister(X86State::REG_RAX);
     Ref RequestedFeatures = _Bfe(OpSize, 3, 0, Mask);
 
-    // XSTATE_BV section of the header is 8 bytes in size, but we only really
-    // care about setting at most 3 bits in the first byte. We zero out the rest.
-    _StoreMemGPR(OpSize::i64Bit, RequestedFeatures, Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    // The bits of components that weren't requested keep their value in memory.
+    Ref OldFeatures = _LoadMemGPR(OpSize::i64Bit, Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    _StoreMemGPR(OpSize::i64Bit, _Or(OpSize::i64Bit, OldFeatures, RequestedFeatures), Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
   }
 }
 
@@ -4388,10 +4390,11 @@ void OpDispatchBuilder::FXRStoreOp(OpcodeArgs) {
 void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
   const auto OpSize = GetGPROpSize();
 
-  // If a bit in our XSTATE_BV is set, then we restore from that region of the XSAVE area,
+  // Components that aren't requested in EAX keep their state.
+  // For the others, if a bit in our XSTATE_BV is set, then we restore from that region of the XSAVE area,
   // otherwise, if not set, then we need to set the relevant data the bit corresponds to
   // to it's defined initial configuration.
-  const auto RestoreIfFlagSetOrDefault = [this, Op, OpSize](uint32_t BitIndex, auto restore_fn, auto default_fn, uint32_t FieldSize = 1) {
+  const auto RestoreIfFlagSetOrDefault = [this, Op, OpSize](uint32_t BitIndex, auto restore_fn, auto default_fn) {
     // Set up base address for the XSAVE region to restore from, and also read
     // the XSTATE_BV bit flags out of the XSTATE header.
     //
@@ -4400,7 +4403,7 @@ void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
     Ref Base = XSaveBase(Op);
     Ref Mask = _LoadMemGPR(OpSize::i64Bit, Base, Constant(512), OpSize::i64Bit, MemOffsetType::SXTX, 1);
 
-    Ref BitFlag = _Bfe(OpSize, FieldSize, BitIndex, Mask);
+    Ref BitFlag = _Bfe(OpSize, 1, BitIndex, Mask);
     auto CondJump_ = CondJump(BitFlag, CondClass::NEQ);
 
     auto RestoreBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
@@ -4424,28 +4427,31 @@ void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
 
   // x87
   {
-    RestoreIfFlagSetOrDefault(0, [this, Op] { RestoreX87State(Op, XSaveBase(Op)); }, [this, Op] { DefaultX87State(Op); });
+    IfXStateRequested(
+      0, [&] { RestoreIfFlagSetOrDefault(0, [this, Op] { RestoreX87State(Op, XSaveBase(Op)); }, [this, Op] { DefaultX87State(Op); }); });
   }
   // SSE
   {
-    RestoreIfFlagSetOrDefault(1, [this, Op] { RestoreSSEState(XSaveBase(Op)); }, [this] { DefaultSSEState(); });
+    IfXStateRequested(1, [&] { RestoreIfFlagSetOrDefault(1, [this, Op] { RestoreSSEState(XSaveBase(Op)); }, [this] { DefaultSSEState(); }); });
   }
   // AVX
   if (CTX->HostFeatures.SupportsAVX()) {
-    RestoreIfFlagSetOrDefault(
-      2, [this, Op] { std::invoke(RestoreAVXStateFunc, this, XSaveBase(Op)); }, [this] { std::invoke(DefaultAVXStateFunc, this); });
+    IfXStateRequested(2, [&] {
+      RestoreIfFlagSetOrDefault(
+        2, [this, Op] { std::invoke(RestoreAVXStateFunc, this, XSaveBase(Op)); }, [this] { std::invoke(DefaultAVXStateFunc, this); });
+    });
   }
 
   {
-    // We need to restore the MXCSR if either SSE or AVX are requested to be saved
-    RestoreIfFlagSetOrDefault(
+    // We need to restore the MXCSR if either SSE or AVX are requested to be restored. XSTATE_BV doesn't matter for it.
+    IfXStateRequested(
       1,
       [this, Op] {
         Ref Base = XSaveBase(Op);
         Ref MXCSR = _LoadMemGPR(OpSize::i32Bit, Base, Constant(24), OpSize::i32Bit, MemOffsetType::SXTX, 1);
         RestoreMXCSRState(MXCSR);
       },
-      [] { /* Intentionally do nothing*/ }, 2);
+      2);
   }
 }
 
@@ -4497,8 +4503,8 @@ void OpDispatchBuilder::RestoreSSEState(Ref MemBase) {
   for (uint32_t i = 0; i < NumRegs; i += 2) {
     auto XMMRegs = LoadMemPairFPR(OpSize::i128Bit, MemBase, i * 16 + 160);
 
-    StoreXMMRegister(i, XMMRegs.Low);
-    StoreXMMRegister(i + 1, XMMRegs.High);
+    StoreXMMRegister_WithAVXInsert(VectorOpType::SSE, i, XMMRegs.Low);
+    StoreXMMRegister_WithAVXInsert(VectorOpType::SSE, i + 1, XMMRegs.High);
   }
 }
 
@@ -4542,7 +4548,7 @@ void OpDispatchBuilder::DefaultSSEState() {
 
   Ref ZeroVector = LoadZeroVector(OpSize::i128Bit);
   for (uint32_t i = 0; i < NumRegs; ++i) {
-    StoreXMMRegister(i, ZeroVector);
+    StoreXMMRegister_WithAVXInsert(VectorOpType::SSE, i, ZeroVector);
   }
 }
 

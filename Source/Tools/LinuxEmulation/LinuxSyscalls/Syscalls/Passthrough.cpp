@@ -446,10 +446,6 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL(tkill, SyscallPassthrough2<SYSCALL_DEF(tkill)>);
   REGISTER_PASSTHROUGH_COMMON(sched_setaffinity, 3);
   REGISTER_PASSTHROUGH_COMMON(sched_getaffinity, 3);
-  REGISTER_PASSTHROUGH_COMMON(io_setup, 2);
-  REGISTER_PASSTHROUGH_COMMON(io_destroy, 1);
-  REGISTER_PASSTHROUGH_COMMON(io_submit, 3);
-  REGISTER_PASSTHROUGH_COMMON(io_cancel, 3);
   REGISTER_PASSTHROUGH_COMMON(remap_file_pages, 5);
   REGISTER_PASSTHROUGH_COMMON(timer_getoverrun, 1);
   REGISTER_PASSTHROUGH_COMMON(timer_delete, 1);
@@ -637,6 +633,10 @@ namespace x64 {
     REGISTER_PASSTHROUGH_X64(settimeofday, 2);
     REGISTER_PASSTHROUGH_X64(readahead, 3);
     REGISTER_PASSTHROUGH_X64(futex, 6);
+    REGISTER_PASSTHROUGH_X64(io_setup, 2);
+    REGISTER_PASSTHROUGH_X64(io_destroy, 1);
+    REGISTER_PASSTHROUGH_X64(io_submit, 3);
+    REGISTER_PASSTHROUGH_X64(io_cancel, 3);
     REGISTER_PASSTHROUGH_X64(io_getevents, 5);
     REGISTER_PASSTHROUGH_X64(semtimedop, 4);
     REGISTER_PASSTHROUGH_X64(timer_create, 3);
@@ -820,6 +820,14 @@ namespace x32 {
     REGISTER_SYSCALL_IMPL_X32(io_uring_setup, UnimplementedSyscallSafe);
     REGISTER_SYSCALL_IMPL_X32(io_uring_enter, UnimplementedSyscallSafe);
     REGISTER_SYSCALL_IMPL_X32(io_uring_register, UnimplementedSyscallSafe);
+    // The same goes for aio: the context, the array of requests and the vectors have 32-bit words.
+    REGISTER_SYSCALL_IMPL_X32(io_setup, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_destroy, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_submit, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_cancel, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_getevents, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_pgetevents, UnimplementedSyscallSafe);
+    REGISTER_SYSCALL_IMPL_X32(io_pgetevents_time64, UnimplementedSyscallSafe);
     REGISTER_SYSCALL_IMPL_X32(getuid32, SyscallPassthrough0<SYSCALL_DEF(getuid)>);
     REGISTER_SYSCALL_IMPL_X32(getgid32, SyscallPassthrough0<SYSCALL_DEF(getgid)>);
     REGISTER_SYSCALL_IMPL_X32(geteuid32, SyscallPassthrough0<SYSCALL_DEF(geteuid)>);

@@ -14,12 +14,14 @@
 #include <FEXCore/fextl/fmt.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <time.h>
 #include <git_version.h>
 #include <utility>
 
@@ -427,6 +429,46 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
     FEXCore::ScopedSignalMasker SignalMask {~0ULL};
     IdleWait.DecrementAndNotify();
   }
+}
+
+void ThreadManager::LeaveInvalidatedBlocks(FEXCore::Core::InternalThreadState* CallingThread) {
+  const uint32_t CallingTID = FHU::Syscalls::gettid();
+
+  bool FirstTime = true;
+  while (true) {
+    {
+      auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(ThreadCreationMutex, CallingThread);
+      bool AllLeft = true;
+      for (auto& Thread : Threads) {
+        // A thread that can't handle a fault yet, or anymore, isn't in a block. Its next check would end the process.
+        if (Thread->Thread == CallingThread || Thread->ThreadInfo.TID == CallingTID || !Thread->SignalInfo.CanHandleFaults) {
+          continue;
+        }
+        if (FirstTime) {
+          SignalDelegation->LeaveBlockAtNextCheck(Thread);
+        }
+        // A paused thread can sleep for as long as a debugger wants. It leaves the block at its first check after that.
+        AllLeft &= !Thread->SignalInfo.LeaveBlock || Thread->IsOutsideOfBlock() || Thread->ThreadSleeping;
+      }
+      if (AllLeft) {
+        return;
+      }
+    }
+    FirstTime = false;
+
+    // Every loop has a check, so this is short. The other thread can need the lock or this processor to get there.
+    constexpr timespec Pause {.tv_sec = 0, .tv_nsec = 20'000};
+    ::nanosleep(&Pause, nullptr);
+  }
+}
+
+void ThreadManager::EndLeaveRequests(FEX::HLE::ThreadStateObject* Thread) {
+  // LeaveInvalidatedBlocks checks CanHandleFaults and protects the page with this lock held.
+  auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
+  Thread->SignalInfo.CanHandleFaults = false;
+  // There can be a request from before. The thread doesn't go back to any block.
+  Thread->SignalInfo.LeaveBlock = false;
+  SignalDelegation->UpdateInterruptFaultPage(Thread);
 }
 
 void ThreadManager::NotifyPause() {

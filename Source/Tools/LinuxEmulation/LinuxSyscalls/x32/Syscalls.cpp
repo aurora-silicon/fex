@@ -50,7 +50,6 @@ void x32SyscallHandler::RegisterSyscallHandlers() {
   FEX::HLE::x32::RegisterFD(this);
   FEX::HLE::x32::RegisterFS(this);
   FEX::HLE::x32::RegisterInfo(this);
-  FEX::HLE::x32::RegisterIO(this);
   FEX::HLE::x32::RegisterMemory(this);
   FEX::HLE::x32::RegisterMsg(this);
   FEX::HLE::x32::RegisterNotImplemented(this);

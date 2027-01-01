@@ -4274,6 +4274,8 @@ namespace {
                 CurrentIR = IREmit->ViewIR();
                 IROp = CurrentIR.GetOp<IROp_Header>(CodeNode);
                 Changed = true;
+                // The folds below use C1 as the second argument of the new shift.
+                C1 = Shift;
               }
             } else if (!HandledFold && HasC0) {
               const uint64_t M0 = C0 & Mask;

@@ -331,7 +331,9 @@ void SignalDelegator::LeaveBlock(FEXCore::Core::InternalThreadState* Thread, voi
 
 void SignalDelegator::LeaveBlockAtNextCheck(FEX::HLE::ThreadStateObject* Thread) {
   Thread->SignalInfo.LeaveBlock = true;
-  UpdateInterruptFaultPage(Thread);
+  // Other threads call this, too. They can't look at the deferred signals of this one, and mustn't make its page writable.
+  auto& Page = Thread->Thread->InterruptFaultPage;
+  mprotect(reinterpret_cast<void*>(&Page), sizeof(Page), PROT_NONE);
 }
 
 void SignalDelegator::ResetLeaveBlock(FEX::HLE::ThreadStateObject* Thread) {
@@ -340,6 +342,8 @@ void SignalDelegator::ResetLeaveBlock(FEX::HLE::ThreadStateObject* Thread) {
   // stack again. The function mustn't return to it, as the block's page isn't protected anymore. Empty all of it, because the stack pointer
   // doesn't show where the address is: leaving a block sets that to an older value.
   FEXCore::Allocator::VirtualDontNeed(Thread->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  // If another thread has invalidated the block, this one can just have put it back into its L1 cache.
+  CTX->SerializeThread(Thread->Thread, Thread->Thread->CurrentFrame->SeenCodeDrops);
 }
 
 ArchHelpers::Context::ContextBackup*
@@ -541,6 +545,10 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     if (!LookUpBlock) {
       // The thread goes on where it was. That can be dropped code, so it has to notice the drop again the next time it serializes.
       Frame->SeenCodeDrops = Context->SeenCodeDrops;
+      if (CodeDropped && (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT) && Context->InSyscallInfo == 0) {
+        // A loop would never do that, so leave it.
+        Context->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK;
+      }
     }
 
     if (LookUpBlock) {
@@ -713,16 +721,19 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // Linux does this first, so also if there is no frame.
   const auto GuestHandler = GuestAction->sigaction_handler.sigaction;
   if (GuestAction->sa_flags & SA_RESETHAND) {
+    // SIGNAL_FOR_PAUSE is open in SignalHandlerThunk. Mask it, so that it can't stop this thread while it holds the lock.
+    auto lk = FEXCore::MaskSignalsAndLockMutex(GuestDelegatorMutex);
 
-    {
+    // Another thread can have installed an action without SA_RESETHAND before this one got the lock. That one stays.
+    if (GuestAction->sa_flags & SA_RESETHAND) {
       // If SA_RESETHAND is set, then the signal handler is immediately reset to SIG_DFL.
-      std::lock_guard lk(GuestDelegatorMutex);
       GuestAction->sigaction_handler.handler = SIG_DFL;
-    }
 
-    // If this signal is not required by FEX then we can fully uninstall the host handler as well.
-    if (HostHandlers[Signal].Required.load(std::memory_order_relaxed) != true) {
-      UninstallHostHandler(Signal);
+      // If this signal is not required by FEX then the host gets SIG_DFL as well. Not the action from before the guest's first one: that is
+      // SIG_IGN if the program was started with the signal ignored.
+      if (HostHandlers[Signal].Required.load(std::memory_order_relaxed) != true) {
+        UpdateHostThunk(Signal);
+      }
     }
   }
 
@@ -1056,6 +1067,10 @@ void SignalDelegator::UpdateInterruptFaultPage(const FEX::HLE::ThreadStateObject
   auto& Page = ThreadObject->Thread->InterruptFaultPage;
   const bool Fault = ThreadObject->SignalInfo.LeaveBlock || HasDeliverableDeferredSignal(ThreadObject);
   mprotect(reinterpret_cast<void*>(&Page), sizeof(Page), Fault ? PROT_NONE : (PROT_READ | PROT_WRITE));
+  if (!Fault && ThreadObject->SignalInfo.LeaveBlock) {
+    // Another thread has just set it, and may have protected the page before this has made it writable.
+    mprotect(reinterpret_cast<void*>(&Page), sizeof(Page), PROT_NONE);
+  }
 }
 
 bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext) {
@@ -1224,15 +1239,23 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
         if (ThreadObject->SignalInfo.LeaveBlock) {
           const uint64_t CheckPC = ArchHelpers::Context::GetPc(UContext);
           const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, CheckPC);
-          if (InJIT || IsAddressInDispatcher(CheckPC)) {
+          if (InJIT || IsAddressInDispatcher(CheckPC) || ThreadObject->IsInSyscallOrThunk()) {
             ResetLeaveBlock(ThreadObject);
-            // In the dispatcher the thread has left the block already, and a syscall or thunk doesn't go back to it either, so there is
-            // nothing left to do. If the page stayed protected, every check in the syscall's C++ code would fault for nothing.
-            if (InJIT && Thread->CurrentFrame->InSyscallInfo == 0) {
-              LeaveBlock(Thread, UContext, false);
+            // A syscall or thunk doesn't go back to the block, so there is nothing left to do, also if this is a check in its C++ code. If
+            // the page stayed protected, every later one there would fault for nothing.
+            if (Thread->CurrentFrame->InSyscallInfo == 0) {
+              if (InJIT) {
+                LeaveBlock(Thread, UContext, false);
+              } else {
+                // The dispatcher has already looked up or translated the next block, and that can be the invalidated one. Look it up again.
+                // The guest state is all in the frame.
+                ArchHelpers::Context::SetPc(UContext, Config.AbsoluteLoopTopAddressFillSRA);
+                ArchHelpers::Context::SetFillSRASingleInst(UContext, false);
+              }
             }
           } else {
-            // C++ code that the block has called. The block may go on after it, so leave this to its next check. Skip this one.
+            // C++ code that the block has called, or that looks up or translates the next block. The thread goes on in a block that can be
+            // the invalidated one, so leave this to the next check there. Skip this one.
             UpdateInterruptFaultPage(ThreadObject);
             ArchHelpers::Context::SetPc(UContext, CheckPC + 4);
           }
@@ -1820,6 +1843,8 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
 
   // Get the current host signal mask
   ::syscall(SYS_rt_sigprocmask, 0, nullptr, &Thread->SignalInfo.CurrentSignalMask.Val, 8);
+
+  Thread->SignalInfo.CanHandleFaults = true;
 }
 
 void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
@@ -1998,14 +2023,19 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
   uint64_t OldSet {};
 
   if (set) {
+    // As in the kernel, a bad pointer comes before a bad how. Programs use that to find out if memory is readable.
+    // Also read it before masking SIGSEGV, so that a fault is handled normally rather than crashing with SIGSEGV blocked.
+    uint64_t GuestSet {};
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(&GuestSet, set, sizeof(GuestSet))) {
+      return -EFAULT;
+    }
+
     if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
       return -EINVAL;
     }
 
-    // Read *set from guest memory before masking SIGSEGV so a bad guest pointer or MTRACK fault
-    // is handled normally rather than crashing with SIGSEGV blocked.
     constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-    const uint64_t MaskedSet = *set & IgnoredSignalsMask;
+    const uint64_t MaskedSet = GuestSet & IgnoredSignalsMask;
 
     // Unconditionally mask all signals while reading/updating CurrentSignalMask, inspecting
     // DeferredSignalFrames, syncing InterruptFaultPage, and installing HostMask so an async
@@ -2046,13 +2076,12 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     OldSet = Thread->SignalInfo.CurrentSignalMask.Val;
   }
 
-  if (oldset) {
-    *oldset = OldSet;
-  }
+  // The new mask stays if this fails, so the signals that it allows still have to be sent
+  const bool Stored = !oldset || FaultSafeUserMemAccess::TryCopyToUser(oldset, &OldSet, sizeof(OldSet));
 
   CheckForPendingSignals(Thread);
 
-  return 0;
+  return Stored ? 0 : -EFAULT;
 }
 
 uint64_t SignalDelegator::GuestSigPending(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize) {
