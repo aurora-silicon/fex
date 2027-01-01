@@ -372,7 +372,9 @@ private:
 
   uint64_t GetGuestSignalHandlerMask(int Signal, uint64_t ExistingMask) const;
   uint64_t MaskToHostSigMask(uint64_t GuestMask) const;
-  uint64_t GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const;
+  ///< What the host has to block because of the deferred signals. CheckIsNext: the thread is in a syscall, but it gets to a check for
+  ///< signals before it can wait for anything.
+  uint64_t GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject, bool CheckIsNext) const;
   bool HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const;
   bool IsSyscallFinished(const FEXCore::Core::InternalThreadState* Thread, uint64_t PC) const;
 };

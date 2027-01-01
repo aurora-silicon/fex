@@ -586,7 +586,9 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     RestoredGuestMask &= IgnoredSignalsMask;
     ThreadObject->SignalInfo.CurrentSignalMask.Val = RestoredGuestMask;
-    const uint64_t RestoredHostMask = MaskToHostSigMask(RestoredGuestMask | GetDeferredSignalsMask(ThreadObject));
+    // If the interrupted syscall starts again, there is no check before it waits.
+    const bool CheckIsNext = State.DeferredSignalRefCount.Load() != 0 || IsSyscallFinished(Thread, ArchHelpers::Context::GetPc(ucontext));
+    const uint64_t RestoredHostMask = MaskToHostSigMask(RestoredGuestMask | GetDeferredSignalsMask(ThreadObject, CheckIsNext));
     memcpy(&ArchHelpers::Context::GetUContext(ucontext)->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
   }
 }
@@ -1015,14 +1017,30 @@ uint64_t SignalDelegator::MaskToHostSigMask(uint64_t GuestMask) const {
   return GuestMask;
 }
 
-uint64_t SignalDelegator::GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const {
+static bool HasSignalAllowedBySyscall(const FEX::HLE::ThreadStateObject* ThreadObject);
+
+uint64_t SignalDelegator::GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject, bool CheckIsNext) const {
+  // An instruction can raise these before the next check, like int3. If the host blocks such a signal, the kernel ends the process.
+  constexpr uint64_t InstructionSignals = (1ULL << (SIGTRAP - 1)) | (1ULL << (SIGFPE - 1)) | (1ULL << (SIGSYS - 1));
+
+  // The next handler can block any other signal, which then has to be pending in the kernel: sigtimedwait, signalfd, ppoll, other threads
+  // and execve only look there. So let no more signals arrive until it starts. Not in a syscall that still has to run, because that can
+  // wait for one of them, or go on for long. The same goes for a thunk.
+  if (ThreadObject->Thread && ThreadObject->Thread->CurrentFrame && HasDeliverableDeferredSignal(ThreadObject)) {
+    const uint64_t InSyscallInfo = ThreadObject->Thread->CurrentFrame->InSyscallInfo;
+    const bool InThunkCall = (InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
+    if (!InThunkCall && (InSyscallInfo == 0 || CheckIsNext || HasSignalAllowedBySyscall(ThreadObject))) {
+      return ~InstructionSignals;
+    }
+  }
+
   uint64_t Mask {};
   for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
-    // Each queued frame contributes only its own signal bit so it cannot re-deliver while queued;
+    // A frame that the guest's mask blocks contributes only its own signal bit so it cannot re-deliver while queued;
     // the handler's sa_mask is applied when that handler is actually dispatched.
     Mask |= (1ULL << (ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal - 1));
   }
-  return Mask;
+  return Mask & ~InstructionSignals;
 }
 
 static bool IsDeliverable(const FEX::HLE::ThreadStateObject* ThreadObject, const FEX::HLE::ThreadStateObject::DeferredSignalState& Deferred) {
@@ -1274,7 +1292,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       SyscallMask = Selected.SyscallMask;
       // Remove only the popped signal's temporary defer mask while preserving CurrentSignalMask
       // (including any enclosing synchronous signal handler's sa_mask) and remaining deferred masks.
-      const uint64_t RestoredHostMask = MaskToHostSigMask(ThreadObject->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(ThreadObject));
+      const uint64_t RestoredHostMask =
+        MaskToHostSigMask(ThreadObject->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(ThreadObject, true));
       memcpy(&_context->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
       FromDeferredFault = true;
 
@@ -1311,6 +1330,10 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     bool AllowedBySyscall = SignalIsMasked && !BetweenChecks && !HostHandlers[Signal].Required.load(std::memory_order_relaxed);
     const bool SignalIsDeliverable = !SignalIsMasked || AllowedBySyscall;
 
+    // Peek into sigset_t implementation details, extracting the __val member for glibc and __bits for musl
+    auto& [sigmask_val] = _context->uc_sigmask;
+    static_assert(sizeof(sigmask_val[0]) == sizeof(uint64_t), "Unknown sigset_t layout");
+
     // If the signal is asynchronous (as determined by si_code) and either currently blocked by the
     // guest signal mask (e.g. a Required host signal like SIGSEGV/SIGILL/SIGBUS raised while masked
     // by sigprocmask or an active handler's sa_mask) or FEX must defer it to a safe boundary, queue
@@ -1328,6 +1351,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
             Deferred.SyscallMask = SyscallMask;
           }
           if (SignalIsDeliverable) {
+            sigmask_val[0] |= MaskToHostSigMask(GetDeferredSignalsMask(ThreadObject, MustDeferSignal));
             mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
           }
           return;
@@ -1353,10 +1377,6 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       return;
     }
 
-    // Peek into sigset_t implementation details, extracting the __val member for glibc and __bits for musl
-    auto& [sigmask_val] = _context->uc_sigmask;
-    static_assert(sizeof(sigmask_val[0]) == sizeof(uint64_t), "Unknown sigset_t layout");
-
     ThreadObject->SignalInfo.DeferredSignalFrames[ThreadObject->SignalInfo.DeferredSignalFrameCount++] = ThreadStateObject::DeferredSignalState {
       .Info = SigInfo,
       .Signal = Signal,
@@ -1364,9 +1384,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       .SyscallMask = SyscallMask,
     };
 
-    // Mask only this queued signal on the host (if not Required) so it cannot re-deliver while
-    // queued, while preserving already-blocked signals; the handler's sa_mask applies on dispatch.
-    sigmask_val[0] |= MaskToHostSigMask(1ULL << (Signal - 1));
+    // Mask on the host what must not arrive while this is queued (if not Required), while preserving
+    // already-blocked signals; the handler's sa_mask applies on dispatch.
+    sigmask_val[0] |= MaskToHostSigMask(GetDeferredSignalsMask(ThreadObject, MustDeferSignal));
 
     // Only arm InterruptFaultPage when this signal is currently deliverable. Signals queued
     // because CurrentSignalMask blocks them will arm InterruptFaultPage once unmasked by
@@ -1425,7 +1445,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
         ThreadObject->SignalInfo.DeferredSignalFrames[i].SyscallMask.reset();
       }
 
-      const uint64_t NewHostMask = MaskToHostSigMask(NewGuestMask | GetDeferredSignalsMask(ThreadObject));
+      const uint64_t NewHostMask = MaskToHostSigMask(NewGuestMask | GetDeferredSignalsMask(ThreadObject, true));
       memcpy(&_context->uc_sigmask, &NewHostMask, sizeof(uint64_t));
 
       // Keep InterruptFaultPage in sync with remaining deferred frames under NewGuestMask:
@@ -2065,7 +2085,7 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
 
     // Now actually set the host mask, keeping any still-deferred signals' masks applied while hiding
     // that required host signals cannot be masked.
-    uint64_t HostMask = MaskToHostSigMask(NewMask | GetDeferredSignalsMask(Thread));
+    uint64_t HostMask = MaskToHostSigMask(NewMask | GetDeferredSignalsMask(Thread, LastStep));
 
     if (Thread->Thread && Thread->SignalInfo.DeferredSignalFrameCount != 0) {
       UpdateInterruptFaultPage(Thread);
@@ -2170,7 +2190,7 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
       std::atomic_signal_fence(std::memory_order_seq_cst);
     }
 
-    const uint64_t HostSuspendMask = MaskToHostSigMask(SuspendMask | GetDeferredSignalsMask(Thread));
+    const uint64_t HostSuspendMask = MaskToHostSigMask(SuspendMask | GetDeferredSignalsMask(Thread, false));
     const long SyscallRet = ::syscall(SYS_rt_sigsuspend, &HostSuspendMask, 8);
     Result = SyscallRet == -1 ? static_cast<uint64_t>(-errno) : static_cast<uint64_t>(SyscallRet);
   }
@@ -2185,7 +2205,7 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
     Thread->SignalInfo.InSigSuspend = false;
     Thread->SignalInfo.CurrentSignalMask.Val = SavedPreSuspendMask;
   }
-  const uint64_t RestoredHostMask = MaskToHostSigMask(Thread->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(Thread));
+  const uint64_t RestoredHostMask = MaskToHostSigMask(Thread->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(Thread, true));
   if (Thread->Thread) {
     UpdateInterruptFaultPage(Thread);
   }
