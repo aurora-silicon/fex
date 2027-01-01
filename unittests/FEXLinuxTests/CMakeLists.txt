@@ -82,7 +82,7 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1;FEX_PORTABLE=1")
     endif()
 
-    if(TEST_NAME STREQUAL "execve_elf_interpreter")
+    if(TEST_NAME STREQUAL "execve_elf_interpreter" OR TEST_NAME STREQUAL "execve_elf_interpreter_type")
       # Even if FEX is installed, the programs of the test should run in the FEX under test.
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PORTABLE=1")
     endif()

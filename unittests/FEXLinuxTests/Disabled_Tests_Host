@@ -4,3 +4,6 @@ userfaultfd.32
 # These want all functions of the vDSO that FEX makes. Kernels before Linux 7.0 don't have __vdso_clock_getres_time64.
 vdso_test.32
 vdso_code_page.32
+# FEX refuses an ELF interpreter that isn't ET_EXEC or ET_DYN with ELIBBAD; Linux replaces the process and kills it with SIGSEGV.
+execve_elf_interpreter_type.64
+execve_elf_interpreter_type.32
