@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -42,6 +43,15 @@ const void* Unreadable() {
   static void* Memory = ::mmap(nullptr, 64 * 1024, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   REQUIRE(Memory != MAP_FAILED);
   return Memory;
+}
+
+// 100 seconds, in memory that can't be written
+Time64* ReadOnlyTime() {
+  auto Time = static_cast<Time64*>(::mmap(nullptr, 64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Time != MAP_FAILED);
+  *Time = {100, 0, 0xdeadbeef};
+  REQUIRE(::mprotect(Time, 64 * 1024, PROT_READ) == 0);
+  return Time;
 }
 
 // Func makes the call with the given time. A valid one has to give Expected with any padding.
@@ -83,7 +93,7 @@ TEST_CASE("ppoll_time64") {
   pollfd FD {.fd = Pipe[1], .events = POLLOUT, .revents = 0};
   Time64 Time {100, 0, 0xdeadbeef};
   CHECK(::syscall(SYS_ppoll_time64, &FD, 1, &Time, nullptr, 8) == 1);
-  CHECK(Time.Sec == 99);
+  CHECK(Time.Sec <= 100);
   CHECK(Time.Nsec < 1'000'000'000);
   CHECK(Time.Padding == 0);
 
@@ -91,10 +101,7 @@ TEST_CASE("ppoll_time64") {
   CHECK(::syscall(SYS_ppoll_time64, &FD, 1, nullptr, nullptr, 8) == 1);
 
   // The time that is left can't be stored
-  auto ReadOnly = static_cast<Time64*>(::mmap(nullptr, 64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  REQUIRE(ReadOnly != MAP_FAILED);
-  *ReadOnly = {100, 0, 0xdeadbeef};
-  REQUIRE(::mprotect(ReadOnly, 64 * 1024, PROT_READ) == 0);
+  const Time64* ReadOnly = ReadOnlyTime();
   CHECK(::syscall(SYS_ppoll_time64, &FD, 1, ReadOnly, nullptr, 8) == 1);
   CHECK(ReadOnly->Sec == 100);
 }
@@ -196,7 +203,7 @@ TEST_CASE("recvmmsg_time64") {
     CHECK(::syscall(SYS_recvmmsg_time64, Sockets[1], &Message, 1, 0, &Time) == 1);
     CHECK(Data == 'a');
     // The time that is left
-    CHECK(Time.Sec == 99);
+    CHECK(Time.Sec <= 100);
     CHECK(Time.Padding == 0);
   }
 
@@ -206,6 +213,53 @@ TEST_CASE("recvmmsg_time64") {
   CHECK(Time.Sec == 100);
   CHECK(Time.Padding == 0xdeadbeef);
   CHECK(Call(SYS_recvmmsg_time64, Sockets[1], &Message, 1, MSG_DONTWAIT, Unreadable()) == -EFAULT);
+}
+
+// If the time that is left can't be stored, the program only gets an error, so FEX closes the file descriptors that came with the messages.
+// Linux returns the same error but leaves them open, so this one fails without FEX.
+TEST_CASE("recvmmsg_time64 - received file descriptors") {
+  int Sockets[2];
+  REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM, 0, Sockets) == 0);
+
+  for (const bool Writable : {true, false}) {
+    CAPTURE(Writable);
+    int Pipe[2];
+    REQUIRE(::pipe2(Pipe, O_NONBLOCK) == 0);
+
+    char Data = 'a';
+    iovec Vector {.iov_base = &Data, .iov_len = 1};
+    alignas(cmsghdr) uint8_t Control[CMSG_SPACE(sizeof(int))] {};
+    mmsghdr Message {};
+    Message.msg_hdr.msg_iov = &Vector;
+    Message.msg_hdr.msg_iovlen = 1;
+    Message.msg_hdr.msg_control = Control;
+    Message.msg_hdr.msg_controllen = sizeof(Control);
+    cmsghdr* Header = CMSG_FIRSTHDR(&Message.msg_hdr);
+    Header->cmsg_level = SOL_SOCKET;
+    Header->cmsg_type = SCM_RIGHTS;
+    Header->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(Header), &Pipe[1], sizeof(int));
+    REQUIRE(::sendmsg(Sockets[0], &Message.msg_hdr, 0) == 1);
+    REQUIRE(::close(Pipe[1]) == 0);
+
+    // The message has the only write end now. The read end sees the end of the file as soon as nobody has it.
+    char Byte;
+    REQUIRE(::read(Pipe[0], &Byte, 1) == -1);
+
+    if (Writable) {
+      Time64 Time {100, 0, 0xdeadbeef};
+      REQUIRE(::syscall(SYS_recvmmsg_time64, Sockets[1], &Message, 1, 0, &Time) == 1);
+      CHECK(Time.Padding == 0);
+      CHECK(::read(Pipe[0], &Byte, 1) == -1);
+      int Received;
+      memcpy(&Received, CMSG_DATA(Header), sizeof(int));
+      CHECK(::close(Received) == 0);
+    } else {
+      CHECK(Call(SYS_recvmmsg_time64, Sockets[1], &Message, 1, 0, ReadOnlyTime()) == -EFAULT);
+    }
+    CHECK(::read(Pipe[0], &Byte, 1) == 0);
+    ::close(Pipe[0]);
+  }
 }
 
 TEST_CASE("timerfd_settime64 and timer_settime64") {

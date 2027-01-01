@@ -102,6 +102,11 @@ public:
     return Host;
   }
 
+  // False if there is no time, or if it couldn't be read. Then Get() doesn't point to anything that FEX can read.
+  bool HasCopy() const {
+    return Host == Times.data();
+  }
+
 private:
   std::array<struct timespec, Count> Times {};
   struct timespec* Host {};

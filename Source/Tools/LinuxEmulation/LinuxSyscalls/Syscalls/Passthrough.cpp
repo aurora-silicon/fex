@@ -842,7 +842,7 @@ namespace x32 {
   PPoll64(FEXCore::Core::CpuStateFrame* Frame, uint64_t fds, uint64_t nfds, struct timespec* timeout, uint64_t sigmask, uint64_t sigsetsize) {
     GuestTimes64 Timeout(timeout);
     const uint64_t Result = LastSyscallRaw(Frame, SYSCALL_DEF(ppoll), fds, nfds, ToRegister(Timeout.Get()), sigmask, sigsetsize);
-    if (timeout && (Result <= -4096ULL || Result == -EINTR)) {
+    if (Timeout.HasCopy() && (Result <= -4096ULL || Result == -EINTR)) {
       // The time that is left. As in the kernel, it is no error if the program can't write there.
       (void)FaultSafeUserMemAccess::TryCopyToUser(timeout, Timeout.Get(), sizeof(*timeout));
     }
