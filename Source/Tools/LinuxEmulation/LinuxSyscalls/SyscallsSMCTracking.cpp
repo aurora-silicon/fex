@@ -1721,7 +1721,7 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
         }
       }
 
-      if (Resource->MappedFile) {
+      if (Resource->MappedFile && !ExtendedMetaData.empty()) {
         const fextl::string Filename = FHU::Filesystem::GetFilename(Resource->MappedFile->Filename);
 
         // We now have the filename and the offset in the filename getting mapped.
