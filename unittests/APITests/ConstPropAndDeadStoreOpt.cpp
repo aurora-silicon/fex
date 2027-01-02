@@ -1524,3 +1524,70 @@ TEST_CASE("ConstPropAndDeadStore - Round 2 End-to-end JIT codegen and O0 vs Opt 
     CHECK(EnvOptLSE.CompileInsnCount(BitCode, 8) < EnvO0.CompileInsnCount(BitCode, 8));
   }
 }
+
+TEST_CASE("ConstPropAndDeadStore - VectorImm value numbering distinguishes ShiftAmount and Do64BitExpansion") {
+  SECTION("Different ShiftAmount values do not collide in intra-block CSE") {
+    struct Case {
+      OpSize ElemSize;
+      uint8_t Imm;
+      uint8_t ShiftA;
+      uint8_t ShiftB;
+    };
+    const std::array<Case, 2> Cases {{
+      {OpSize::i32Bit, 0x80, 0, 8},
+      {OpSize::i64Bit, 0xFF, 0, 32},
+    }};
+    for (const auto& C : Cases) {
+      DirectIRHarness H;
+      H.Emit.SetCurrentCodeBlock(H.AddBlock(true));
+      auto X = H.Emit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      auto M1 = H.Emit._VectorImm(OpSize::i128Bit, C.ElemSize, C.Imm, C.ShiftA, false);
+      auto R1 = H.Emit._VAnd(OpSize::i128Bit, X, M1);
+      auto M2 = H.Emit._VectorImm(OpSize::i128Bit, C.ElemSize, C.Imm, C.ShiftB, false);
+      auto R2 = H.Emit._VAnd(OpSize::i128Bit, X, M2);
+      H.StoreReg(R1, 1, RegClass::FPRFixed, OpSize::i128Bit);
+      H.StoreReg(R2, 2, RegClass::FPRFixed, OpSize::i128Bit);
+      H.Exit(0x4000);
+
+      H.RunPass();
+
+      CHECK(H.CountOp(OP_VAND) == 2);
+      CHECK(H.CountOp(OP_VECTORIMM) == 2);
+    }
+  }
+
+  SECTION("Different Do64BitExpansion flags do not collide in intra-block CSE") {
+    DirectIRHarness H;
+    H.Emit.SetCurrentCodeBlock(H.AddBlock(true));
+    auto X = H.Emit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+    auto M1 = H.Emit._VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0x0F, 0, false);
+    auto R1 = H.Emit._VAnd(OpSize::i128Bit, X, M1);
+    auto M2 = H.Emit._VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0x0F, 0, true);
+    auto R2 = H.Emit._VAnd(OpSize::i128Bit, X, M2);
+    H.StoreReg(R1, 1, RegClass::FPRFixed, OpSize::i128Bit);
+    H.StoreReg(R2, 2, RegClass::FPRFixed, OpSize::i128Bit);
+    H.Exit(0x4000);
+
+    H.RunPass();
+
+    CHECK(H.CountOp(OP_VAND) == 2);
+    CHECK(H.CountOp(OP_VECTORIMM) == 2);
+  }
+
+  SECTION("Identical VectorImm operands with ShiftAmount and Do64BitExpansion still CSE") {
+    DirectIRHarness H;
+    H.Emit.SetCurrentCodeBlock(H.AddBlock(true));
+    auto X = H.Emit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+    auto M1 = H.Emit._VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0x0F, 0, true);
+    auto R1 = H.Emit._VAnd(OpSize::i128Bit, X, M1);
+    auto M2 = H.Emit._VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0x0F, 0, true);
+    auto R2 = H.Emit._VAnd(OpSize::i128Bit, X, M2);
+    H.StoreReg(R1, 1, RegClass::FPRFixed, OpSize::i128Bit);
+    H.StoreReg(R2, 2, RegClass::FPRFixed, OpSize::i128Bit);
+    H.Exit(0x4000);
+
+    H.RunPass();
+
+    CHECK(H.CountOp(OP_VAND) == 1);
+  }
+}

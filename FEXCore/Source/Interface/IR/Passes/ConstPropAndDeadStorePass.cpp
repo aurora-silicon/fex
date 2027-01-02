@@ -1260,7 +1260,8 @@ namespace {
       if (H->Op == OP_VECTORIMM) {
         const auto* VI = H->C<IROp_VectorImm>();
         return VNArg {
-          .Val = VI->Immediate,
+          .Val = static_cast<uint64_t>(VI->Immediate) | (static_cast<uint64_t>(VI->ShiftAmount) << 8) |
+                 (static_cast<uint64_t>(VI->Do64BitExpansion ? 1U : 0U) << 16),
           .Kind = 2,
           .Extra = static_cast<uint8_t>((static_cast<uint8_t>(H->Size) << 4) | static_cast<uint8_t>(H->ElementSize)),
         };
