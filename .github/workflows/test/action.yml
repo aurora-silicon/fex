@@ -4,6 +4,8 @@ inputs:
   target:
     description: 'The test target to run'
     required: true
+  log:
+    description: 'Name of the log, when a job runs the target more than once. The default is the target.'
 
 runs:
   using: composite
@@ -15,7 +17,9 @@ runs:
     - name: Move and Truncate Results
       if: ${{ always() }}
       shell: bash
+      env:
+        LOG: results/${{ inputs.log || inputs.target }}.log
       run: |
         mkdir -p results
-        mv build/Testing/Temporary/LastTest.log results/${{ inputs.target }}.log || true
-        truncate --size="<20M" results/${{ inputs.target }}.log || true
+        mv build/Testing/Temporary/LastTest.log "$LOG" || true
+        truncate --size="<20M" "$LOG" || true
