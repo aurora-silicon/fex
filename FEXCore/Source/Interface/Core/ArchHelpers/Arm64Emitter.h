@@ -144,6 +144,8 @@ protected:
   std::span<const ARMEmitter::VRegister> GeneralFPRegisters {};
   std::array<FEXCore::X86State::X86Reg, 32> ARMToX86RegMap {};
   uint32_t PairRegisters = 0;
+  // False when x86 PF/AF live in NZCV (Apple APFLG) and REG_PF/REG_AF are reclaimed for dynamic allocation.
+  bool PFAFInRegisters {true};
 
   bool SupportCodeRelocations;
 

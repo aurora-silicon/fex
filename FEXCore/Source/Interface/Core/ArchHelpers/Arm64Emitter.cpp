@@ -82,6 +82,13 @@ namespace x64 {
     ARMEmitter::Reg::r24, ARMEmitter::Reg::r30, ARMEmitter::Reg::r18,
   };
 
+  // With Apple APFLG, x86 PF/AF live in NZCV, so callee-saved REG_PF/REG_AF (r26/r27) join dynamic RA.
+  // Place them before caller-saved r30/r18 while leaving the first RAPairs (4) pair registers unchanged.
+  constexpr std::array<ARMEmitter::Register, 9> RA_APFLG = {
+    ARMEmitter::Reg::r20, ARMEmitter::Reg::r21, ARMEmitter::Reg::r22, ARMEmitter::Reg::r23, ARMEmitter::Reg::r24, REG_PF, REG_AF,
+    ARMEmitter::Reg::r30, ARMEmitter::Reg::r18,
+  };
+
   constexpr unsigned RAPairs = 4;
 
   // Dynamic GPRs
@@ -282,6 +289,31 @@ namespace x32 {
     ARMEmitter::Reg::r19,
   };
 
+#ifndef ARCHITECTURE_arm64ec
+  // With Apple APFLG, x86 PF/AF live in NZCV, so callee-saved REG_PF/REG_AF (r26/r27) join dynamic RA.
+  // First RAPairs (10) registers remain unchanged.
+  constexpr std::array<ARMEmitter::Register, 16> RA_APFLG = {
+    ARMEmitter::Reg::r20,
+    ARMEmitter::Reg::r21,
+    ARMEmitter::Reg::r22,
+    ARMEmitter::Reg::r23,
+
+    ARMEmitter::Reg::r12,
+    ARMEmitter::Reg::r13,
+    ARMEmitter::Reg::r14,
+    ARMEmitter::Reg::r15,
+    ARMEmitter::Reg::r16,
+    ARMEmitter::Reg::r17,
+    ARMEmitter::Reg::r29,
+    ARMEmitter::Reg::r30,
+
+    ARMEmitter::Reg::r24,
+    ARMEmitter::Reg::r19,
+    REG_PF,
+    REG_AF,
+  };
+#endif
+
   constexpr std::array<ARMEmitter::Register, 7> NotPreserved_Dynamic = {
     ARMEmitter::Reg::r12, ARMEmitter::Reg::r13, ARMEmitter::Reg::r14, ARMEmitter::Reg::r15,
     ARMEmitter::Reg::r16, ARMEmitter::Reg::r17, ARMEmitter::Reg::r30,
@@ -395,12 +427,18 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
     if (EmitterCTX->HostFeatures.SupportsAPFLG) {
       GeneralRegisters = x64::RA_APFLG;
       GeneralRegistersNotPreserved = x64::NotPreserved_Dynamic_APFLG;
+      PFAFInRegisters = false;
     } else {
       GeneralRegisters = x64::RA;
       GeneralRegistersNotPreserved = x64::NotPreserved_Dynamic;
     }
 #else
-    GeneralRegisters = x64::RA;
+    if (EmitterCTX->HostFeatures.SupportsAPFLG) {
+      GeneralRegisters = x64::RA_APFLG;
+      PFAFInRegisters = false;
+    } else {
+      GeneralRegisters = x64::RA;
+    }
     GeneralRegistersNotPreserved = x64::NotPreserved_Dynamic;
 #endif
     StaticFPRegisters = x64::SRAFPR;
@@ -410,7 +448,16 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
     PairRegisters = x32::RAPairs;
 
     StaticRegisters = x32::SRA;
+#ifndef ARCHITECTURE_arm64ec
+    if (EmitterCTX->HostFeatures.SupportsAPFLG) {
+      GeneralRegisters = x32::RA_APFLG;
+      PFAFInRegisters = false;
+    } else {
+      GeneralRegisters = x32::RA;
+    }
+#else
     GeneralRegisters = x32::RA;
+#endif
     GeneralRegistersNotPreserved = x32::NotPreserved_Dynamic;
 
     StaticFPRegisters = x32::SRAFPR;
@@ -418,7 +465,8 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
   }
 
   ARMToX86RegMap.fill(FEXCore::X86State::X86Reg::REG_INVALID);
-  for (size_t i = 0; i < StaticRegisters.size(); ++i) {
+  const size_t MappedStaticCount = PFAFInRegisters ? StaticRegisters.size() : StaticRegisters.size() - 2;
+  for (size_t i = 0; i < MappedStaticCount; ++i) {
     const uint32_t Idx = StaticRegisters[i].Idx();
     if (Idx < ARMToX86RegMap.size()) {
       ARMToX86RegMap[Idx] = static_cast<FEXCore::X86State::X86Reg>(FEXCore::ToUnderlying(FEXCore::X86State::X86Reg::REG_RAX) + i);
@@ -1704,12 +1752,7 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
   }
 
   // Now handle PF/AF
-#ifdef ARCHITECTURE_arm64ec
-  const bool ReclaimedPFAF = EmitterCTX->Config.Is64BitMode() && EmitterCTX->HostFeatures.SupportsAPFLG;
-#else
-  const bool ReclaimedPFAF = false;
-#endif
-  if (!ReclaimedPFAF && Options.NZCV && PFAFSpillMask) {
+  if (PFAFInRegisters && Options.NZCV && PFAFSpillMask) {
     auto PFOffset = offsetof(FEXCore::Core::CpuStateFrame, State.pf_raw);
     auto AFOffset = offsetof(FEXCore::Core::CpuStateFrame, State.af_raw);
     LOGMAN_THROW_A_FMT(PFAFSpillMask == PFAFMask, "PF/AF not spilled together");
@@ -1780,12 +1823,7 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
 }
 
 void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
-#ifdef ARCHITECTURE_arm64ec
-  const bool ReclaimedPFAF = EmitterCTX->Config.Is64BitMode() && EmitterCTX->HostFeatures.SupportsAPFLG;
-#else
-  const bool ReclaimedPFAF = false;
-#endif
-  const size_t TempRegLimit = ReclaimedPFAF ? StaticRegisters.size() - 2 : StaticRegisters.size();
+  const size_t TempRegLimit = !PFAFInRegisters ? StaticRegisters.size() - 2 : StaticRegisters.size();
   auto FindTempReg = [this, TempRegLimit](uint32_t* GPRFillMask) -> std::optional<ARMEmitter::Register> {
     for (size_t i = 0; i < TempRegLimit; ++i) {
       const auto Reg = StaticRegisters[i];
@@ -1910,7 +1948,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
   }
 
   // Now handle PF/AF
-  if (!ReclaimedPFAF && Options.NZCV && PFAFFillMask) {
+  if (PFAFInRegisters && Options.NZCV && PFAFFillMask) {
     LOGMAN_THROW_A_FMT(PFAFFillMask == PFAFMask, "PF/AF not filled together");
 
     ldp<ARMEmitter::IndexType::OFFSET>(REG_PF.W(), REG_AF.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.pf_raw));
