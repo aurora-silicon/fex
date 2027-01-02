@@ -2926,33 +2926,33 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     br(TMP2);
   }
 
-  ARMEmitter::ForwardLabel l_ExitLink;
-  for (auto& PendingJumpThunk : PendingJumpThunks) {
-    // Align as 64-bit atomics are used on the HostCode field.
-    Align(8);
+  if (!PendingJumpThunks.empty()) {
+    ARMEmitter::ForwardLabel l_ExitLink;
+    for (auto& PendingJumpThunk : PendingJumpThunks) {
+      // Align as 64-bit atomics are used on the HostCode field.
+      Align(8);
 
-    ARMEmitter::ForwardLabel l_DoLink;
-    uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
-    BindOrRestart(&PendingJumpThunk.Label);
-    b_OrRestart(&l_DoLink);
-    br(TMP1);
-    BindOrRestart(&l_DoLink);
-    ldr(TMP1, &l_ExitLink);
-    blr(TMP1);
+      ARMEmitter::ForwardLabel l_DoLink;
+      uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
+      BindOrRestart(&PendingJumpThunk.Label);
+      b_OrRestart(&l_DoLink);
+      br(TMP1);
+      BindOrRestart(&l_DoLink);
+      ldr(TMP1, &l_ExitLink);
+      blr(TMP1);
 
-    // This is a ExitFunctionLinkData struct
-    dc64(0); // HostCode
-    if (PendingJumpThunk.PatchSiteAddress) {
-      // GuestRIP with an extra step
-      PlaceNamedSymbolLiteral(
-        InsertGuestPatchableRIPLiteral(PendingJumpThunk.GuestRIP, PendingJumpThunk.PatchSiteAddress, PendingJumpThunk.PatchSiteSize));
-    } else {
-      PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(PendingJumpThunk.GuestRIP)); // GuestRIP
+      // This is a ExitFunctionLinkData struct
+      dc64(0); // HostCode
+      if (PendingJumpThunk.PatchSiteAddress) {
+        // GuestRIP with an extra step
+        PlaceNamedSymbolLiteral(
+          InsertGuestPatchableRIPLiteral(PendingJumpThunk.GuestRIP, PendingJumpThunk.PatchSiteAddress, PendingJumpThunk.PatchSiteSize));
+      } else {
+        PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(PendingJumpThunk.GuestRIP)); // GuestRIP
+      }
+      dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
     }
-    dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
-  }
 
-  if (!HotCount) {
     BindOrRestart(&l_ExitLink);
     PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
   }
