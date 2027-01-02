@@ -1227,6 +1227,7 @@ void Dispatcher::EmitDispatcher() {
       ARMEmitter::ForwardLabel SlowPath;
       ARMEmitter::ForwardLabel SpecialOrSlow;
       ARMEmitter::BackwardLabel FastDoSvc;
+      ARMEmitter::BackwardLabel FastWithArg4;
 
       // Fall back to the full C++ syscall handler whenever emulated seccomp filters are active.
       ldr(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, HasSeccompFilter));
@@ -1274,10 +1275,11 @@ void Dispatcher::EmitDispatcher() {
       // ARM64 syscall ABI: x0=RDI, x1=RSI, x2=RDX, x3=R10, x4=R8, x5=R9, x8=nr.
       static_assert(FEXCore::X86State::REG_RDI == FEXCore::X86State::REG_RSI + 1);
       static_assert(FEXCore::X86State::REG_R9 == FEXCore::X86State::REG_R8 + 1);
+      ldr(ARMEmitter::XReg::x3, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_R10));
+      (void)Bind(&FastWithArg4);
       ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x1, ARMEmitter::XReg::x0, STATE,
                                          ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_RSI));
       ldr(ARMEmitter::XReg::x2, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_RDX));
-      ldr(ARMEmitter::XReg::x3, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_R10));
       ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, STATE,
                                          ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_R8));
 
@@ -1339,11 +1341,12 @@ void Dispatcher::EmitDispatcher() {
       static_assert(FEXCore::HLE::SyscallHandler::DIRECT_PASSTHROUGH_PRIVATE_FUTEX == -3);
       cmn(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r8, 3);
       (void)b(ARMEmitter::Condition::CC_NE, &SlowPath);
-      ldr(TMP2, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_R10));
-      cmp(ARMEmitter::Size::i64Bit, TMP2, 128 | 2);
+      // Pass the same flags we checked, even if a signal edits the guest frame.
+      ldr(ARMEmitter::XReg::x3, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_R10));
+      cmp(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::x3, 128 | 2);
       (void)b(ARMEmitter::Condition::CC_NE, &SlowPath);
       mov(ARMEmitter::XReg::x8, TMP1); // The checked table index is also the ARM64 syscall number.
-      (void)b(&FastDoSvc);
+      (void)b(&FastWithArg4);
 
       (void)Bind(&CheckIoctl);
       // Userfaultfd ioctls (_IOC_TYPE(request) == UFFDIO) need FEX emulation.

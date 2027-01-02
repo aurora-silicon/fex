@@ -626,6 +626,33 @@ static bool SharedFutex2(uint8_t* Memory, const RunCode& Run) {
 }
 
 #ifdef __x86_64__
+TEST_CASE("Private scalar futexes on a page with translated code") {
+  constexpr long Flags = FUTEX_PRIVATE_FLAG | FUTEX_SIZE_32;
+  constexpr long Mask = 0xFFFFFFFFL;
+  auto Page = Map(PageSize);
+  auto Memory = Page + 64;
+  memcpy(Memory, &FutexValue, sizeof(FutexValue));
+  WriteCode(Page + CodeOffset, 1);
+  REQUIRE(Call(Page) == 1);
+
+  // The value differs so that the wait returns immediately.
+  const long Wait = syscall(SYS_FUTEX_WAIT, Memory, OtherValue, Mask, Flags, nullptr, 0);
+  const int WaitError = errno;
+  REQUIRE(Call(Page) == 1);
+  const long Wake = syscall(SYS_FUTEX_WAKE, Memory, Mask, 1, Flags);
+  const int WakeError = errno;
+  CHECK(Load<uint32_t>(Memory) == FutexValue);
+  CHECK(Call(Page) == 1);
+  REQUIRE(munmap(Page, PageSize) == 0);
+
+  if (Wait == -1 && WaitError == ENOSYS && Wake == -1 && WakeError == ENOSYS) {
+    SKIP("Scalar futex2 calls unavailable");
+  }
+  CHECK(Wait == -1);
+  CHECK(WaitError == EAGAIN);
+  CHECK(Wake == 0);
+}
+
 // Reads a file. The kernel stores a key in the request. FEX has no aio for 32-bit programs.
 static bool SubmitRequest(struct iocb* Request, char* Buffer, const RunCode& Run) {
   aio_context_t Context {};
