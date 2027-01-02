@@ -876,6 +876,8 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                 if (!FaultSafeCopyFromUser(&tp64, timeout, sizeof(tp64))) {
                                   return -EFAULT;
                                 }
+                                // Padding for the program, see GuestTimes64
+                                tp64.tv_nsec = static_cast<uint32_t>(tp64.tv_nsec);
                                 tp_ptr = &tp64;
                               }
 

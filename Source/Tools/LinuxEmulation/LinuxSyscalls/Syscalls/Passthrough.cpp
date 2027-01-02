@@ -12,6 +12,7 @@ $end_info$
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x32/Types.h"
 
+#include <FEXCore/Utils/X32ThreadSignalTimeHelpers.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
@@ -319,6 +320,24 @@ constexpr int16_t DirectPassthroughNumber(int X64SyscallNumber, int Arm64Syscall
                                    DirectPassthroughNumber(x64::SYSCALL_x64_##name, FEX::HLE::Arm64::SYSCALL_Arm64_##name));           \
   } while (false)
 
+namespace x32 {
+  static uint64_t ToRegister(const struct timespec* Time) {
+    return reinterpret_cast<uint64_t>(Time);
+  }
+
+  static uint64_t FutexWaitV(FEXCore::Core::CpuStateFrame* Frame, uint64_t waiters, uint64_t count, uint64_t flags,
+                             const struct timespec* timeout, uint64_t clock) {
+    GuestTimes64 Timeout(timeout);
+    return LastSyscallRaw(Frame, SYSCALL_DEF(futex_waitv), waiters, count, flags, ToRegister(Timeout.Get()), clock);
+  }
+
+  static uint64_t FutexWait(FEXCore::Core::CpuStateFrame* Frame, uint64_t uaddr, uint64_t val, uint64_t mask, uint64_t flags,
+                            const struct timespec* timeout, uint64_t clock) {
+    GuestTimes64 Timeout(timeout);
+    return LastSyscallRaw(Frame, SYSCALL_DEF(futex_wait), uaddr, val, mask, flags, ToRegister(Timeout.Get()), clock);
+  }
+} // namespace x32
+
 static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   auto ReadHandler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, void* buf, size_t count) -> uint64_t {
     if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsRead(fd, buf, count)) {
@@ -515,7 +534,8 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(memfd_secret, 1);
   REGISTER_PASSTHROUGH_COMMON(process_mrelease, 2);
   if (Handler->IsHostKernelVersionAtLeast(5, 16, 0)) {
-    REGISTER_PASSTHROUGH_COMMON(futex_waitv, 5);
+    REGISTER_PASSTHROUGH_X64(futex_waitv, 5);
+    REGISTER_SYSCALL_IMPL_X32(futex_waitv, x32::FutexWaitV);
   } else {
     REGISTER_SYSCALL_IMPL(futex_waitv, UnimplementedSyscallSafe);
   }
@@ -527,7 +547,8 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
 
   if (Handler->IsHostKernelVersionAtLeast(6, 8, 0)) {
     REGISTER_PASSTHROUGH_COMMON(futex_wake, 4);
-    REGISTER_PASSTHROUGH_COMMON(futex_wait, 6);
+    REGISTER_PASSTHROUGH_X64(futex_wait, 6);
+    REGISTER_SYSCALL_IMPL_X32(futex_wait, x32::FutexWait);
     REGISTER_PASSTHROUGH_COMMON(futex_requeue, 4);
     REGISTER_PASSTHROUGH_COMMON(statmount, 4);
     REGISTER_PASSTHROUGH_COMMON(listmount, 4);
@@ -799,6 +820,57 @@ namespace x32 {
     return RightsChange2<SYSCALL_DEF(setgroups)>(Frame, size, HostList);
   }
 
+  static uint64_t ClockSetTime64(FEXCore::Core::CpuStateFrame* Frame, uint64_t clock, const struct timespec* time) {
+    GuestTimes64 Time(time);
+    return LastSyscallRaw(Frame, SYSCALL_DEF(clock_settime), clock, ToRegister(Time.Get()));
+  }
+
+  static uint64_t
+  ClockNanosleep64(FEXCore::Core::CpuStateFrame* Frame, uint64_t clock, uint64_t flags, const struct timespec* request, uint64_t remain) {
+    GuestTimes64 Request(request);
+    return LastSyscallRaw(Frame, SYSCALL_DEF(clock_nanosleep), clock, flags, ToRegister(Request.Get()), remain);
+  }
+
+  // For the calls that take two times as the third of four arguments
+  template<int syscall_num>
+  static uint64_t SetTimes64(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, const struct timespec* times, uint64_t arg4) {
+    GuestTimes64<2> Times(times);
+    return LastSyscallRaw(Frame, syscall_num, arg1, arg2, ToRegister(Times.Get()), arg4);
+  }
+
+  static uint64_t
+  PPoll64(FEXCore::Core::CpuStateFrame* Frame, uint64_t fds, uint64_t nfds, struct timespec* timeout, uint64_t sigmask, uint64_t sigsetsize) {
+    GuestTimes64 Timeout(timeout);
+    const uint64_t Result = LastSyscallRaw(Frame, SYSCALL_DEF(ppoll), fds, nfds, ToRegister(Timeout.Get()), sigmask, sigsetsize);
+    if (Timeout.HasCopy() && (Result <= -4096ULL || Result == -EINTR)) {
+      // The time that is left. As in the kernel, it is no error if the program can't write there.
+      (void)FaultSafeUserMemAccess::TryCopyToUser(timeout, Timeout.Get(), sizeof(*timeout));
+    }
+    return Result;
+  }
+
+  template<int syscall_num>
+  static uint64_t MessageQueueTimed64(FEXCore::Core::CpuStateFrame* Frame, uint64_t queue, uint64_t message, uint64_t size,
+                                      uint64_t priority, const struct timespec* timeout) {
+    GuestTimes64 Timeout(timeout);
+    return LastSyscallRaw(Frame, syscall_num, queue, message, size, priority, ToRegister(Timeout.Get()));
+  }
+
+  static uint64_t SemTimedOp64(FEXCore::Core::CpuStateFrame* Frame, uint64_t semid, uint64_t ops, uint64_t count, const struct timespec* timeout) {
+    GuestTimes64 Timeout(timeout);
+    return LastSyscallRaw(Frame, SYSCALL_DEF(semtimedop), semid, ops, count, ToRegister(Timeout.Get()));
+  }
+
+  static uint64_t Futex64(FEXCore::Core::CpuStateFrame* Frame, uint64_t uaddr, uint64_t op, uint64_t val, const struct timespec* timeout,
+                          uint64_t uaddr2, uint64_t val3) {
+    if (!FEXCore::Utils::X32Compat::FutexOpTakesTimespec(op)) {
+      // For these it is a number, or nothing
+      return LastSyscallRaw(Frame, SYSCALL_DEF(futex), uaddr, op, val, ToRegister(timeout), uaddr2, val3);
+    }
+    GuestTimes64 Timeout(timeout);
+    return LastSyscallRaw(Frame, SYSCALL_DEF(futex), uaddr, op, val, ToRegister(Timeout.Get()), uaddr2, val3);
+  }
+
   void RegisterPassthrough(FEX::HLE::SyscallHandler* Handler) {
     RegisterCommon(Handler);
     REGISTER_SYSCALL_IMPL_X32(getuid, GetID16<SYSCALL_DEF(getuid)>);
@@ -849,20 +921,20 @@ namespace x32 {
     REGISTER_SYSCALL_IMPL_X32(setfsgid32, RightsChange1<SYSCALL_DEF(setfsgid)>);
     REGISTER_SYSCALL_IMPL_X32(sendfile64, SyscallPassthrough4<SYSCALL_DEF(sendfile)>);
     REGISTER_SYSCALL_IMPL_X32(clock_gettime64, SyscallPassthrough2<SYSCALL_DEF(clock_gettime)>);
-    REGISTER_SYSCALL_IMPL_X32(clock_settime64, SyscallPassthrough2<SYSCALL_DEF(clock_settime)>);
+    REGISTER_SYSCALL_IMPL_X32(clock_settime64, ClockSetTime64);
     REGISTER_SYSCALL_IMPL_X32(clock_adjtime64, SyscallPassthrough2<SYSCALL_DEF(clock_adjtime)>);
     REGISTER_SYSCALL_IMPL_X32(clock_getres_time64, SyscallPassthrough2<SYSCALL_DEF(clock_getres)>);
-    REGISTER_SYSCALL_IMPL_X32(clock_nanosleep_time64, SyscallPassthrough4<SYSCALL_DEF(clock_nanosleep)>);
+    REGISTER_SYSCALL_IMPL_X32(clock_nanosleep_time64, ClockNanosleep64);
     REGISTER_SYSCALL_IMPL_X32(timer_gettime64, SyscallPassthrough2<SYSCALL_DEF(timer_gettime)>);
-    REGISTER_SYSCALL_IMPL_X32(timer_settime64, SyscallPassthrough4<SYSCALL_DEF(timer_settime)>);
+    REGISTER_SYSCALL_IMPL_X32(timer_settime64, SetTimes64<SYSCALL_DEF(timer_settime)>);
     REGISTER_SYSCALL_IMPL_X32(timerfd_gettime64, SyscallPassthrough2<SYSCALL_DEF(timerfd_gettime)>);
-    REGISTER_SYSCALL_IMPL_X32(timerfd_settime64, SyscallPassthrough4<SYSCALL_DEF(timerfd_settime)>);
-    REGISTER_SYSCALL_IMPL_X32(utimensat_time64, SyscallPassthrough4<SYSCALL_DEF(utimensat)>);
-    REGISTER_SYSCALL_IMPL_X32(ppoll_time64, SyscallPassthrough5<SYSCALL_DEF(ppoll)>);
-    REGISTER_SYSCALL_IMPL_X32(mq_timedsend_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedsend)>);
-    REGISTER_SYSCALL_IMPL_X32(mq_timedreceive_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedreceive)>);
-    REGISTER_SYSCALL_IMPL_X32(semtimedop_time64, SyscallPassthrough4<SYSCALL_DEF(semtimedop)>);
-    REGISTER_SYSCALL_IMPL_X32(futex_time64, SyscallPassthrough6<SYSCALL_DEF(futex)>);
+    REGISTER_SYSCALL_IMPL_X32(timerfd_settime64, SetTimes64<SYSCALL_DEF(timerfd_settime)>);
+    REGISTER_SYSCALL_IMPL_X32(utimensat_time64, SetTimes64<SYSCALL_DEF(utimensat)>);
+    REGISTER_SYSCALL_IMPL_X32(ppoll_time64, PPoll64);
+    REGISTER_SYSCALL_IMPL_X32(mq_timedsend_time64, MessageQueueTimed64<SYSCALL_DEF(mq_timedsend)>);
+    REGISTER_SYSCALL_IMPL_X32(mq_timedreceive_time64, MessageQueueTimed64<SYSCALL_DEF(mq_timedreceive)>);
+    REGISTER_SYSCALL_IMPL_X32(semtimedop_time64, SemTimedOp64);
+    REGISTER_SYSCALL_IMPL_X32(futex_time64, Futex64);
     REGISTER_SYSCALL_IMPL_X32(sched_rr_get_interval_time64, SyscallPassthrough2<SYSCALL_DEF(sched_rr_get_interval)>);
   }
 } // namespace x32

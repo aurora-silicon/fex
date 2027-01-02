@@ -312,7 +312,7 @@ static uint64_t RecvMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, struct 
 }
 
 static uint64_t RecvMMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags,
-                         struct timespec* timeout_ts, timespec32* guest_timeout_ts = nullptr) {
+                         struct timespec* timeout_ts, timespec32* guest_timeout_ts = nullptr, struct timespec* guest_timeout_ts64 = nullptr) {
   vlen = std::min<uint32_t>(vlen, static_cast<uint32_t>(FEXCore::Utils::Socket32::MaxIovCount));
   if (vlen > 0 && !msgvec) {
     return -EFAULT;
@@ -429,6 +429,12 @@ static uint64_t RecvMMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_c
         CloseAllSurvivingFDs();
         return -EFAULT;
       }
+    }
+
+    // The host only stores the time that is left if it received something
+    if (guest_timeout_ts64 && Result > 0 && !FaultSafeCopyToUser(guest_timeout_ts64, timeout_ts, sizeof(*timeout_ts))) {
+      CloseAllSurvivingFDs();
+      return -EFAULT;
     }
   }
   SYSCALL_ERRNO();
@@ -1016,9 +1022,13 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
                               return RecvMMsg(Frame, sockfd, msgvec, vlen, flags, timed_ptr, timeout_ts);
                             });
 
-  REGISTER_SYSCALL_IMPL_X32(recvmmsg_time64,
-                            [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags,
-                               struct timespec* timeout_ts) -> uint64_t { return RecvMMsg(Frame, sockfd, msgvec, vlen, flags, timeout_ts); });
+  REGISTER_SYSCALL_IMPL_X32(
+    recvmmsg_time64,
+    [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags,
+       struct timespec* timeout_ts) -> uint64_t {
+      GuestTimes64 Timeout(timeout_ts);
+      return RecvMMsg(Frame, sockfd, msgvec, vlen, flags, Timeout.Get(), nullptr, Timeout.HasCopy() ? timeout_ts : nullptr);
+    });
 
   REGISTER_SYSCALL_IMPL_X32(recvmsg, [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, struct msghdr32* msg, int flags) -> uint64_t {
     return RecvMsg(Frame, sockfd, msg, flags);

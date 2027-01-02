@@ -208,9 +208,10 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(rt_sigtimedwait_time64,
                             [](FEXCore::Core::CpuStateFrame* Frame, uint64_t* set, compat_ptr<FEXCore::x86::siginfo_t> info,
                                const struct timespec* timeout, size_t sigsetsize) -> uint64_t {
+                              GuestTimes64 Timeout(timeout);
                               siginfo_t HostInfo {};
                               uint64_t Result = FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigTimedWait(
-                                set, info ? &HostInfo : nullptr, timeout, sigsetsize);
+                                set, info ? &HostInfo : nullptr, Timeout.Get(), sigsetsize);
                               if (FEXCore::Utils::X32Compat::ShouldWriteSigTimedWaitInfo(Result, static_cast<bool>(info))) {
                                 FaultSafeUserMemAccess::VerifyIsWritable(info, sizeof(*info));
                                 // We need to translate the 64-bit siginfo_t to 32-bit siginfo_t

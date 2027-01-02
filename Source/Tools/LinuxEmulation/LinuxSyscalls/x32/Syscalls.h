@@ -12,10 +12,12 @@ $end_info$
 
 #include "LinuxSyscalls/Syscalls.h"
 
+#include <array>
 #include <memory>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 namespace FEXCore {
 namespace Context {
@@ -71,6 +73,43 @@ public:
 private:
   void RegisterSyscallHandlers();
   fextl::unique_ptr<MemAllocator> AllocHandler {};
+};
+
+// The times that a program gives to a time64 call. The upper half of tv_nsec is padding, which the program doesn't have to set. The kernel
+// only ignores it for 32-bit processes, and FEX is a 64-bit one, so the host needs a copy without it.
+template<size_t Count = 1>
+class GuestTimes64 final {
+public:
+  explicit GuestTimes64(const struct timespec* Guest) {
+    if (!Guest) {
+      return;
+    }
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(Times.data(), Guest, sizeof(Times))) {
+      // This address is never valid, so the host returns EFAULT, or another error that it checks first.
+      Host = reinterpret_cast<struct timespec*>(~0ULL);
+      return;
+    }
+    for (auto& Time : Times) {
+      Time.tv_nsec = static_cast<uint32_t>(Time.tv_nsec);
+    }
+    Host = Times.data();
+  }
+  GuestTimes64(const GuestTimes64&) = delete;
+  GuestTimes64& operator=(const GuestTimes64&) = delete;
+
+  // For the host. Null if the program gave no time.
+  struct timespec* Get() {
+    return Host;
+  }
+
+  // False if there is no time, or if it couldn't be read. Then Get() doesn't point to anything that FEX can read.
+  bool HasCopy() const {
+    return Host == Times.data();
+  }
+
+private:
+  std::array<struct timespec, Count> Times {};
+  struct timespec* Host {};
 };
 
 void RegisterEpoll(FEX::HLE::SyscallHandler* Handler);
