@@ -3,6 +3,7 @@
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/Frontend.h"
 #include "Interface/Core/LookupCache.h"
 
 #include <FEXCore/Config/Config.h>
@@ -1818,6 +1819,104 @@ TEST_CASE("X87StackOptCrossBlock - Zero-trip while-loop with body write-before-r
             }
           }
         }
+      }
+    }
+  }
+}
+
+TEST_CASE("X87StackOptCrossBlock - Headerless x87 SCC loop from truncated switch jump table terminates") {
+  for (bool Is64Bit : {true, false}) {
+    for (bool ReducedPrecision : {true, false}) {
+      DYNAMIC_SECTION("Is64Bit=" << Is64Bit << " F64=" << ReducedPrecision) {
+        X87MultiBlockExecEnv Env(Is64Bit, ReducedPrecision, /*EnableAVX=*/false);
+
+        constexpr size_t NumCases = 4;
+        constexpr size_t TablePageOffset = 4096;
+        const uint64_t TableAddr = reinterpret_cast<uint64_t>(Env.CodeMem + TablePageOffset);
+        Env.SyscallHandler.ReadOnlyStart = TableAddr;
+        Env.SyscallHandler.ReadOnlyEnd = TableAddr + 4096;
+
+        // Lay out Case0..Case3 in ascending address order so BlocksToDecode.PopMin()
+        // decodes Case0's x87 self-loop first and hits MaxInst inside Case2 before Case3.
+        CodeBuilder Case0B;
+        const size_t LoopPos = Case0B.Pos();
+        Case0B.Emit({0xDD, 0x06}); // fld qword [rsi/esi]
+        Case0B.Emit({0xDE, 0xC1}); // faddp st1, st0
+        EmitDecReg(Case0B, Is64Bit, 1);
+        Case0B.EmitJcc8Back(0x75, LoopPos); // jnz .loop
+        Case0B.Emit({0xC3});                // ret
+        const uint64_t Case0RIP = Env.EmitCode(1, Case0B.Bytes);
+
+        fextl::vector<uint8_t> PadCase(8, 0x90);
+        PadCase.back() = 0xC3; // 7x nop + ret
+        const uint64_t Case1RIP = Env.EmitCode(2, PadCase);
+        const uint64_t Case2RIP = Env.EmitCode(3, PadCase);
+        const uint64_t Case3RIP = Env.EmitCode(4, {0xC3});
+
+        const std::array<uint64_t, NumCases> Targets = {Case0RIP, Case1RIP, Case2RIP, Case3RIP};
+        if (Is64Bit) {
+          std::memcpy(Env.CodeMem + TablePageOffset, Targets.data(), sizeof(Targets));
+        } else {
+          std::array<uint32_t, NumCases> Targets32 {};
+          for (size_t i = 0; i < NumCases; ++i) {
+            Targets32[i] = static_cast<uint32_t>(Targets[i]);
+          }
+          std::memcpy(Env.CodeMem + TablePageOffset, Targets32.data(), sizeof(Targets32));
+        }
+
+        const uint64_t CodeBase = reinterpret_cast<uint64_t>(Env.CodeMem);
+        CodeBuilder EntryB;
+        EntryB.Emit({0x83, 0xE0, 0x03}); // and eax, 3
+        size_t JmpOff = 0;
+        if (Is64Bit) {
+          EntryB.Emit({0x48, 0x8D, 0x15}); // lea rdx, [rip + rel32]
+          const uint64_t AfterLea = CodeBase + EntryB.Pos() + 4;
+          const int64_t Rel = static_cast<int64_t>(TableAddr) - static_cast<int64_t>(AfterLea);
+          REQUIRE(Rel >= INT32_MIN);
+          REQUIRE(Rel <= INT32_MAX);
+          EntryB.EmitImm32(static_cast<uint32_t>(static_cast<int32_t>(Rel)));
+          JmpOff = EntryB.Pos();
+          EntryB.Emit({0xFF, 0x24, 0xC2}); // jmp qword [rdx + rax*8]
+        } else {
+          JmpOff = EntryB.Pos();
+          EntryB.Emit({0xFF, 0x24, 0x85}); // jmp dword [eax*4 + TableAddr32]
+          EntryB.EmitImm32(static_cast<uint32_t>(TableAddr));
+        }
+        const uint64_t EntryRIP = Env.EmitCode(0, EntryB.Bytes);
+        const uint64_t JmpPC = EntryRIP + JmpOff;
+
+        // Compile with UnitKind::Whole and MaxInst=20: TryDiscoverSwitchJumpTable queues all 4 cases,
+        // Case0's x87 self-loop decodes, and MaxInst truncates before Case3. JUMPAbsoluteOp falls back
+        // to ExitFunction, leaving Case0 in CurrentIR as an unreachable x87 SCC with Headers.empty().
+        Env.Impl()->CompileRIPCount(Env.Thread, EntryRIP, /*MaxInst=*/20);
+
+        const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+        REQUIRE(Decoded != nullptr);
+        REQUIRE(Decoded->SwitchTables.contains(JmpPC));
+        bool HasCase0 = false;
+        bool HasCase3 = false;
+        for (const auto& Block : Decoded->Blocks) {
+          HasCase0 |= (Block.Entry == Case0RIP);
+          HasCase3 |= (Block.Entry == Case3RIP);
+        }
+        REQUIRE(HasCase0);
+        REQUIRE_FALSE(HasCase3);
+
+        // Execute through the fallback jump into Case0 and confirm architectural x87 results.
+        auto* AddVal = reinterpret_cast<double*>(Env.DataMem + 0);
+        *AddVal = 2.5;
+        Env.ResetState(0, 0x01);
+        Env.SetSTFromDouble(0, 0, 10.0);
+        auto& S = Env.Thread->CurrentFrame->State;
+        S.gregs[FEXCore::X86State::REG_RAX] = 0;
+        S.gregs[FEXCore::X86State::REG_RCX] = 3;
+        S.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uint64_t>(AddVal);
+
+        Env.Run(EntryRIP);
+
+        CHECK(Env.GetSTAsDouble(0) == 17.5);
+        CHECK(Env.GetTop() == 0);
+        CHECK(Env.GetFTW() == 0x01);
       }
     }
   }

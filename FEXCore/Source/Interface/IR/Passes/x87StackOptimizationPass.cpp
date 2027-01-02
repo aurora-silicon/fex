@@ -2958,7 +2958,7 @@ void X87StackOptimization::AnalyzeAndPlanMultiBlock(const IRListView& CurrentIR,
     // If this outer loop is ineligible (barrier, multi-header, or non-depth-neutral),
     // peel off its headers and search for eligible inner loops inside it.
     auto RecurseInnerLoops = [&]() {
-      if (Loop.size() <= Headers.size()) {
+      if (Headers.empty() || Loop.size() <= Headers.size()) {
         return;
       }
       fextl::vector<uint8_t> IsHdr(InitialBlockCount, 0);
