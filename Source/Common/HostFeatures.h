@@ -443,7 +443,9 @@ public:
 
   class MMFR0Reg final : public FeatureReg {
   public:
-    FIELD_FETCHER(ECV, ECV, 0b0010);
+    // ID_AA64MMFR0_EL1.ECV == 0b0001 implements FEAT_ECV (CNTPCTSS_EL0 / CNTVCTSS_EL0, matching Linux HWCAP2_ECV).
+    // 0b0010 adds only EL2 hypervisor counter-offset trap controls (CNTHCTL_EL2.ECV / CNTPOFF_EL2).
+    FIELD_FETCHER(ECV, ECV, 0b0001);
 
   private:
     enum Field {
