@@ -23,6 +23,7 @@ $end_info$
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <optional>
 
 namespace FEXCore {
 namespace ProductNames {
@@ -107,6 +108,8 @@ namespace ProductNames {
   static constexpr BrandString ARM_TahitiE_A18 = "Apple TahitiE (A18)";
   static constexpr BrandString ARM_SotraP_M5 = "Apple SotraP (M5)";
   static constexpr BrandString ARM_SotraE_M5 = "Apple SotraE (M5)";
+  static constexpr BrandString ARM_SotraP_M5Max = "Apple SotraP (M5 Max)";
+  static constexpr BrandString ARM_SotraM_M5Max = "Apple SotraM (M5 Max)";
   static constexpr BrandString ARM_AppleSilicon = "Apple Silicon";
 
   static constexpr BrandString ARM_ORYON_1 = "Oryon-1";
@@ -205,11 +208,12 @@ void CPUIDEmu::SetupHostHybridFlag() {
   // CPU priority order
   // This is mostly arbitrary but will sort by some sort of CPU priority by performance
   // Relative list so things they will commonly end up in big.little configurations sort of relate
-  static constexpr std::array<CPUMIDR, 80> CPUMIDRs = {{
+  static constexpr std::array<CPUMIDR, 82> CPUMIDRs = {{
     // Typically big CPU cores
     {0x51, 0x002, 1, ProductNames::ARM_ORYON_3}, // Qualcomm Oryon-3
     {0x51, 0x001, 1, ProductNames::ARM_ORYON_1}, // Qualcomm Oryon-1
 
+    {0x61, 0x069, 1, ProductNames::ARM_SotraP_M5Max},    // Apple SotraP (M5 Max Super-core)
     {0x61, 0x065, 1, ProductNames::ARM_SotraP_M5},       // Apple SotraP (M5)
     {0x61, 0x061, 1, ProductNames::ARM_TahitiP_A18},     // Apple TahitiP (A18)
     {0x61, 0x053, 1, ProductNames::ARM_DonanP_M4},       // Apple DonanP (M4)
@@ -272,6 +276,7 @@ void CPUIDEmu::SetupHostHybridFlag() {
     {0x41, 0xd07, 1, ProductNames::ARM_A57}, // A57
 
     // Typically Little CPU cores
+    {0x61, 0x068, 0, ProductNames::ARM_SotraM_M5Max},   // Apple SotraM (M5 Max M-core)
     {0x61, 0x064, 1, ProductNames::ARM_SotraE_M5},      // Apple SotraE (M5)
     {0x61, 0x060, 1, ProductNames::ARM_TahitiE_A18},    // Apple TahitiE (A18)
     {0x61, 0x052, 1, ProductNames::ARM_DonanE_M4},      // Apple DonanE (M4)
@@ -556,12 +561,111 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_02h(uint32_t Leaf) const {
   return Res;
 }
 
+#ifdef ARCHITECTURE_arm64
+namespace {
+  struct AppleM5MaxCacheGeometry {
+    uint32_t L1D_KB;
+    uint32_t L1D_Ways;
+    uint32_t L1I_KB;
+    uint32_t L1I_Ways;
+    uint32_t L2_KB;
+    uint32_t L2_Ways;
+    uint32_t L2_SharingCores;
+    uint32_t L3_KB;
+    uint32_t L3_Ways;
+  };
+
+  std::optional<AppleM5MaxCacheGeometry> GetAppleM5MaxCacheGeometry(uint32_t MIDR, uint32_t TotalCores) {
+    const uint8_t Implementer = MIDR >> 24;
+    const uint16_t Part = (MIDR >> 4) & 0xFFF;
+    if (Implementer != 0x61) {
+      return std::nullopt;
+    }
+    if (Part == 0x069) {
+      // Apple SotraP (M5 Max Super-core): 128 KiB L1D, 192 KiB L1I, 16 MiB L2 (6-core cluster), 32 MiB SLC/L3
+      return AppleM5MaxCacheGeometry {
+        .L1D_KB = 128,
+        .L1D_Ways = 8,
+        .L1I_KB = 192,
+        .L1I_Ways = 6,
+        .L2_KB = 16384,
+        .L2_Ways = 16,
+        .L2_SharingCores = std::min<uint32_t>(TotalCores, 6),
+        .L3_KB = 32768,
+        .L3_Ways = 16,
+      };
+    }
+    if (Part == 0x068) {
+      // Apple SotraM (M5 Max M-core): 64 KiB L1D, 128 KiB L1I, 8 MiB L2 (6-core cluster), 32 MiB SLC/L3
+      return AppleM5MaxCacheGeometry {
+        .L1D_KB = 64,
+        .L1D_Ways = 8,
+        .L1I_KB = 128,
+        .L1I_Ways = 8,
+        .L2_KB = 8192,
+        .L2_Ways = 16,
+        .L2_SharingCores = std::min<uint32_t>(TotalCores, 6),
+        .L3_KB = 32768,
+        .L3_Ways = 16,
+      };
+    }
+    return std::nullopt;
+  }
+
+  FEXCore::CPUID::FunctionResults
+  BuildAppleM5MaxCacheLeaf(const AppleM5MaxCacheGeometry& Geom, uint32_t Cores, uint32_t Leaf, bool IncludeIntelFields) {
+    FEXCore::CPUID::FunctionResults Res {};
+    constexpr uint32_t CacheType_Data = 1;
+    constexpr uint32_t CacheType_Instruction = 2;
+    constexpr uint32_t CacheType_Unified = 3;
+    const uint32_t CoreCount = Cores > 0 ? (Cores - 1) : 0;
+    const uint32_t IntelCoreBits = IncludeIntelFields ? (CoreCount << 26) : 0U;
+
+    if (Leaf == 0) {
+      const uint32_t Sets = (Geom.L1D_KB * 16) / Geom.L1D_Ways;
+      Res.eax = CacheType_Data | (0b001U << 5) | (1U << 8) | IntelCoreBits;
+      Res.ebx = (63U << 0) | ((Geom.L1D_Ways - 1) << 22);
+      Res.ecx = Sets - 1;
+      Res.edx = 0;
+    } else if (Leaf == 1) {
+      const uint32_t Sets = (Geom.L1I_KB * 16) / Geom.L1I_Ways;
+      Res.eax = CacheType_Instruction | (0b001U << 5) | (1U << 8) | IntelCoreBits;
+      Res.ebx = (63U << 0) | ((Geom.L1I_Ways - 1) << 22);
+      Res.ecx = Sets - 1;
+      Res.edx = 0;
+    } else if (Leaf == 2) {
+      const uint32_t Sets = (Geom.L2_KB * 16) / Geom.L2_Ways;
+      const uint32_t L2Share = Geom.L2_SharingCores > 0 ? (Geom.L2_SharingCores - 1) : 0;
+      Res.eax = CacheType_Unified | (0b010U << 5) | (1U << 8) | (L2Share << 14) | IntelCoreBits;
+      Res.ebx = (63U << 0) | ((Geom.L2_Ways - 1) << 22);
+      Res.ecx = Sets - 1;
+      Res.edx = 0;
+    } else if (Leaf == 3) {
+      const uint32_t Sets = (Geom.L3_KB * 16) / Geom.L3_Ways;
+      Res.eax = CacheType_Unified | (0b011U << 5) | (1U << 8) | (CoreCount << 14) | IntelCoreBits;
+      Res.ebx = (63U << 0) | ((Geom.L3_Ways - 1) << 22);
+      Res.ecx = Sets - 1;
+      Res.edx = IncludeIntelFields ? (1U << 2) : 0U;
+    }
+    return Res;
+  }
+} // namespace
+#endif
+
 // 4: Deterministic cache parameters for each level
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_04h(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
 #ifdef CPUID_AMD
   // CPUID function 4h is Intel exclusive.
   return Res;
+#endif
+#ifdef ARCHITECTURE_arm64
+  if (!PerCPUData.empty()) {
+    const uint32_t CPU = std::min<uint32_t>(GetCPUID(), static_cast<uint32_t>(PerCPUData.size() - 1));
+    if (auto M5Max = GetAppleM5MaxCacheGeometry(PerCPUData[CPU].MIDR, Cores)) {
+      return BuildAppleM5MaxCacheLeaf(*M5Max, Cores, Leaf, true);
+    }
+  }
 #endif
   constexpr uint32_t CacheType_Data = 1;
   constexpr uint32_t CacheType_Instruction = 2;
@@ -1131,17 +1235,33 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0005h(uint32_t Leaf) con
             (64 << 16) | // Number of TLB data entries
             (255 << 24); // data TLB associativity type (full)
 
+  uint32_t L1D_KB = 32;
+  uint32_t L1D_Ways = 8;
+  uint32_t L1I_KB = 64;
+  uint32_t L1I_Ways = 4;
+#ifdef ARCHITECTURE_arm64
+  if (!PerCPUData.empty()) {
+    const uint32_t CPU = std::min<uint32_t>(GetCPUID(), static_cast<uint32_t>(PerCPUData.size() - 1));
+    if (auto M5Max = GetAppleM5MaxCacheGeometry(PerCPUData[CPU].MIDR, Cores)) {
+      L1D_KB = M5Max->L1D_KB;
+      L1D_Ways = M5Max->L1D_Ways;
+      L1I_KB = M5Max->L1I_KB;
+      L1I_Ways = M5Max->L1I_Ways;
+    }
+  }
+#endif
+
   // L1 data cache identifiers
-  Res.ecx = (64 << 0) | // L1 data cache size line in bytes
-            (1 << 8) |  // L1 data cachelines per tag
-            (8 << 16) | // L1 data cache associativity
-            (32 << 24); // L1 data cache size in KB
+  Res.ecx = (64 << 0) |        // L1 data cache size line in bytes
+            (1 << 8) |         // L1 data cachelines per tag
+            (L1D_Ways << 16) | // L1 data cache associativity
+            (L1D_KB << 24);    // L1 data cache size in KB
 
   // L1 instruction cache identifiers
-  Res.edx = (64 << 0) | // L1 instruction cache line size in bytes
-            (1 << 8) |  // L1 instruction cachelines per tag
-            (4 << 16) | // L1 instruction cache associativity
-            (64 << 24); // L1 instruction cache size in KB
+  Res.edx = (64 << 0) |        // L1 instruction cache line size in bytes
+            (1 << 8) |         // L1 instruction cachelines per tag
+            (L1I_Ways << 16) | // L1 instruction cache associativity
+            (L1I_KB << 24);    // L1 instruction cache size in KB
 
   return Res;
 }
@@ -1162,17 +1282,33 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0006h(uint32_t Leaf) con
             (1536 << 16) | // Number of TLB data entries
             (5 << 28);     // data TLB associativity type
 
+  uint32_t L2_KB = 512;
+  uint32_t L2_AssocCode = 6; // 8-way
+  uint32_t L3_512KBUnits = 16;
+  uint32_t L3_AssocCode = 6; // 8-way
+#ifdef ARCHITECTURE_arm64
+  if (!PerCPUData.empty()) {
+    const uint32_t CPU = std::min<uint32_t>(GetCPUID(), static_cast<uint32_t>(PerCPUData.size() - 1));
+    if (auto M5Max = GetAppleM5MaxCacheGeometry(PerCPUData[CPU].MIDR, Cores)) {
+      L2_KB = M5Max->L2_KB;
+      L2_AssocCode = 8; // 16-way
+      L3_512KBUnits = M5Max->L3_KB / 512;
+      L3_AssocCode = 8; // 16-way
+    }
+  }
+#endif
+
   // L2 cache identifiers
-  Res.ecx = (64 << 0) |  // cacheline size
-            (1 << 8) |   // cachelines per tag
-            (6 << 12) |  // cache associativity
-            (512 << 16); // L2 cache size in KB
+  Res.ecx = (64 << 0) |            // cacheline size
+            (1 << 8) |             // cachelines per tag
+            (L2_AssocCode << 12) | // cache associativity
+            (L2_KB << 16);         // L2 cache size in KB
 
   // L3 cache identifiers
-  Res.edx = (64 << 0) | // cacheline size
-            (1 << 8) |  // cachelines per tag
-            (6 << 12) | // cache associativity
-            (16 << 18); // L2 cache size in KB
+  Res.edx = (64 << 0) |            // cacheline size
+            (1 << 8) |             // cachelines per tag
+            (L3_AssocCode << 12) | // cache associativity
+            (L3_512KBUnits << 18); // L3 cache size in 512KB units
   return Res;
 }
 
@@ -1224,6 +1360,14 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_001Dh(uint32_t Leaf) con
   // There are some minor changes though
 
   FEXCore::CPUID::FunctionResults Res {};
+#ifdef ARCHITECTURE_arm64
+  if (!PerCPUData.empty()) {
+    const uint32_t CPU = std::min<uint32_t>(GetCPUID(), static_cast<uint32_t>(PerCPUData.size() - 1));
+    if (auto M5Max = GetAppleM5MaxCacheGeometry(PerCPUData[CPU].MIDR, Cores)) {
+      return BuildAppleM5MaxCacheLeaf(*M5Max, Cores, Leaf, false);
+    }
+  }
+#endif
   constexpr uint32_t CacheType_Data = 1;
   constexpr uint32_t CacheType_Instruction = 2;
   constexpr uint32_t CacheType_Unified = 3;
