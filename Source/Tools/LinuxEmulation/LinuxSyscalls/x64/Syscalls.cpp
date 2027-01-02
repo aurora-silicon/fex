@@ -29,7 +29,16 @@ void x64SyscallHandler::StopDirectSyscallsWithOutputs() {
   OutputsStopped.store(true);
   for (int Number = 0; Number < SYSCALL_x64_MAX; ++Number) {
     if (HasStoppableOutputs(Number)) {
-      std::atomic_ref(DirectPassthroughTable[Number]).store(-1);
+      const auto Entry = std::atomic_ref(DirectPassthroughTable[Number]);
+      if (Number == SYSCALL_x64_futex_wait || Number == SYSCALL_x64_futex_wake) {
+        // Preserve unavailable slots and make repeated stops idempotent.
+        const auto Host = Entry.load();
+        if (Host == Number || Host == DIRECT_PASSTHROUGH_PRIVATE_FUTEX) {
+          Entry.store(DIRECT_PASSTHROUGH_PRIVATE_FUTEX);
+          continue;
+        }
+      }
+      Entry.store(-1);
     }
   }
 }

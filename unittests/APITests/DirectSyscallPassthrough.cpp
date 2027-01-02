@@ -158,6 +158,10 @@ TEST_CASE("SyscallOutputs_64Bit") {
   CHECK(GetOutputs<true>({SYSCALL_x64_futex_wake, 0x1000, 0xFFFF'FFFF, 1, 2}) == Outputs {{0x1000, 4, true}});
   CHECK(GetOutputs<true>({SYSCALL_x64_futex_wake, 0x1000, 0xFFFF'FFFF, 1, PRIVATE | 2}).empty());
   CHECK(GetOutputs<true>({SYSCALL_x64_futex_wait, 0x1000, 0, 0xFFFF'FFFF, 2}) == Outputs {{0x1000, 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_futex_wait, 0x1000, 0, 0xFFFF'FFFF, PRIVATE | 2}).empty());
+  for (const auto Number : {SYSCALL_x64_futex_wait, SYSCALL_x64_futex_wake}) {
+    CHECK(GetOutputs<true>({static_cast<uint64_t>(Number), 0x1000, 0, 1, PRIVATE | 4 | 2}) == Outputs {{0x1000, 8, true}});
+  }
   // Value, address and flags of each
   const uint64_t Waiters[] = {0, 0x1000, 2, 0, 0x2000, PRIVATE | 2, 0, 0x3000, PRIVATE | 4 | 2};
   CHECK(GetOutputs<true>({SYSCALL_x64_futex_waitv, AddressOf(Waiters), 3}) == Outputs {{0x1000, 4, true}, {0x3000, 8, true}});
@@ -467,6 +471,16 @@ TEST_CASE("DirectSyscallPassthroughTable_StoppedOutputs") {
     CHECK(Table[Number] == -1);
   }
   CHECK(Table[SYSCALL_x64_dup] == SYSCALL_Arm64_dup);
+
+  for (int Pass = 0; Pass < 2; ++Pass) {
+    for (const auto Number : {SYSCALL_x64_futex_wait, SYSCALL_x64_futex_wake}) {
+      const auto Expected = Before[Number] == Number ? FEXCore::HLE::SyscallHandler::DIRECT_PASSTHROUGH_PRIVATE_FUTEX : -1;
+      CHECK(Table[Number] == Expected);
+    }
+    CHECK(Table[SYSCALL_x64_futex_waitv] == -1);
+    CHECK(Table[SYSCALL_x64_futex_requeue] == -1);
+    BaseHandler->StopDirectSyscallsWithOutputs();
+  }
 
   // All others are as before, as are the numbers without a call
   for (size_t i = 0; i < Table.size(); ++i) {

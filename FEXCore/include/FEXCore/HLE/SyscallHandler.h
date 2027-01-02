@@ -145,9 +145,12 @@ public:
   /// which requires an inline UFFDIO check before issuing ARM64 ioctl.
   static constexpr int16_t DIRECT_PASSTHROUGH_IOCTL = -2;
 
+  /// Scalar futex_wait or futex_wake with identical host and guest numbers.
+  /// Only a private U32 futex without additional flags can stay direct after output tracking starts.
+  static constexpr int16_t DIRECT_PASSTHROUGH_PRIVATE_FUTEX = -3;
+
   /// Returns a lookup table indexed by x86-64 syscall number mapping to the corresponding
-  /// ARM64 Linux kernel syscall number (>= 0), DIRECT_PASSTHROUGH_IOCTL (-2) for inline
-  /// non-UFFDIO ioctl passthrough, or -1 to fall back to HandleSyscall.
+  /// ARM64 Linux kernel syscall number (>= 0), an inline check above, or -1 for HandleSyscall.
   /// Returns an empty span when direct passthrough is unsupported (32-bit, non-Linux,
   /// non-ARM64, or DEBUG_STRACE builds).
   virtual std::span<const int16_t> GetDirectPassthroughTable() const {

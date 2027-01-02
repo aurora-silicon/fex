@@ -1265,8 +1265,7 @@ void Dispatcher::EmitDispatcher() {
       (void)b(ARMEmitter::Condition::CC_HS, &SlowPath);
       ldr(TMP2, &l_DirectTable);
       ldrsh(ARMEmitter::XReg::x8, TMP2, TMP1, ARMEmitter::ExtendedType::LSL_64, 1);
-      // Non-negative entries hold the ARM64 syscall number directly in x8; negative entries
-      // are either DIRECT_PASSTHROUGH_IOCTL (-2) or slow-path (-1).
+      // Negative entries need an inline check or the full handler.
       (void)tbnz(ARMEmitter::XReg::x8, 63, &SpecialOrSlow);
 
       (void)Bind(&FastDoSvc);
@@ -1328,11 +1327,25 @@ void Dispatcher::EmitDispatcher() {
 
       EmitL1Lookup(0, /*RipAlreadyInTMP3=*/true);
 
-      // Out-of-line negative-entry dispatch: DIRECT_PASSTHROUGH_IOCTL (-2) runs the inline
-      // UFFDIO check and branches back to FastDoSvc; all other negative entries (-1) fall through.
       (void)Bind(&SpecialOrSlow);
+      cmn(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r8, 1);
+      (void)b(ARMEmitter::Condition::CC_EQ, &SlowPath);
+      ARMEmitter::ForwardLabel CheckIoctl;
       cmn(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r8, 2);
+      (void)b(ARMEmitter::Condition::CC_EQ, &CheckIoctl);
+
+      // Scalar futex2 flags are in guest R10. Shared futexes need writable memory and
+      // FUTEX2_NUMA can store a node after the futex. Only admit FUTEX2_PRIVATE | FUTEX2_SIZE_U32.
+      static_assert(FEXCore::HLE::SyscallHandler::DIRECT_PASSTHROUGH_PRIVATE_FUTEX == -3);
+      cmn(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r8, 3);
       (void)b(ARMEmitter::Condition::CC_NE, &SlowPath);
+      ldr(TMP2, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_R10));
+      cmp(ARMEmitter::Size::i64Bit, TMP2, 128 | 2);
+      (void)b(ARMEmitter::Condition::CC_NE, &SlowPath);
+      mov(ARMEmitter::XReg::x8, TMP1); // The checked table index is also the ARM64 syscall number.
+      (void)b(&FastDoSvc);
+
+      (void)Bind(&CheckIoctl);
       // Userfaultfd ioctls (_IOC_TYPE(request) == UFFDIO) need FEX emulation.
       ldr(TMP1, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_RSI));
       ubfx(ARMEmitter::Size::i64Bit, TMP1, TMP1, 8, 8);
