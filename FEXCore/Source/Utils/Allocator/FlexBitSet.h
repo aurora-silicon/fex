@@ -57,6 +57,143 @@ struct FlexBitSet final {
     }
   }
 
+  bool AllUnset(size_t StartElement, size_t Count) const {
+    if (Count == 0) {
+      return true;
+    }
+    constexpr ElementType AllOnes = static_cast<ElementType>(~ElementType {0});
+    const size_t EndElement = StartElement + Count - 1;
+    const size_t StartWord = StartElement / MinimumSizeBits;
+    const size_t StartBit = StartElement % MinimumSizeBits;
+    const size_t EndWord = EndElement / MinimumSizeBits;
+    const size_t EndBit = EndElement % MinimumSizeBits;
+    const ElementType FirstMask = static_cast<ElementType>(AllOnes << StartBit);
+    const ElementType LastMask = static_cast<ElementType>(AllOnes >> (MinimumSizeBits - 1 - EndBit));
+
+    if (StartWord == EndWord) {
+      return (Memory[StartWord] & static_cast<ElementType>(FirstMask & LastMask)) == 0;
+    }
+
+    if ((Memory[StartWord] & FirstMask) != 0) {
+      return false;
+    }
+    for (size_t WordIdx = StartWord + 1; WordIdx < EndWord; ++WordIdx) {
+      if (Memory[WordIdx] != 0) {
+        return false;
+      }
+    }
+    return (Memory[EndWord] & LastMask) == 0;
+  }
+
+  void SetRange(size_t StartElement, size_t Count) {
+    if (Count == 0) {
+      return;
+    }
+    constexpr ElementType AllOnes = static_cast<ElementType>(~ElementType {0});
+    const size_t EndElement = StartElement + Count - 1;
+    const size_t StartWord = StartElement / MinimumSizeBits;
+    const size_t StartBit = StartElement % MinimumSizeBits;
+    const size_t EndWord = EndElement / MinimumSizeBits;
+    const size_t EndBit = EndElement % MinimumSizeBits;
+    const ElementType FirstMask = static_cast<ElementType>(AllOnes << StartBit);
+    const ElementType LastMask = static_cast<ElementType>(AllOnes >> (MinimumSizeBits - 1 - EndBit));
+
+    if (StartWord == EndWord) {
+      Memory[StartWord] |= static_cast<ElementType>(FirstMask & LastMask);
+      return;
+    }
+
+    Memory[StartWord] |= FirstMask;
+    if (EndWord > StartWord + 1) {
+      memset(&Memory[StartWord + 1], 0xFF, (EndWord - StartWord - 1) * MinimumSize);
+    }
+    Memory[EndWord] |= LastMask;
+  }
+
+  size_t SetRangeAndCountNewlySet(size_t StartElement, size_t Count) {
+    if (Count == 0) {
+      return 0;
+    }
+    using UnsignedType = std::make_unsigned_t<ElementType>;
+    constexpr ElementType AllOnes = static_cast<ElementType>(~ElementType {0});
+    const size_t EndElement = StartElement + Count - 1;
+    const size_t StartWord = StartElement / MinimumSizeBits;
+    const size_t StartBit = StartElement % MinimumSizeBits;
+    const size_t EndWord = EndElement / MinimumSizeBits;
+    const size_t EndBit = EndElement % MinimumSizeBits;
+    const ElementType FirstMask = static_cast<ElementType>(AllOnes << StartBit);
+    const ElementType LastMask = static_cast<ElementType>(AllOnes >> (MinimumSizeBits - 1 - EndBit));
+
+    if (StartWord == EndWord) {
+      const ElementType Mask = static_cast<ElementType>(FirstMask & LastMask);
+      const ElementType Prev = Memory[StartWord];
+      Memory[StartWord] = static_cast<ElementType>(Prev | Mask);
+      return static_cast<size_t>(std::popcount(static_cast<UnsignedType>(static_cast<ElementType>(~Prev) & Mask)));
+    }
+
+    size_t NewlySet = 0;
+    {
+      const ElementType Prev = Memory[StartWord];
+      Memory[StartWord] = static_cast<ElementType>(Prev | FirstMask);
+      NewlySet += static_cast<size_t>(std::popcount(static_cast<UnsignedType>(static_cast<ElementType>(~Prev) & FirstMask)));
+    }
+    for (size_t WordIdx = StartWord + 1; WordIdx < EndWord; ++WordIdx) {
+      const ElementType Prev = Memory[WordIdx];
+      if (Prev != AllOnes) {
+        Memory[WordIdx] = AllOnes;
+        NewlySet += static_cast<size_t>(std::popcount(static_cast<UnsignedType>(static_cast<ElementType>(~Prev))));
+      }
+    }
+    {
+      const ElementType Prev = Memory[EndWord];
+      Memory[EndWord] = static_cast<ElementType>(Prev | LastMask);
+      NewlySet += static_cast<size_t>(std::popcount(static_cast<UnsignedType>(static_cast<ElementType>(~Prev) & LastMask)));
+    }
+    return NewlySet;
+  }
+
+  size_t ClearRangeAndCountCleared(size_t StartElement, size_t Count) {
+    if (Count == 0) {
+      return 0;
+    }
+    using UnsignedType = std::make_unsigned_t<ElementType>;
+    constexpr ElementType AllOnes = static_cast<ElementType>(~ElementType {0});
+    const size_t EndElement = StartElement + Count - 1;
+    const size_t StartWord = StartElement / MinimumSizeBits;
+    const size_t StartBit = StartElement % MinimumSizeBits;
+    const size_t EndWord = EndElement / MinimumSizeBits;
+    const size_t EndBit = EndElement % MinimumSizeBits;
+    const ElementType FirstMask = static_cast<ElementType>(AllOnes << StartBit);
+    const ElementType LastMask = static_cast<ElementType>(AllOnes >> (MinimumSizeBits - 1 - EndBit));
+
+    if (StartWord == EndWord) {
+      const ElementType Mask = static_cast<ElementType>(FirstMask & LastMask);
+      const ElementType Prev = Memory[StartWord];
+      Memory[StartWord] = static_cast<ElementType>(Prev & static_cast<ElementType>(~Mask));
+      return static_cast<size_t>(std::popcount(static_cast<UnsignedType>(Prev & Mask)));
+    }
+
+    size_t Cleared = 0;
+    {
+      const ElementType Prev = Memory[StartWord];
+      Memory[StartWord] = static_cast<ElementType>(Prev & static_cast<ElementType>(~FirstMask));
+      Cleared += static_cast<size_t>(std::popcount(static_cast<UnsignedType>(Prev & FirstMask)));
+    }
+    for (size_t WordIdx = StartWord + 1; WordIdx < EndWord; ++WordIdx) {
+      const ElementType Prev = Memory[WordIdx];
+      if (Prev != 0) {
+        Memory[WordIdx] = 0;
+        Cleared += static_cast<size_t>(std::popcount(static_cast<UnsignedType>(Prev)));
+      }
+    }
+    {
+      const ElementType Prev = Memory[EndWord];
+      Memory[EndWord] = static_cast<ElementType>(Prev & static_cast<ElementType>(~LastMask));
+      Cleared += static_cast<size_t>(std::popcount(static_cast<UnsignedType>(Prev & LastMask)));
+    }
+    return Cleared;
+  }
+
   // Range scanning results
   struct BitsetScanResults {
     // Which element was found. ~0ULL if not found.
@@ -152,11 +289,16 @@ struct FlexBitSet final {
         if (NextWord < StartWord) {
           const size_t TargetStart = NextWord * MinimumSizeBits - 1;
           const size_t Delta = Start - TargetStart;
-          const size_t Steps = (Delta + ElementCount - 1) / ElementCount;
-          if (Steps > (CurrentPage - FinalElement) / ElementCount) {
+          const size_t MaxAdvance = CurrentPage - FinalElement;
+          if (Delta > MaxAdvance) {
             break;
           }
-          CurrentPage -= Steps * ElementCount;
+          const size_t Steps = (Delta + ElementCount - 1) / ElementCount;
+          const size_t Advance = Steps * ElementCount;
+          if (Advance > MaxAdvance) {
+            break;
+          }
+          CurrentPage -= Advance;
           continue;
         }
         if (CurrentPage - FinalElement < ElementCount) {
@@ -284,11 +426,16 @@ struct FlexBitSet final {
         if (NextWord > EndWord + 1) {
           const size_t TargetEnd = NextWord * MinimumSizeBits;
           const size_t Delta = TargetEnd - End;
-          const size_t Steps = (Delta + ElementCount - 1) / ElementCount;
-          if (Steps > (FinalElement - CurrentElement) / ElementCount) {
+          const size_t MaxAdvance = FinalElement - CurrentElement;
+          if (Delta > MaxAdvance) {
             break;
           }
-          CurrentElement += Steps * ElementCount;
+          const size_t Steps = (Delta + ElementCount - 1) / ElementCount;
+          const size_t Advance = Steps * ElementCount;
+          if (Advance > MaxAdvance) {
+            break;
+          }
+          CurrentElement += Advance;
           continue;
         }
         if (FinalElement - CurrentElement < ElementCount) {

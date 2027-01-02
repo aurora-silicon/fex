@@ -186,26 +186,35 @@ private:
 
   // Finds the lowest bit position `p` in [0, 64 - count] where `count` contiguous bits are zero in `word`
   // (2 <= count <= 63), or 64 if no such run exists.
-  // Uses branchless O(log2(count)) SWAR doubling: after accumulating `cur` contiguous zeros in `acc`,
-  // bit `b` of `acc` is 1 iff bits [b, b + cur) of `word` are all zero and b + cur <= 64.
+  // Uses O(log2(count)) SWAR doubling with early exit as soon as no 2-bit / partial run remains.
   static constexpr unsigned find_zero_run_inside_word(uint64_t word, size_t count) noexcept {
     uint64_t avail = ~word;
-    uint64_t acc = ~0ULL;
-    size_t cur = 0;
-    size_t rem = count;
-    size_t step = 1;
+    uint64_t acc = (count & 1) ? avail : ~0ULL;
+    size_t cur = count & 1;
+    avail &= (avail >> 1);
+    if (avail == 0) {
+      return static_cast<unsigned>(WORD_SIZE_BITS);
+    }
+    size_t rem = count >> 1;
+    size_t step = 2;
     while (rem != 0) {
       if (rem & 1) {
         acc &= (avail >> cur);
+        if (acc == 0) {
+          return static_cast<unsigned>(WORD_SIZE_BITS);
+        }
         cur += step;
       }
       rem >>= 1;
       if (rem != 0) {
         avail &= (avail >> step);
+        if (avail == 0) {
+          return static_cast<unsigned>(WORD_SIZE_BITS);
+        }
         step <<= 1;
       }
     }
-    return acc ? static_cast<unsigned>(std::countr_zero(acc)) : static_cast<unsigned>(WORD_SIZE_BITS);
+    return static_cast<unsigned>(std::countr_zero(acc));
   }
 
   size_t allocate_one(size_t beginning_word_index, size_t ending_word_index) {
@@ -260,11 +269,10 @@ private:
       for (size_t i = beginning_word_index; i < ending_word_index; ++i) {
         auto word_atomic = std::atomic_ref<uint64_t>(words[i]);
         uint64_t expected_word = word_atomic.load(std::memory_order_relaxed);
-        while (expected_word == 0) {
-          if (word_atomic.compare_exchange_weak(expected_word, ~0ULL, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
-            last_allocation_track.set_last_allocation(i);
-            return i * WORD_SIZE_BITS;
-          }
+        if (expected_word == 0 &&
+            word_atomic.compare_exchange_strong(expected_word, ~0ULL, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
+          last_allocation_track.set_last_allocation(i);
+          return i * WORD_SIZE_BITS;
         }
       }
 
@@ -348,6 +356,8 @@ private:
 
     // Scan forward to find the first word.
     for (size_t base_index = beginning_word_index; base_index <= max_base_index;) {
+      uint64_t head_expected_word {};
+      uint64_t tail_expected_word {};
       uint64_t leading_zeros {};
 
       size_t center_word_index = 1;
@@ -359,10 +369,10 @@ private:
 
       auto check_head_fitment = [&]() -> bool {
         auto base_word_atomic = std::atomic_ref<uint64_t>(base[base_index]);
-        auto base_expected_word = base_word_atomic.load(std::memory_order_relaxed);
+        head_expected_word = base_word_atomic.load(std::memory_order_relaxed);
 
         // Count the leading zeros, if it is above zero then we can start here.
-        leading_zeros = std::countl_zero(base_expected_word);
+        leading_zeros = std::countl_zero(head_expected_word);
 
         if (leading_zeros == 0) {
           // Nope.
@@ -402,8 +412,8 @@ private:
 
           if (center_expected_word != 0) {
             // Couldn't fit, won't ever fit in this range, so jump ahead to the last scanned item.
-            // Might still be able to start on the tail of this word.
-            base_index += center_word_index;
+            // If MSB is set, no run can start on the tail of this word either; skip past it directly.
+            base_index += center_word_index + ((center_expected_word >> (WORD_SIZE_BITS - 1)) & 1ULL);
             return false;
           }
 
@@ -422,14 +432,14 @@ private:
 
           // Count the trailing zeros, if it fits out remaining bits then we can try and allocate.
           auto tail_word_atomic = std::atomic_ref<uint64_t>(base[base_index + tail_index]);
-          auto tail_expected_word = tail_word_atomic.load(std::memory_order_relaxed);
+          tail_expected_word = tail_word_atomic.load(std::memory_order_relaxed);
 
           const auto trailing_zeros = std::countr_zero(tail_expected_word);
 
           if (trailing_zeros < remaining_bits) {
-            // Couldn't fit, but also won't ever fit in this range. Jump ahead to this tail item.
-            // Might still be able to start on the tail of this word.
-            base_index += tail_index;
+            // Couldn't fit, but also won't ever fit in this range. Jump ahead to this tail item,
+            // or past it directly if its MSB is set (leading_zeros == 0).
+            base_index += tail_index + ((tail_expected_word >> (WORD_SIZE_BITS - 1)) & 1ULL);
             return false;
           }
         }
@@ -446,7 +456,7 @@ private:
       }
 
       // We can try fitting!
-      if (attempt_allocate_range_from_base(base_index, count, leading_zeros, tail_bits, has_center)) {
+      if (attempt_allocate_range_from_base(base_index, count, leading_zeros, tail_bits, has_center, head_expected_word, tail_expected_word)) {
         const size_t head_leading_offset = (WORD_SIZE_BITS - leading_zeros);
         const size_t next_hint = base_index + words_needed - (tail_bits_needed ? 1 : 0);
         last_allocation_track.set_last_allocation(next_hint < words_to_track ? next_hint : 0);
@@ -460,7 +470,8 @@ private:
     return invalid();
   }
 
-  bool attempt_allocate_range_from_base(size_t base_index, size_t count, size_t head_bits, size_t tail_bits, bool has_center) {
+  bool attempt_allocate_range_from_base(size_t base_index, size_t count, size_t head_bits, size_t tail_bits, bool has_center,
+                                        uint64_t head_expected_word, uint64_t tail_expected_word) {
     const bool has_tail = tail_bits != 0;
 
     const uint64_t head_bit_mask = head_bits == WORD_SIZE_BITS ? ~0ULL : (((1ULL << head_bits) - 1) << (WORD_SIZE_BITS - head_bits));
@@ -487,7 +498,10 @@ private:
     // Head first.
     auto set_head_word = [&]() -> bool {
       auto head_word_atomic = std::atomic_ref<uint64_t>(base[base_index]);
-      auto head_expected_word = head_word_atomic.load(std::memory_order_relaxed);
+      if (head_bits == WORD_SIZE_BITS) {
+        uint64_t expected = 0;
+        return head_word_atomic.compare_exchange_strong(expected, ~0ULL, std::memory_order_acquire, std::memory_order_relaxed);
+      }
 
       uint64_t desired_word {};
       do {
@@ -504,23 +518,24 @@ private:
     };
 
     auto clear_head_word = [&]() {
-      atomic_clear_bits_release(&base[base_index], head_bit_mask);
+      if (head_bits == WORD_SIZE_BITS) {
+        auto head_word_atomic = std::atomic_ref<uint64_t>(base[base_index]);
+        head_word_atomic.store(0, std::memory_order_release);
+      } else {
+        atomic_clear_bits_release(&base[base_index], head_bit_mask);
+      }
     };
 
     auto set_center_words = [&]() -> bool {
       const size_t end_center_word_index = center_words_base_index + center_words_count;
       for (size_t center_index = center_words_base_index; center_index < end_center_word_index; ++center_index) {
         auto center_word_atomic = std::atomic_ref<uint64_t>(base[center_index]);
-        auto center_expected_word = center_word_atomic.load(std::memory_order_relaxed);
-
-        // Center words set a full ~0ULL mask.
-        const uint64_t desired_word {~0ULL};
-        do {
-          if (center_expected_word) {
-            // Another thread raced and allocated.
-            return false;
-          }
-        } while (!center_word_atomic.compare_exchange_weak(center_expected_word, desired_word, std::memory_order_acquire, std::memory_order_relaxed));
+        uint64_t center_expected_word = 0;
+        if (!center_word_atomic.compare_exchange_strong(center_expected_word, ~0ULL, std::memory_order_acquire, std::memory_order_relaxed))
+          [[unlikely]] {
+          // Another thread raced and allocated.
+          return false;
+        }
 
         ++num_center_set;
       }
@@ -538,7 +553,6 @@ private:
 
     auto set_tail_word = [&]() -> bool {
       auto tail_word_atomic = std::atomic_ref<uint64_t>(base[tail_word_base_index]);
-      auto tail_expected_word = tail_word_atomic.load(std::memory_order_relaxed);
 
       uint64_t desired_word {};
       do {
@@ -634,10 +648,14 @@ private:
     const uint64_t head_offset_start = index % WORD_SIZE_BITS;
     const uint64_t head_bits = WORD_SIZE_BITS - head_offset_start;
 
-    uint64_t head_mask = head_bits == WORD_SIZE_BITS ? ~0ULL : (((1ULL << head_bits) - 1) << head_offset_start);
-
     remaining_bits -= head_bits;
-    atomic_clear_bits_release(&base[base_index], head_mask);
+    if (head_bits == WORD_SIZE_BITS) {
+      auto head_word_atomic = std::atomic_ref<uint64_t>(base[base_index]);
+      head_word_atomic.store(0, std::memory_order_release);
+    } else {
+      const uint64_t head_mask = ((1ULL << head_bits) - 1) << head_offset_start;
+      atomic_clear_bits_release(&base[base_index], head_mask);
+    }
 
     const size_t remaining_center_words = remaining_bits / WORD_SIZE_BITS;
     for (size_t i = 0; i < remaining_center_words; ++i) {
