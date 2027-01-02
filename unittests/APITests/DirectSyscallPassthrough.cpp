@@ -408,6 +408,8 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_rt_sigreturn] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_seccomp] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_prctl] == -1);
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_setrlimit] == -1);
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_prlimit_64] == -1);
 
   // x86-64 syscall gap [335, 424) MUST stay -1.
   for (int Nr = 335; Nr < 424; ++Nr) {

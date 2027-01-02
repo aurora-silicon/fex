@@ -495,9 +495,10 @@ public:
     PageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
 
     do {
-      // Allocate the base of the full 128MB stack range.
+      // Allocate the base of the full 128MB stack range. What stays of this mapping is the guard page at its end. Without MAP_GROWSDOWN the
+      // kernel never makes it larger, and it stops a stack that uses the whole range.
       StackPointerBase = Handler->GuestMmap(Thread, reinterpret_cast<void*>(StackHint), FULL_STACK_SIZE, PROT_NONE,
-                                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_GROWSDOWN | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+                                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
       // Scan-downward until we fit.
       StackHint -= PageSize;
     } while (FEX::HLE::HasSyscallError(StackPointerBase) && static_cast<int64_t>(StackHint) > 0);
@@ -507,14 +508,26 @@ public:
       return false;
     }
 
+    // The rest of the range has the same flags as the stack. The kernel only merges the two when SyscallHandler::GrowMainStack makes more
+    // of it usable if they are the same, and mprotect with PROT_GROWSDOWN changes one mapping.
+    constexpr int StackFlags = MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_GROWSDOWN | MAP_NORESERVE;
+    const uint64_t GrowthLimit = reinterpret_cast<uint64_t>(StackPointerBase) + PageSize;
+    const uint64_t StackEnd = reinterpret_cast<uint64_t>(StackPointerBase) + FULL_STACK_SIZE;
+    const uint64_t StackBegin = StackEnd - StackSize();
+    void* GrowthRange = Handler->GuestMmap(Thread, reinterpret_cast<void*>(GrowthLimit), StackBegin - GrowthLimit, PROT_NONE, StackFlags, -1, 0);
+
     // Allocate with permissions the 8MB of regular stack size.
     StackPointer = reinterpret_cast<uintptr_t>(Handler->GuestMmap(
-      Thread, reinterpret_cast<void*>(reinterpret_cast<uint64_t>(StackPointerBase) + FULL_STACK_SIZE - StackSize()), StackSize(),
-      PROT_READ | PROT_WRITE | (ExecutableStack ? PROT_EXEC : 0), MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_GROWSDOWN, -1, 0));
+      Thread, reinterpret_cast<void*>(StackBegin), StackSize(), PROT_READ | PROT_WRITE | (ExecutableStack ? PROT_EXEC : 0), StackFlags, -1, 0));
 
-    if (FEX::HLE::HasSyscallError(StackPointer)) {
+    if (FEX::HLE::HasSyscallError(GrowthRange) || FEX::HLE::HasSyscallError(StackPointer)) {
       LogMan::Msg::EFmt("Allocating stack failed");
       return false;
+    }
+
+    if (FEX::HLE::_SyscallHandler) {
+      FEX::HLE::_SyscallHandler->SetMainStack(Thread, GrowthLimit, StackBegin, StackEnd);
+      FEX::HLE::_SyscallHandler->GrowMainStack(Thread);
     }
 
     // Load the interpreter ELF first.

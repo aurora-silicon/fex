@@ -1290,9 +1290,9 @@ QueryChangedPrefixWithProcmapIoctl(int MapsFD, uint64_t Start, uint64_t End, int
   return {true, Cur, false};
 }
 
-static KernelQueryResult QueryChangedPrefixFromProcMaps(int MapsFD, uint64_t Start, uint64_t End, int HostProt, bool ThreadReadImpliesExec) {
-  uint64_t Cur = Start;
-  bool StoppedAtHole = false;
+// Calls Entry(Begin, End, Permissions) for each mapping in /proc/self/maps, until it returns false. Returns false if the file can't be read.
+template<typename F>
+static bool ForEachProcMapsEntry(int MapsFD, F&& Entry) {
   char Buf[4096];
   char LinePrefix[128];
   size_t PrefixLen = 0;
@@ -1311,24 +1311,7 @@ static KernelQueryResult QueryChangedPrefixFromProcMaps(int MapsFD, uint64_t Sta
     if (EC2 != std::errc {} || SpacePtr == DashPtr + 1 || SpacePtr + 4 > LineEnd || *SpacePtr != ' ') {
       return true;
     }
-
-    if (VMAEnd <= Cur) {
-      return true;
-    }
-    if (VMAStart > Cur) {
-      StoppedAtHole = true;
-      return false;
-    }
-
-    const bool R = SpacePtr[1] == 'r';
-    const bool W = SpacePtr[2] == 'w';
-    const bool X = SpacePtr[3] == 'x';
-    if (!HostProtMatchesKernel(HostProt, ThreadReadImpliesExec, R, W, X)) {
-      return false;
-    }
-
-    Cur = std::min<uint64_t>(VMAEnd, End);
-    return Cur < End;
+    return Entry(VMAStart, VMAEnd, SpacePtr + 1);
   };
 
   for (;;) {
@@ -1338,12 +1321,12 @@ static KernelQueryResult QueryChangedPrefixFromProcMaps(int MapsFD, uint64_t Sta
     } while (N == -1 && errno == EINTR);
 
     if (N < 0) {
-      return {false, Start, false};
+      return false;
     }
     if (N == 0) {
       if (!SkippingToNewline && PrefixLen > 0) {
         if (!ProcessLine(std::string_view(LinePrefix, PrefixLen))) {
-          return {true, Cur, StoppedAtHole};
+          return true;
         }
       }
       break;
@@ -1373,14 +1356,14 @@ static KernelQueryResult QueryChangedPrefixFromProcMaps(int MapsFD, uint64_t Sta
 
       if (NL) {
         if (!ProcessLine(std::string_view(LinePrefix, PrefixLen))) {
-          return {true, Cur, StoppedAtHole};
+          return true;
         }
         PrefixLen = 0;
         Pos = ChunkEnd + 1;
       } else {
         if (PrefixLen == sizeof(LinePrefix)) {
           if (!ProcessLine(std::string_view(LinePrefix, PrefixLen))) {
-            return {true, Cur, StoppedAtHole};
+            return true;
           }
           PrefixLen = 0;
           SkippingToNewline = true;
@@ -1390,7 +1373,39 @@ static KernelQueryResult QueryChangedPrefixFromProcMaps(int MapsFD, uint64_t Sta
     }
   }
 
-  return {true, Cur, Cur < End};
+  return true;
+}
+
+static KernelQueryResult QueryChangedPrefixFromProcMaps(int MapsFD, uint64_t Start, uint64_t End, int HostProt, bool ThreadReadImpliesExec) {
+  uint64_t Cur = Start;
+  bool Stopped = false;
+  bool StoppedAtHole = false;
+
+  const bool Ok = ForEachProcMapsEntry(MapsFD, [&](uint64_t VMAStart, uint64_t VMAEnd, const char* Permissions) {
+    if (VMAEnd <= Cur) {
+      return true;
+    }
+    if (VMAStart > Cur) {
+      Stopped = StoppedAtHole = true;
+      return false;
+    }
+
+    const bool R = Permissions[0] == 'r';
+    const bool W = Permissions[1] == 'w';
+    const bool X = Permissions[2] == 'x';
+    if (!HostProtMatchesKernel(HostProt, ThreadReadImpliesExec, R, W, X)) {
+      Stopped = true;
+      return false;
+    }
+
+    Cur = std::min<uint64_t>(VMAEnd, End);
+    return Cur < End;
+  });
+
+  if (!Ok) {
+    return {false, Start, false};
+  }
+  return {true, Cur, Stopped ? StoppedAtHole : Cur < End};
 }
 
 // Linux mprotect applies changes VMA by VMA and stops on the first failing VMA or hole,
@@ -1434,8 +1449,79 @@ static uint64_t FindPartialMprotectChangedEnd(const VMATracking::VMATracking& Tr
   return ClampedEnd;
 }
 
+std::optional<uint64_t> VMATracking::FindHostMappingBegin(int MapsFD, uint64_t Address, bool UseProcmapQuery) {
+  if (MapsFD < 0) {
+    return std::nullopt;
+  }
+
+  if (UseProcmapQuery) {
+    procmap_query Query {};
+    Query.size = sizeof(Query);
+    Query.query_addr = Address;
+
+    int Ret;
+    do {
+      Ret = ::ioctl(MapsFD, PROCMAP_QUERY, &Query);
+    } while (Ret == -1 && errno == EINTR);
+    if (Ret != -1) {
+      return Query.vma_start;
+    }
+    if (errno == ENOENT) {
+      return std::nullopt;
+    }
+  }
+
+  // Linux before 6.11 doesn't have the query.
+  if (::lseek(MapsFD, 0, SEEK_SET) != 0) {
+    return std::nullopt;
+  }
+  std::optional<uint64_t> Begin;
+  const bool Ok = ForEachProcMapsEntry(MapsFD, [&](uint64_t VMAStart, uint64_t VMAEnd, const char*) {
+    if (VMAEnd <= Address) {
+      return true;
+    }
+    if (VMAStart <= Address) {
+      Begin = VMAStart;
+    }
+    return false;
+  });
+  return Ok ? Begin : std::nullopt;
+}
+
+uint64_t VMATracking::MprotectFromTop(int MapsFD, uint64_t Begin, uint64_t End, int HostProt, bool UseProcmapQuery) {
+  // One mprotect for the whole range would start at the bottom. If the kernel then refuses a mapping, everything below it has changed.
+  const uint64_t PageSize = FEXCore::Allocator::GetHostPageSize();
+  uint64_t Changed = std::max(FindHostMappingBegin(MapsFD, End, UseProcmapQuery).value_or(End), Begin);
+  while (Changed > Begin) {
+    // Without an answer go on with one page. That is slower, but it also stops exactly where the kernel refuses.
+    const uint64_t Lower = std::max(FindHostMappingBegin(MapsFD, Changed - 1, UseProcmapQuery).value_or(Changed - PageSize), Begin);
+    if (::mprotect(reinterpret_cast<void*>(Lower), Changed - Lower, HostProt) != 0) {
+      break;
+    }
+    Changed = Lower;
+  }
+  return Changed;
+}
+
+uint64_t SyscallHandler::ExtendMainStackMprotect(uint64_t Base, int HostProt) {
+  const uint64_t StackBegin = FindMainStackMappingBegin(Base);
+  if (StackBegin >= Base) {
+    return Base;
+  }
+
+  // The kernel has changed everything from the begin of its mapping. The stack can have more than one, because the kernel doesn't merge
+  // what GrowMainStack adds in a forked process. If one of them fails, for example because the guest has sealed it, nothing in it or below
+  // it has changed, and everything above it has.
+  const int MapsFD = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  const uint64_t Begin = VMATracking::MprotectFromTop(MapsFD, StackBegin, Base, HostProt & ~PROT_GROWSDOWN);
+  if (MapsFD >= 0) {
+    ::close(MapsFD);
+  }
+  return Begin;
+}
+
 uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot) {
-  const auto Base = reinterpret_cast<uint64_t>(addr);
+  auto Base = reinterpret_cast<uint64_t>(addr);
   const int HostProt = HostProtection(prot);
 
   // The decoder reads guest code only from pages QueryGuestExecutableRange allows. A block covering any other page depends on
@@ -1456,6 +1542,11 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
     const int Result = ::mprotect(addr, len, HostProt);
     if (Result == -1) {
       Err = errno;
+    } else if ((prot & PROT_GROWSDOWN) && len != 0) {
+      const uint64_t Begin = ExtendMainStackMprotect(Base, HostProt);
+      len += Base - Begin;
+      Base = Begin;
+      addr = reinterpret_cast<void*>(Begin);
     }
 
     const size_t SMCPageSize = GetSMCPageSize();
@@ -1829,7 +1920,8 @@ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uin
 
   const auto OldResource = OldVMA->second.Resource;
   const auto OldOffset = OldVMA->second.Offset + OldAddress - OldVMA->first;
-  const auto OldFlags = OldVMA->second.Flags;
+  auto OldFlags = OldVMA->second.Flags;
+  OldFlags.StackReservation = false;
   const auto OldProt = OldVMA->second.Prot;
 
   if (OldSize == 0) {

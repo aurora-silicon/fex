@@ -139,6 +139,11 @@ public:
   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) final override;
 
   void DefaultProgramBreak(uint64_t Base, uint64_t Size);
+
+  // The main thread's stack is [Begin, End). The range from GrowthLimit to Begin is one PROT_NONE mapping that is reserved for it.
+  void SetMainStack(FEXCore::Core::InternalThreadState* Thread, uint64_t GrowthLimit, uint64_t Begin, uint64_t End);
+  // Makes more of the main thread's stack usable if RLIMIT_STACK is higher than before. Call after every change of the limit.
+  void GrowMainStack(FEXCore::Core::InternalThreadState* Thread);
   void DeserializeSeccompFD(FEX::HLE::ThreadStateObject* Thread, int FD) {
     if (FD == -1) {
       return;
@@ -503,6 +508,21 @@ private:
       EndReadOnlyInvalidation(Thread, Ranges);
     }
   }
+
+  // Where the mapping of the main thread's stack that has Address begins, or Address itself if it isn't in that stack.
+  // - VMATracking.Mutex must be locked before calling
+  uint64_t FindMainStackMappingBegin(uint64_t Address) const;
+
+  // Call after the kernel did an mprotect with PROT_GROWSDOWN at Base. Changes the rest of the main thread's stack below Base too, and
+  // returns where the changed memory begins. That is Base itself if it isn't in that stack.
+  // - VMATracking.Mutex must be locked before calling
+  uint64_t ExtendMainStackMprotect(uint64_t Base, int HostProt);
+
+  // The main thread's stack. What is free between the growth limit and the begin has VMAFlags::StackReservation. Below the limit is a guard
+  // page. The begin is guarded by VMATracking.Mutex, the others don't change after the start.
+  uint64_t MainStackGrowthLimit {};
+  uint64_t MainStackBegin {};
+  uint64_t MainStackEnd {};
 
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};

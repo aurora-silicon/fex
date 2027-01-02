@@ -37,6 +37,8 @@ target_link_libraries(lookup_cache_shrink.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(rlimit_data.${BITNESS} PRIVATE pthread)
 
+target_link_libraries(main_stack_limit.${BITNESS} PRIVATE pthread)
+
 target_link_libraries(rlimit_data_pthread.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(clone_process.${BITNESS} PRIVATE pthread)

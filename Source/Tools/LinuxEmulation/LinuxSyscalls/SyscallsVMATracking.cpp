@@ -43,6 +43,7 @@ auto VMAProt::fromSHM(int SHMFlg) -> VMAProt {
 auto VMAFlags::fromFlags(int Flags) -> VMAFlags {
   return VMAFlags {
     .Shared = (Flags & MAP_SHARED) != 0, // also includes MAP_SHARED_VALIDATE
+    .GrowsDown = (Flags & MAP_GROWSDOWN) != 0,
   };
 }
 
@@ -462,6 +463,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 
     const auto CurrentFlags = Current->Flags;
     const auto CurrentProt = Current->Prot;
+    auto NewFlags = CurrentFlags;
+    NewFlags.StackReservation = false;
     const uintptr_t OverlapBase = std::max(CurrentBase, Base);
     const bool HasLeadingPart = CurrentBase < OverlapBase;
     const bool HasTrailingPart = !RangeOverflows && (CurrentOverflows || CurrentTop > Top);
@@ -475,7 +478,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 
       const uintptr_t MidOffset = CurrentOffset + (OverlapBase - CurrentBase);
       auto [MidIter, MidInserted] =
-        VMAs.emplace(OverlapBase, MakeVMAEntry(Current->Resource, OverlapBase, MidOffset, OverlapLength, CurrentFlags, NewProt));
+        VMAs.emplace(OverlapBase, MakeVMAEntry(Current->Resource, OverlapBase, MidOffset, OverlapLength, NewFlags, NewProt));
       if (!MidInserted) [[unlikely]] {
         ERROR_AND_DIE_FMT("{}:{}: VMA tracking error", __func__, __LINE__);
       }
@@ -512,6 +515,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       }
 
       Current->Prot = NewProt;
+      Current->Flags = NewFlags;
       if (HasTrailingPart) {
         Current->Length = OverlapLength;
         TreeUpdateLength(Current);

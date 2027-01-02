@@ -123,6 +123,9 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
       FaultSafeUserMemAccess::VerifyIsReadable(rlim, sizeof(*rlim));
       rlim64 = *rlim;
       uint64_t Result = ::setrlimit(resource, &rlim64);
+      if (Result != -1 && resource == RLIMIT_STACK) {
+        FEX::HLE::_SyscallHandler->GrowMainStack(Frame->Thread);
+      }
       SYSCALL_ERRNO();
     });
 

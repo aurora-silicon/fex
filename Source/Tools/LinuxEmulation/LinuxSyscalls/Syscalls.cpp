@@ -57,6 +57,7 @@ $end_info$
 #include <system_error>
 #include <syscall.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/utsname.h>
 #include <thread>
 #include <unistd.h>
@@ -571,6 +572,95 @@ void SyscallHandler::DefaultProgramBreak(uint64_t Base, uint64_t Size) {
   [[maybe_unused]] auto ok = GuestMunmap(nullptr, reinterpret_cast<void*>(DataSpace), Size);
   LOGMAN_THROW_A_FMT(ok != -1, "Munmap failed");
   DataSpaceMappedSize = 0;
+}
+
+static uint64_t GetMainStackSize(uint64_t MaxSize) {
+  // Programs got this much before FEX looked at the limit, so lower limits don't count.
+  constexpr uint64_t MinSize = 8 * 1024 * 1024;
+
+  struct rlimit Limit {};
+  if (::getrlimit(RLIMIT_STACK, &Limit) != 0) {
+    return std::min(MinSize, MaxSize);
+  }
+  const uint64_t Size = FEXCore::AlignDown(Limit.rlim_cur, FEXCore::Allocator::GetHostPageSize());
+  return std::min(std::max(Size, MinSize), MaxSize);
+}
+
+void SyscallHandler::SetMainStack(FEXCore::Core::InternalThreadState* Thread, uint64_t GrowthLimit, uint64_t Begin, uint64_t End) {
+  auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+  const auto Reservation = VMATracking.VMAs.find(GrowthLimit);
+  LOGMAN_THROW_A_FMT(Reservation != VMATracking.VMAs.end(), "The range for the stack isn't tracked");
+  Reservation->second.Flags.StackReservation = true;
+
+  MainStackGrowthLimit = GrowthLimit;
+  MainStackBegin = Begin;
+  MainStackEnd = End;
+}
+
+void SyscallHandler::GrowMainStack(FEXCore::Core::InternalThreadState* Thread) {
+  if (MainStackEnd <= MainStackGrowthLimit) {
+    return;
+  }
+
+  uint64_t Begin {};
+  uint64_t Size {};
+
+  {
+    // GuestMmap, GuestMunmap, GuestMremap and GuestMprotect hold this lock over the call to the kernel and the tracking of it. So no other
+    // thread can map something between the check and the mprotect. brk takes MMapMutex before this lock, so don't take MMapMutex here.
+    auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+    // Read the limit under the lock too. Then the last thread that gets here sees the last change of it.
+    Begin = MainStackEnd - GetMainStackSize(MainStackEnd - MainStackGrowthLimit);
+    if (Begin >= MainStackBegin) {
+      return;
+    }
+
+    // Only what is left of the reservation can be used. The guest can have mapped something else there, or changed its protection.
+    const auto Free = VMATracking.FindVMAEntry(MainStackBegin - 1);
+    if (Free == VMATracking.VMAs.end() || !Free->second.Flags.StackReservation) {
+      return;
+    }
+    Begin = std::max(Begin, Free->first);
+    Size = MainStackBegin - Begin;
+
+    // The guest can have made its stack executable, or put a guard page or another mapping at the end of it.
+    const auto Stack = VMATracking.FindVMAEntry(MainStackBegin);
+    if (Stack == VMATracking.VMAs.end() || !Stack->second.Prot.Writable || !Stack->second.Flags.GrowsDown || Stack->second.Resource ||
+        Stack->second.Flags.Shared) {
+      return;
+    }
+    const int Prot = PROT_READ | PROT_WRITE | (Stack->second.Prot.Executable ? PROT_EXEC : 0);
+    if (::mprotect(reinterpret_cast<void*>(Begin), Size, HostProtection(Prot)) != 0) {
+      return;
+    }
+    TrackMprotect(Thread, reinterpret_cast<void*>(Begin), Size, Prot);
+    MainStackBegin = Begin;
+  }
+
+  InvalidateCodeRangeIfNecessary(Thread, Begin, Size, false);
+}
+
+uint64_t SyscallHandler::FindMainStackMappingBegin(uint64_t Address) const {
+  if (Address < MainStackBegin || Address >= MainStackEnd) {
+    return Address;
+  }
+
+  const auto Stack = VMATracking.FindVMAEntry(Address);
+  if (Stack == VMATracking.VMAs.end() || Stack->second.Resource || !Stack->second.Flags.GrowsDown) {
+    return Address;
+  }
+
+  // The guest can have mapped something else inside the stack's range. That and everything below it isn't part of this mapping.
+  uint64_t Begin = Stack->first;
+  while (Begin > MainStackBegin) {
+    const auto Lower = VMATracking.FindVMAEntry(Begin - 1);
+    if (Lower == VMATracking.VMAs.end() || Lower->second.Resource || !Lower->second.Flags.GrowsDown ||
+        Lower->second.Flags.Shared != Stack->second.Flags.Shared || Lower->second.Prot.All != Stack->second.Prot.All) {
+      break;
+    }
+    Begin = Lower->first;
+  }
+  return std::max(Begin, MainStackBegin);
 }
 
 SyscallHandler::SyscallHandler(FEXCore::Context::Context* _CTX, FEX::HLE::SignalDelegator* _SignalDelegation, FEX::HLE::ThunkHandler* ThunkHandler)
